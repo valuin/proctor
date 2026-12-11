@@ -1,0 +1,368 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import {
+  casEligible,
+  clearVerdicts,
+  computeCasKey,
+  envForKey,
+  readVerdict,
+  tierOf,
+  verdictStats,
+  verifyEveryOf,
+  writeVerdict,
+} from "../src/cas.js";
+import { gitPlace } from "../src/runs.js";
+
+const cli = path.join(import.meta.dir, "..", "src", "cli.js");
+let home: string;
+let repo: string;
+let wt: string;
+
+beforeEach(() => {
+  home = mkdtempSync(path.join(tmpdir(), "proctor-cas-home-"));
+  repo = mkdtempSync(path.join(tmpdir(), "proctor-cas-repo-"));
+  mkdirSync(path.join(repo, "src"), { recursive: true });
+  mkdirSync(path.join(repo, "test"), { recursive: true });
+
+  writeFileSync(path.join(repo, "package.json"), JSON.stringify({ name: "demo", type: "module" }));
+  writeFileSync(path.join(repo, "src", "math.ts"), "export const add = (a: number, b: number) => a + b;\n");
+  writeFileSync(path.join(repo, "src", "unrelated.ts"), "export const noop = () => 42;\n");
+  writeFileSync(
+    path.join(repo, "test", "math.test.ts"),
+    'import { expect, test } from "bun:test";\nimport { add } from "../src/math";\ntest("add", () => expect(add(1, 2)).toBe(3));\n',
+  );
+  writeFileSync(
+    path.join(repo, "test", "l3.test.ts"),
+    'import { expect, test } from "bun:test";\nimport { add } from "../src/math";\ntest("l3", () => expect(add(2, 2)).toBe(4));\n',
+  );
+
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "ignore" });
+  git("init", "-q", "-b", "main");
+  git("add", "-A");
+  git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init");
+  wt = mkdtempSync(path.join(tmpdir(), "proctor-cas-wt-"));
+  rmSync(wt, { recursive: true, force: true });
+  git("worktree", "add", "-q", wt);
+});
+
+afterEach(() => {
+  rmSync(home, { recursive: true, force: true });
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(wt, { recursive: true, force: true });
+});
+
+test("casEligible enforces merge-gate / e2e bypass invariant", () => {
+  expect(casEligible(["bun", "test", "test/math.test.ts"], {})).toBe(true);
+  expect(casEligible(["bun", "run", "check"], {})).toBe(true);
+  expect(casEligible(["bun", "run", "e2e"], {})).toBe(false);
+  expect(casEligible(["bun", "run", "test"], { PROCTOR_TIER: "gate" })).toBe(false);
+  expect(casEligible(["bun", "run", "test"], { PROCTOR_TIER: "gate", PROCTOR_CAS: "force" })).toBe(true);
+  expect(casEligible(["bun", "test"], { PROCTOR_CAS: "off" })).toBe(false);
+  expect(tierOf(["bun", "run", "land"], {})).toBe("gate");
+});
+
+test("casEligible never caches a command that leaves files behind", () => {
+  // A build is run for its output, and tsc emits unless told not to: replaying either pass writes nothing.
+  expect(casEligible(["bun", "run", "build"], {})).toBe(false);
+  expect(casEligible(["bun", "run", "--filter", "web", "build"], {})).toBe(false);
+  expect(casEligible(["tsc", "-p", "tsconfig.json"], {})).toBe(false);
+  expect(casEligible(["bunx", "tsc", "-p", "tsconfig.json"], {})).toBe(false);
+  expect(casEligible(["tsc", "-p", "tsconfig.json", "--noEmit"], {})).toBe(true);
+  expect(casEligible(["npx", "--yes", "tsgo", "--noEmit"], {})).toBe(true);
+  expect(casEligible(["bun", "run", "knip"], {})).toBe(true);
+  expect(casEligible(["bunx", "knip"], {})).toBe(true);
+  expect(casEligible(["bunx", "playwright", "test"], {})).toBe(false);
+});
+
+const keyIn = async (cwd: string, argv = ["bun", "test", "test/math.test.ts"], env: NodeJS.ProcessEnv = process.env) =>
+  computeCasKey({ argv, cwd, place: gitPlace(cwd), tier: "inner", env });
+
+test("computeCasKey is identical across worktrees and invariant to --parallel=N", async () => {
+  // tmpdir() is under the /var symlink on macOS, while git reports /private/var.
+  const keyMain = await keyIn(repo, ["bun", "test", "--parallel=4", "test/math.test.ts"]);
+  expect(keyMain).toBeTruthy();
+  expect(await keyIn(wt, ["bun", "test", "--parallel=2", "test/math.test.ts"])).toBe(keyMain);
+  expect(await keyIn(path.join(wt, "src"))).not.toBe(await keyIn(wt));
+});
+
+test("computeCasKey changes with any file a test could read, imported or not", async () => {
+  // A test that reads a migration with readFileSync never imports it, so a key
+  // over the test's imports alone would replay a stale pass after it changes.
+  mkdirSync(path.join(wt, "drizzle"));
+  writeFileSync(path.join(wt, "drizzle", "0001.sql"), "create table t (id int);\n");
+  const before = await keyIn(wt);
+  writeFileSync(path.join(wt, "drizzle", "0001.sql"), "create table t (id text);\n");
+  expect(await keyIn(wt)).not.toBe(before);
+
+  const afterSql = await keyIn(wt);
+  writeFileSync(path.join(wt, "src", "unrelated.ts"), "export const noop = () => 999;\n");
+  expect(await keyIn(wt)).not.toBe(afterSql);
+});
+
+test("computeCasKey sees an edit that keeps a file's size in the second git last wrote its index", async () => {
+  const file = path.join(wt, "src", "math.ts");
+  // Early in a second, so the index write and the edit after it fall in that same second.
+  while (Date.now() % 1000 > 150) await Bun.sleep(5);
+  writeFileSync(file, "export const add = (a: number, b: number) => a + b;\n");
+  execFileSync("git", ["add", "-A"], { cwd: wt });
+  const before = await keyIn(wt);
+  writeFileSync(file, "export const add = (a: number, b: number) => a - b;\n");
+  // Git rechecks such a file only while the index looks no newer than the file, so wait out the second.
+  await Bun.sleep(1100);
+  expect(await keyIn(wt)).not.toBe(before);
+});
+
+test("computeCasKey covers gitignored inputs but not caches or installed package internals", async () => {
+  writeFileSync(path.join(wt, ".gitignore"), ".env\ngenerated/\nnode_modules/\n*.tsbuildinfo\n");
+  writeFileSync(path.join(wt, ".env"), "RATE=1\n");
+  mkdirSync(path.join(wt, "generated"));
+  writeFileSync(path.join(wt, "generated", "client.ts"), "export const v = 1;\n");
+  mkdirSync(path.join(wt, "node_modules", "dep"), { recursive: true });
+  const base = await keyIn(wt);
+
+  writeFileSync(path.join(wt, ".env"), "RATE=2\n");
+  const afterEnvFile = await keyIn(wt);
+  expect(afterEnvFile).not.toBe(base);
+
+  writeFileSync(path.join(wt, "generated", "client.ts"), "export const v = 2;\n");
+  const afterGenerated = await keyIn(wt);
+  expect(afterGenerated).not.toBe(afterEnvFile);
+
+  // Build caches change on every run and never decide a result.
+  writeFileSync(path.join(wt, "tsconfig.tsbuildinfo"), String(Date.now()));
+  expect(await keyIn(wt)).toBe(afterGenerated);
+
+  // A rebuild rewrites output in place, which leaves the folder's own mtime alone.
+  writeFileSync(path.join(wt, ".gitignore"), ".env\ngenerated/\nnode_modules/\n*.tsbuildinfo\ndist/\n");
+  mkdirSync(path.join(wt, "dist"));
+  writeFileSync(path.join(wt, "dist", "index.js"), "export const v = 1;\n");
+  const built = await keyIn(wt);
+  writeFileSync(path.join(wt, "dist", "index.js"), "export const v = 22;\n");
+  expect(await keyIn(wt)).not.toBe(built);
+});
+
+test("computeCasKey covers the environment but not per-session variables", async () => {
+  const env = { HOME: "/h", DATABASE_URL: "postgres://a", PWD: "/x", CLAUDE_CODE_SESSION_ID: "s1", SHLVL: "2" };
+  const base = await keyIn(wt, undefined, env);
+  expect(await keyIn(wt, undefined, { ...env, DATABASE_URL: "postgres://b" })).not.toBe(base);
+  expect(
+    await keyIn(wt, undefined, {
+      ...env,
+      PWD: "/y",
+      TMPDIR: "/tmp/agent-1",
+      CLAUDE_CODE_SESSION_ID: "s2",
+      SHLVL: "3",
+      T3CODE_THREAD_ID: "t",
+      T3_ACP_MCP_AUTHORIZATION: "bearer-xyz",
+      ANTIGRAVITY_CONVERSATION_ID: "conv-123",
+    }),
+  ).toBe(base);
+  expect(envForKey(env)).toBe("DATABASE_URL=postgres://a\0HOME=/h");
+});
+
+test("computeCasKey follows the checked-out commit, so same-commit worktrees still share it", async () => {
+  const shared = await keyIn(repo);
+  expect(await keyIn(wt)).toBe(shared);
+  execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"], {
+    cwd: wt,
+    stdio: "ignore",
+  });
+  expect(await keyIn(wt)).not.toBe(shared);
+});
+
+test("verifyEveryOf defaults to 1 in 10 and rejects nonsense", () => {
+  expect(verifyEveryOf({})).toBe(10);
+  expect(verifyEveryOf({ PROCTOR_CAS_VERIFY: "0" })).toBe(0);
+  expect(() => verifyEveryOf({ PROCTOR_CAS_VERIFY: "often" })).toThrow();
+});
+
+test("writeVerdict / readVerdict / verdictStats / clearVerdicts round-trip passing runs only", () => {
+  const dir = path.join(home, "verdicts");
+  expect(
+    writeVerdict(dir, "failkey", {
+      cmd: "bun test",
+      repo: "demo",
+      tier: "inner",
+      exit: 1,
+      ms: 50,
+      stdout: Buffer.from("fail"),
+      stderr: Buffer.alloc(0),
+    }),
+  ).toBe(false);
+  expect(readVerdict(dir, "failkey")).toBeUndefined();
+
+  expect(
+    writeVerdict(dir, "passkey", {
+      cmd: "bun test",
+      repo: "demo",
+      tier: "inner",
+      exit: 0,
+      ms: 123,
+      stdout: Buffer.from("all green\n"),
+      stderr: Buffer.from("warn\n"),
+    }),
+  ).toBe(true);
+  const hit = readVerdict(dir, "passkey");
+  expect(hit?.ms).toBe(123);
+  expect(hit?.stdout.toString("utf8")).toBe("all green\n");
+  expect(hit?.stderr.toString("utf8")).toBe("warn\n");
+  expect(verdictStats(dir).count).toBe(1);
+  expect(clearVerdicts(dir)).toBe(1);
+  expect(verdictStats(dir).count).toBe(0);
+});
+
+test("end-to-end cross-worktree 0 ms CAS replay and output teeing", () => {
+  const env = { ...process.env, PROCTOR_HOME: home, PROCTOR_SWEEP: "off", PROCTOR_JOB: "1", PROCTOR_CAS_VERIFY: "0" };
+
+  // 1. Cold run in main checkout -> miss, tees output to logs/, stores verdict
+  const first = spawnSync("node", [cli, "run", "--", "bun", "test", "test/math.test.ts"], {
+    cwd: repo,
+    encoding: "utf8",
+    env,
+  });
+  expect(first.status).toBe(0);
+  expect(first.stderr + first.stdout).toContain("1 pass");
+
+  // 2. Identical run in linked worktree -> 0 ms CAS HIT!
+  const second = spawnSync("node", [cli, "run", "--", "bun", "test", "test/math.test.ts"], {
+    cwd: wt,
+    encoding: "utf8",
+    env,
+  });
+  expect(second.status).toBe(0);
+  expect(second.stderr).toContain("[proctor-cas] hit");
+  expect(second.stderr + second.stdout).toContain("1 pass");
+
+  const rows = readFileSync(path.join(home, "runs.jsonl"), "utf8")
+    .trim()
+    .split("\n")
+    .map((l) => JSON.parse(l));
+  expect(rows).toHaveLength(2);
+  expect(rows[0]).toMatchObject({ v: 1, lane: "heavy", cas: "miss", exit: 0 });
+  expect(rows[0].logPath).toBeTruthy();
+  expect(existsSync(rows[0].logPath)).toBe(true);
+  expect(rows[1]).toMatchObject({ v: 1, lane: "heavy", cas: "hit", ms: 0, waitMs: 0, exit: 0 });
+  expect(rows[1].savedMs).toBeGreaterThanOrEqual(0);
+}, 30_000);
+
+test("a run marked --tier gate never replays a pass", () => {
+  const env = { ...process.env, PROCTOR_HOME: home, PROCTOR_SWEEP: "off", PROCTOR_JOB: "1", PROCTOR_CAS_VERIFY: "0" };
+  for (let i = 0; i < 2; i++) {
+    const res = spawnSync("node", [cli, "run", "--tier", "gate", "--", "bun", "test", "test/math.test.ts"], {
+      cwd: repo,
+      encoding: "utf8",
+      env,
+    });
+    expect(res.status).toBe(0);
+    expect(res.stderr).not.toContain("[proctor-cas] hit");
+  }
+  const rows = readFileSync(path.join(home, "runs.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  expect(rows.map((r) => r.cas)).toEqual(["bypass", "bypass"]);
+}, 30_000);
+
+const runEnv = () => ({ ...process.env, PROCTOR_HOME: home, PROCTOR_SWEEP: "off", PROCTOR_JOB: "1", FLAG: path.join(home, "flag") });
+const logRows = () =>
+  readFileSync(path.join(home, "runs.jsonl"), "utf8")
+    .trim()
+    .split("\n")
+    .map((l) => JSON.parse(l));
+
+test("a sampled hit reruns for real, and a failing rerun drops the cached pass", () => {
+  // The flag file lives outside the repo, so no key can see it: a test that reads
+  // it can pass once and fail later under the same key, the gap the rerun measures.
+  writeFileSync(
+    path.join(repo, "test", "flag.test.ts"),
+    'import { expect, test } from "bun:test";\nimport { existsSync } from "node:fs";\ntest("flag", () => expect(existsSync(process.env.FLAG!)).toBe(false));\n',
+  );
+  const base = runEnv();
+  const runIt = (verify: string) =>
+    spawnSync("node", [cli, "run", "--", "bun", "test", "test/flag.test.ts"], {
+      cwd: repo,
+      encoding: "utf8",
+      env: { ...base, PROCTOR_CAS_VERIFY: verify },
+    });
+
+  expect(runIt("0").status).toBe(0);
+  expect(runIt("1").status).toBe(0);
+  writeFileSync(base.FLAG, "");
+  expect(runIt("1").status).not.toBe(0);
+  // The failed rerun removed the verdict, so a plain run cannot replay the old pass.
+  expect(runIt("0").status).not.toBe(0);
+
+  expect(logRows().map((r) => [r.cas, r.casVerify])).toEqual([
+    ["miss", undefined],
+    ["verify", "match"],
+    ["verify", "mismatch"],
+    ["miss", undefined],
+  ]);
+
+  const report = spawnSync("node", [cli, "report"], { encoding: "utf8", env: base });
+  expect(report.stdout).toContain("CAS verify: 2 sampled hits rerun, 1 failed where the cache said pass");
+}, 60_000);
+
+test("a pass is not stored when a tracked file changed while the check ran", () => {
+  writeFileSync(
+    path.join(repo, "test", "edit.test.ts"),
+    'import { test } from "bun:test";\nimport { writeFileSync } from "node:fs";\ntest("edit", () => writeFileSync("src/unrelated.ts", "export const noop = () => 7;\\n"));\n',
+  );
+  const env = { ...runEnv(), PROCTOR_CAS_VERIFY: "0" };
+  const run = spawnSync("node", [cli, "run", "--", "bun", "test", "test/edit.test.ts"], { cwd: repo, encoding: "utf8", env });
+  expect(run.status).toBe(0);
+  expect(logRows()[0]).toMatchObject({ cas: "changed", exit: 0 });
+  expect(verdictStats(path.join(home, "verdicts")).count).toBe(0);
+}, 30_000);
+
+/** A test that counts its own executions in a file outside the repo, waiting on a release gate on the first run. */
+const writeCountingTest = (failFirst: boolean) =>
+  writeFileSync(
+    path.join(repo, "test", "count.test.ts"),
+    `import { expect, test } from "bun:test";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
+test("count", async () => {
+  appendFileSync(process.env.FLAG!, "x");
+  const n = readFileSync(process.env.FLAG!, "utf8").length;
+  if (n === 1 && process.env.RELEASE_FILE) {
+    for (let i = 0; i < 400 && !existsSync(process.env.RELEASE_FILE); i++) await Bun.sleep(25);
+  }
+  ${failFirst ? "expect(n).toBeGreaterThan(1);" : ""}
+}, 15_000);
+`,
+  );
+
+const runConcurrently = async () => {
+  const releaseFile = path.join(home, "release");
+  const env = { ...runEnv(), PROCTOR_CAS_VERIFY: "0", RELEASE_FILE: releaseFile };
+  const start = () =>
+    Bun.spawn(["node", cli, "run", "--", "bun", "test", "test/count.test.ts"], { cwd: repo, env, stdout: "pipe", stderr: "pipe" });
+  const leader = start();
+  // Start the second run once the first is executing, so it finds the live claim.
+  for (let i = 0; i < 200 && !existsSync(env.FLAG); i++) await Bun.sleep(25);
+  const follower = start();
+  // Give the follower plenty of time to boot and attach to the live claim before releasing the leader.
+  await Bun.sleep(1_200);
+  writeFileSync(releaseFile, "go");
+  const [leaderExit, followerExit] = await Promise.all([leader.exited, follower.exited]);
+  return { env, leaderExit, followerExit, followerErr: await new Response(follower.stderr).text() };
+};
+
+test("an identical concurrent run waits for the first and replays its pass", async () => {
+  writeCountingTest(false);
+  const { env, leaderExit, followerExit, followerErr } = await runConcurrently();
+  expect([leaderExit, followerExit]).toEqual([0, 0]);
+  expect(readFileSync(env.FLAG, "utf8")).toBe("x");
+  expect(followerErr).toContain("[proctor-cas] joined");
+  expect(logRows().map((r) => r.cas).sort()).toEqual(["joined", "miss"]);
+  expect(existsSync(path.join(home, "verdicts"))).toBe(true);
+}, 30_000);
+
+test("a waiting run executes itself when the run it waited on fails", async () => {
+  writeCountingTest(true);
+  const { env, leaderExit, followerExit } = await runConcurrently();
+  expect(leaderExit).not.toBe(0);
+  expect(followerExit).toBe(0);
+  expect(readFileSync(env.FLAG, "utf8")).toBe("xx");
+}, 30_000);

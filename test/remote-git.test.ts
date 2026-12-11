@@ -1,0 +1,362 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { planSync, shallowTails, shq, snapshotTree } from "../src/remote-git.js";
+
+const program = path.join(import.meta.dir, "..", "scripts", "remote-git");
+
+describe("planSync", () => {
+  const last = { tree: "t1", sha: "c1" };
+
+  test("sends nothing when the remote has the tree and HEAD", () => {
+    expect(planSync({ last, tree: "t1", sha: "c1", tails: [] })).toEqual({ mode: "none", revs: "", fetch: "" });
+  });
+
+  test("sends only the tree's new objects while HEAD stays", () => {
+    expect(planSync({ last, tree: "t2", sha: "c1", tails: [] })).toEqual({ mode: "loose", revs: "t2\n^t1\n", fetch: "" });
+  });
+
+  test("sends HEAD's history down to its tails when HEAD moved or nothing is known", () => {
+    expect(planSync({ last, tree: "t2", sha: "c2", tails: ["c0"] })).toEqual({
+      mode: "pack",
+      revs: "--shallow c0\nc2\nt2\n^t1\n",
+      fetch: "",
+    });
+    expect(planSync({ last: undefined, tree: "t2", sha: "", tails: [] })).toEqual({ mode: "pack", revs: "t2\n", fetch: "" });
+  });
+
+  test("leaves what origin has to the remote's own fetch when HEAD has a pushed ancestor", () => {
+    expect(planSync({ last, tree: "t2", sha: "c2", tails: [], pushed: "p1" })).toEqual({
+      mode: "pack",
+      revs: "c2\nt2\n^p1\n^p1^{tree}\n^t1\n",
+      fetch: "p1",
+    });
+    // HEAD that stayed still sends only the tree, whatever origin has.
+    expect(planSync({ last, tree: "t2", sha: "c1", tails: [], pushed: "c1" }).mode).toBe("loose");
+  });
+});
+
+test("shallowTails names the commits with a parent outside the list", () => {
+  expect(shallowTails("c3 c2\nc2 c1 m1\nm1 c1\nc1 c0\n")).toEqual(["c1"]);
+  expect(shallowTails("c1\n")).toEqual([]);
+});
+
+test("shq quotes a word for the remote shell", () => {
+  expect(shq("it's a; b")).toBe(`'it'\\''s a; b'`);
+});
+
+describe("remote-git", () => {
+  let home: string;
+  let repo: string;
+  let remoteHome: string;
+  let ssh: string;
+  let installs: string;
+
+  beforeEach(() => {
+    home = realpathSync(mkdtempSync(path.join(tmpdir(), "proctor-remote-git-")));
+    repo = path.join(home, "app");
+    remoteHome = path.join(home, "remote-home");
+    installs = path.join(home, "installs");
+    const bin = path.join(home, "bin");
+    for (const dir of [repo, remoteHome, bin]) mkdirSync(dir, { recursive: true });
+    // Stands in for the remote: runs the command here, with its own HOME, a flock
+    // (macOS has none) and a bun that records each install. Files in `home` switch on how a
+    // real link can behave: `sent` counts the bytes sent, `stall` never reads them, and
+    // `like-ssh` exits 255 on a signal, as ssh does. With `count-sent`, what was sent lands in sent.bin.
+    ssh = path.join(bin, "ssh");
+    writeFileSync(
+      ssh,
+      `#!/bin/sh
+while [ "$1" = -o ]; do shift 2; done
+[ "$1" = -O ] && exit 1
+shift
+if [ "$1" != true ] && [ -f "${home}/drop-once" ]; then mv "${home}/drop-once" "${home}/dropped"; exit 255; fi
+cd "${remoteHome}" || exit 1
+export HOME="${remoteHome}" PATH="${bin}:$PATH"
+if [ "$1" != true ] && [ -f "${home}/stall" ]; then sleep 6 | sh -c "$1"; exit $?; fi
+if [ "$1" != true ] && [ -f "${home}/count-sent" ]; then tee "${home}/sent.bin" | sh -c "$1"; exit $?; fi
+if [ -f "${home}/like-ssh" ]; then
+  # A background job reads /dev/null under dash unless stdin is passed on through another fd.
+  exec 3<&0
+  sh -c "$1" <&3 3<&- & pid=$!
+  trap 'kill $pid 2>/dev/null; exit 255' TERM INT HUP
+  wait $pid; exit $?
+fi
+exec sh -c "$1"
+`,
+    );
+    writeFileSync(
+      path.join(bin, "flock"),
+      `#!/usr/bin/perl
+use Fcntl qw(:flock);
+$^F = 255;
+if ($ARGV[0] eq "-n") { open(my $fd, ">&=", $ARGV[1]) or exit 1; exit(flock($fd, LOCK_EX | LOCK_NB) ? 0 : 1); }
+open(my $file, ">", shift @ARGV) or exit 1;
+flock($file, LOCK_EX);
+exec @ARGV;
+`,
+    );
+    writeFileSync(
+      path.join(bin, "bun"),
+      `#!/bin/sh\nif [ "$1" = install ]; then echo install >>"${installs}"; mkdir -p node_modules; else echo 9.9.9; fi\n`,
+    );
+    for (const file of ["ssh", "flock", "bun"]) chmodSync(path.join(bin, file), 0o755);
+
+    git("init", "-q");
+    writeFileSync(path.join(repo, ".gitignore"), ".env\n.cache/\nnode_modules/\n");
+    mkdirSync(path.join(repo, "src"));
+    writeFileSync(path.join(repo, "src", "a.txt"), "one\n");
+    writeFileSync(path.join(repo, "gone.txt"), "old\n");
+    commit("first");
+  });
+
+  afterEach(() => {
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  const commit = (message: string) => {
+    git("add", "-A");
+    git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", message);
+  };
+  const run = (argv: string[], env: Record<string, string> = {}) =>
+    spawnSync(program, argv[0] === "--runtime" ? argv : [repo, "--", ...argv], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PROCTOR_REMOTE_HOST: "box",
+        PROCTOR_REMOTE_SSH: ssh,
+        PROCTOR_REMOTE_CACHE: path.join(home, "cache"),
+        PROCTOR_REMOTE_TIMING: "1",
+        ...env,
+      },
+    });
+  // ~/proctor/<repo>/<worktree name>, which are the same folder name for a repo's main worktree.
+  const there = (...parts: string[]) => path.join(remoteHome, "proctor", "app", "app", ...parts);
+  const gitThere = (...args: string[]) => execFileSync("git", args, { cwd: there(), encoding: "utf8" }).trim();
+
+  test("the first run sends the working tree as it is and runs the job from the asked folder", () => {
+    writeFileSync(path.join(repo, "src", "a.txt"), "edited, not committed\n");
+    writeFileSync(path.join(repo, "new.txt"), "untracked\n");
+    writeFileSync(path.join(repo, ".env"), "KEY=1\n");
+    mkdirSync(path.join(repo, ".cache"));
+    writeFileSync(path.join(repo, ".cache", "state"), "tool state\n");
+    const before = readFileSync(path.join(repo, ".git", "index"));
+
+    const res = run(["sh", "-c", "pwd; cat a.txt; echo to-err >&2; exit 7"], { PROCTOR_REMOTE_CWD: "src" });
+    expect(res.status).toBe(7);
+    expect(res.stdout).toBe(`${there("src")}\nedited, not committed\n`);
+    expect(res.stderr).toContain("to-err");
+    expect(res.stderr).toContain("sync(pack)");
+    expect(readFileSync(there("new.txt"), "utf8")).toBe("untracked\n");
+    expect(readFileSync(there(".env"), "utf8")).toBe("KEY=1\n");
+    expect(existsSync(there(".cache"))).toBe(false);
+    expect(gitThere("rev-parse", "HEAD")).toBe(git("rev-parse", "HEAD"));
+    expect(gitThere("status", "--short")).toBe(" M src/a.txt\n?? new.txt".trim());
+    // The worktree's own index is not the one the snapshot was built in.
+    expect(readFileSync(path.join(repo, ".git", "index")).equals(before)).toBe(true);
+  });
+
+  test("a later run sends only what changed: an edit, a rename and a removed file", () => {
+    expect(run(["true"]).status).toBe(0);
+    expect(run(["true"]).stderr).toContain("sync(none)");
+
+    writeFileSync(path.join(repo, "src", "a.txt"), "two\n");
+    renameSync(path.join(repo, "gone.txt"), path.join(repo, "kept.txt"));
+    const res = run(["cat", "src/a.txt", "kept.txt"]);
+    expect(res.stdout).toBe("two\nold\n");
+    expect(res.stderr).toContain("sync(loose)");
+    expect(existsSync(there("gone.txt"))).toBe(false);
+  });
+
+  test("a snapshot sees an edit that keeps a file's size in the second the last one was taken", async () => {
+    const file = path.join(repo, "src", "a.txt");
+    const indexFile = path.join(home, "kept.index");
+    // Early in a second, so both snapshots and the edit after them fall in that same second.
+    while (Date.now() % 1000 > 150) await Bun.sleep(5);
+    writeFileSync(file, "1\n");
+    await snapshotTree({ worktree: repo, indexFile });
+    await snapshotTree({ worktree: repo, indexFile });
+    writeFileSync(file, "2\n");
+    await Bun.sleep(1100);
+    const tree = await snapshotTree({ worktree: repo, indexFile });
+    expect(git("ls-tree", tree, "src/a.txt")).toContain(git("hash-object", "src/a.txt"));
+  });
+
+  test("a new commit moves the remote HEAD, with history cut at 30 commits", { timeout: 30_000 }, () => {
+    expect(run(["true"]).status).toBe(0);
+    for (let i = 0; i < 31; i++) git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", `c${i}`);
+    const res = run(["git", "rev-list", "--count", "HEAD"]);
+    expect(res.stderr).toContain("sync(pack)");
+    expect(res.stdout).toBe("30\n");
+    expect(gitThere("rev-parse", "HEAD")).toBe(git("rev-parse", "HEAD"));
+    expect(gitThere("status", "--short")).toBe("");
+  });
+
+  test("the job's output arrives whole at a reader slower than the job", () => {
+    const job = `"$0" "$1" -- sh -c "head -c 5000000 /dev/zero | tr '\\\\0' x"`;
+    const res = spawnSync("sh", ["-c", `${job} | { sleep 3; wc -c; }`, program, repo], {
+      encoding: "utf8",
+      env: { ...process.env, PROCTOR_REMOTE_HOST: "box", PROCTOR_REMOTE_SSH: ssh, PROCTOR_REMOTE_CACHE: path.join(home, "cache") },
+    });
+    expect(res.stdout.trim()).toBe("5000000");
+  });
+
+  test("a file the last job left behind is gone before the next one runs", () => {
+    expect(run(["sh", "-c", "echo made >left.txt; mkdir -p node_modules; echo dep >node_modules/kept"]).status).toBe(0);
+    const res = run(["sh", "-c", "ls; cat node_modules/kept"]);
+    expect(res.stdout).not.toContain("left.txt");
+    expect(res.stdout).toContain("dep");
+  });
+
+  test("a slot count that is no number is refused before anything is sent", () => {
+    const res = run(["true"], { PROCTOR_REMOTE_SLOTS: "0" });
+    expect(res.status).toBe(2);
+    expect(res.stderr).toContain("PROCTOR_REMOTE_SLOTS");
+    expect(existsSync(there())).toBe(false);
+  });
+
+  test("a remote that lost the worktree gets all of it again", () => {
+    expect(run(["true"]).status).toBe(0);
+    rmSync(there(), { recursive: true, force: true });
+    writeFileSync(path.join(repo, "src", "a.txt"), "after the loss\n");
+    const res = run(["cat", "src/a.txt", "gone.txt"]);
+    expect(res.status).toBe(0);
+    expect(res.stdout).toBe("after the loss\nold\n");
+  });
+
+  test("bun install runs again only when bun.lock or a package.json changed", () => {
+    writeFileSync(path.join(repo, "bun.lock"), "{}\n");
+    writeFileSync(path.join(repo, "package.json"), '{ "name": "app" }\n');
+    expect(run(["true"]).status).toBe(0);
+    writeFileSync(path.join(repo, "src", "a.txt"), "two\n");
+    expect(run(["true"]).status).toBe(0);
+    expect(readFileSync(installs, "utf8")).toBe("install\n");
+
+    writeFileSync(path.join(repo, "package.json"), '{ "name": "app", "version": "2" }\n');
+    expect(run(["true"]).status).toBe(0);
+    expect(readFileSync(installs, "utf8")).toBe("install\ninstall\n");
+  });
+
+  test("the host runs only so many jobs at once, and the next one waits there for a slot", { timeout: 30_000 }, async () => {
+    git("worktree", "add", "-q", "--detach", path.join(home, "other"));
+    const log = path.join(home, "log");
+    const job = (worktree: string, name: string) =>
+      new Promise<string>((resolve) => {
+        const child = spawn(program, [worktree, "--", "sh", "-c", `echo ${name}-start >>${log}; sleep 1; echo ${name}-end >>${log}`], {
+          env: { ...process.env, PROCTOR_REMOTE_HOST: "box", PROCTOR_REMOTE_SSH: ssh, PROCTOR_REMOTE_CACHE: path.join(home, "cache"), PROCTOR_REMOTE_SLOTS: "1" },
+        });
+        let err = "";
+        child.stderr.on("data", (chunk) => (err += chunk));
+        child.on("exit", () => resolve(err));
+      });
+    const first = job(repo, "a");
+    for (let i = 0; i < 200 && !existsSync(log); i++) await Bun.sleep(25);
+    const second = await job(path.join(home, "other"), "b");
+    await first;
+    expect(second).toContain("waiting for a slot on box");
+    expect(readFileSync(log, "utf8")).toBe("a-start\na-end\nb-start\nb-end\n");
+  });
+
+  test("--runtime names the host, its OS and the tool's version there", () => {
+    const res = run(["--runtime", repo, "--", "bun"]);
+    expect(res.status).toBe(0);
+    expect(res.stdout).toMatch(/^box \S+ \S+ 9\.9\.9\n$/);
+  });
+
+  test("a connection that dropped is opened again, once", () => {
+    writeFileSync(path.join(home, "drop-once"), "");
+    const res = run(["cat", "src/a.txt"]);
+    expect(res.status).toBe(0);
+    expect(res.stdout).toBe("one\n");
+    expect(existsSync(path.join(home, "dropped"))).toBe(true);
+  });
+
+  test("a host that doesn't answer is reported, after one try at waking it", () => {
+    const woke = path.join(home, "woke");
+    const res = run(["true"], { PROCTOR_REMOTE_SSH: "false", PROCTOR_REMOTE_WAKE: `touch ${woke}` });
+    expect(res.status).toBe(75);
+    expect(res.stderr).toContain("box does not answer");
+    expect(existsSync(woke)).toBe(true);
+  });
+
+  // A commit origin has, holding 1 MB that doesn't compress, then an edit not yet committed.
+  const pushBigCommit = () => {
+    execFileSync("git", ["init", "-q", "--bare", path.join(home, "origin.git")]);
+    git("remote", "add", "origin", path.join(home, "origin.git"));
+    writeFileSync(path.join(repo, "big.bin"), randomBytes(1_000_000));
+    commit("big");
+    git("push", "-q", "-u", "origin", "HEAD:main");
+    git("remote", "set-head", "origin", "main");
+    writeFileSync(path.join(repo, "src", "a.txt"), "not pushed\n");
+    writeFileSync(path.join(home, "count-sent"), "");
+  };
+  const sentBytes = () => statSync(path.join(home, "sent.bin")).size;
+
+  test("the remote fetches pushed commits from origin, so only what isn't pushed is sent", () => {
+    pushBigCommit();
+    const res = run(["sh", "-c", "cat src/a.txt; wc -c <big.bin"]);
+    expect(res.status).toBe(0);
+    expect(res.stdout.replace(/^ +/gm, "")).toBe("not pushed\n1000000\n");
+    expect(sentBytes()).toBeLessThan(50_000);
+    expect(gitThere("rev-parse", "HEAD")).toBe(git("rev-parse", "HEAD"));
+    expect(gitThere("status", "--short")).toBe("M src/a.txt");
+
+    // A commit made after the push goes from here, on top of what origin had.
+    commit("local only");
+    const next = run(["git", "log", "--format=%s", "-n", "2"]);
+    expect(next.stdout).toBe("local only\nbig\n");
+    expect(sentBytes()).toBeLessThan(50_000);
+  });
+
+  test("with PROCTOR_REMOTE_FETCH=off the pushed commits are sent from here", () => {
+    pushBigCommit();
+    expect(run(["true"], { PROCTOR_REMOTE_FETCH: "off" }).status).toBe(0);
+    expect(sentBytes()).toBeGreaterThan(1_000_000);
+  });
+
+  test("a remote that can't fetch from origin gets the commits from here, and isn't asked again for an hour", () => {
+    pushBigCommit();
+    git("remote", "set-url", "origin", path.join(home, "missing.git"));
+    const res = run(["wc", "-c", "big.bin"]);
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain("1000000");
+    expect(res.stderr).toContain("could not fetch");
+    expect(sentBytes()).toBeGreaterThan(1_000_000);
+
+    commit("next");
+    const next = run(["true"]);
+    expect(next.status).toBe(0);
+    expect(next.stderr).not.toContain("could not fetch");
+  });
+
+  test("an upload that takes too long ends the run with 75 before the job starts", { timeout: 30_000 }, () => {
+    // More than any pipe or socket buffers, so the stalled link backs up to the pack itself.
+    writeFileSync(path.join(repo, "big.bin"), randomBytes(16_000_000));
+    writeFileSync(path.join(home, "stall"), "");
+    const started = Date.now();
+    const res = run(["sh", "-c", "echo ran"], { PROCTOR_REMOTE_UPLOAD_LIMIT: "2" });
+    expect(res.status).toBe(75);
+    expect(res.stdout).not.toContain("ran");
+    expect(res.stderr).toContain("took over 2s");
+    expect(Date.now() - started).toBeLessThan(15_000);
+  });
+
+  test("a signal ends the run and is not mistaken for a dropped connection", { timeout: 30_000 }, async () => {
+    writeFileSync(path.join(home, "like-ssh"), "");
+    const log = path.join(home, "log");
+    const child = spawn(program, [repo, "--", "sh", "-c", `echo start >>${log}; sleep 20`], {
+      env: { ...process.env, PROCTOR_REMOTE_HOST: "box", PROCTOR_REMOTE_SSH: ssh, PROCTOR_REMOTE_CACHE: path.join(home, "cache") },
+    });
+    const exited = new Promise<NodeJS.Signals | null>((resolve) => child.on("exit", (_code, signal) => resolve(signal)));
+    for (let i = 0; i < 200 && !existsSync(log); i++) await Bun.sleep(25);
+    child.kill("SIGTERM");
+    expect(await exited).toBe("SIGTERM");
+    await Bun.sleep(1000);
+    expect(readFileSync(log, "utf8")).toBe("start\n");
+  });
+});

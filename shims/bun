@@ -1,0 +1,107 @@
+#!/bin/sh
+# Sends verification commands through `proctor run`, and everything else straight
+# to the real tool. This file is the `bun` shim; `bunx` and `npx` are links to it.
+#
+#   bun test
+#   bun [--filter x] run <script>   check, test, typecheck, lint, e2e, build (and their `:` forms), knip
+#   bun x <tool>, bunx <tool>, npx <tool>   a type checker, linter or test runner
+#
+# A job proctor started has PROCTOR_JOB set, so the scripts it runs inside (check runs
+# lint, typecheck, ...) go straight to the tool and are logged once, as part of it.
+#
+# Put this folder first on PATH. The real tool is the next one of its name on PATH after it.
+name=${0##*/}
+here=$(cd "$(dirname "$0")" && pwd -P)
+
+real=
+IFS=:
+for dir in $PATH; do
+  [ -n "$dir" ] || continue
+  [ "$(cd "$dir" 2>/dev/null && pwd -P)" = "$here" ] && continue
+  if [ -x "$dir/$name" ] && [ ! -d "$dir/$name" ]; then
+    # Skip other proctor shims on PATH (e.g. a worktree shim ahead of ~/.local/share/proctor/shims).
+    if head -n 5 "$dir/$name" 2>/dev/null | grep -q "proctor run"; then
+      continue
+    fi
+    real="$dir/$name"
+    break
+  fi
+done
+unset IFS
+if [ -z "$real" ]; then
+  echo "proctor shim: no $name on PATH besides $here" >&2
+  exit 127
+fi
+
+# Watch mode and UIs never finish, so they aren't runs to time.
+endless=
+for arg in "$@"; do
+  case "$arg" in --watch | --watchAll | --hot | --ui) endless=1 ;; esac
+done
+
+# Whether $1 is a tool proctor gives a lane to (FAST_BINARIES and HEAVY_BINARIES in
+# src/runs.js). `playwright` counts only when $2 says it runs tests: its other
+# commands install browsers or serve a report.
+verifies() {
+  case "$1" in
+    tsc | tsgo | tsrs | oxlint | eslint | biome | prettier | knip | vitest | jest) return 0 ;;
+    playwright) [ "$2" = test ] ;;
+    *) return 1 ;;
+  esac
+}
+
+route=
+if [ -z "$PROCTOR_JOB" ] && [ -z "$endless" ]; then
+  case "$name" in
+    bun)
+      case "$1" in
+        test) route=1 ;;
+        x | exec) verifies "${2##*/}" "$3" && route=1 ;;
+        run | --filter | -F | --filter=*)
+          # The script `bun [--filter x] run [--filter x] <script>` names, as scriptOf() in src/runs.js reads it.
+          script=
+          skip=
+          for arg in "$@"; do
+            if [ -n "$skip" ]; then
+              skip=
+              continue
+            fi
+            case "$arg" in
+              --filter | -F) skip=1 ;;
+              --filter=* | run) ;;
+              *)
+                script=$arg
+                break
+                ;;
+            esac
+          done
+          case "$script" in
+            *:watch) ;;
+            check | check:* | test | test:* | typecheck | typecheck:* | lint | lint:* | e2e | e2e:* | build | build:* | knip) route=1 ;;
+          esac
+          ;;
+      esac
+      ;;
+    bunx | npx)
+      # Flags come before the tool: `npx --yes tsc`, `bunx --bun vitest run`.
+      tool=
+      next=
+      for arg in "$@"; do
+        if [ -n "$tool" ]; then
+          next=$arg
+          break
+        fi
+        case "$arg" in
+          -*) ;;
+          *) tool=$arg ;;
+        esac
+      done
+      verifies "${tool##*/}" "$next" && route=1
+      ;;
+  esac
+fi
+
+if [ -n "$route" ]; then
+  exec node "$here/../src/cli.js" run -- "$real" "$@"
+fi
+exec "$real" "$@"

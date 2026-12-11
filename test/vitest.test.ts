@@ -1,0 +1,508 @@
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, test } from "bun:test";
+
+import { casEligible } from "../src/cas.js";
+import { laneOf } from "../src/runs.js";
+import {
+  buildVitestArgv,
+  computeVitestPackageKey,
+  computeVitestSelection,
+  expandVitestCommand,
+  expandVitestWorkspaceCommand,
+  saveVitestState,
+  vitestCacheDir,
+} from "../src/vitest.js";
+
+const cli = path.resolve(import.meta.dir, "..", "src", "cli.js");
+const dirs: string[] = [];
+
+function makeTempDir(prefix: string) {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  dirs.push(dir);
+  return dir;
+}
+
+function initGitRepo(dir: string) {
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+  execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
+}
+
+function gitCommitAll(dir: string, msg: string) {
+  execFileSync("git", ["add", "-A"], { cwd: dir });
+  execFileSync("git", ["commit", "-q", "-m", msg], { cwd: dir });
+}
+
+afterEach(() => {
+  while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true });
+});
+
+describe("vitest adapter detection & expansion", () => {
+  test("detects direct vitest run, runner wrappers, and package.json test scripts across bun/npm/pnpm/yarn", () => {
+    const dir = makeTempDir("proctor-vitest-expand-");
+    writeFileSync(
+      path.join(dir, "package.json"),
+      JSON.stringify({
+        name: "pkg-a",
+        scripts: {
+          test: "NODE_ENV=test vitest run",
+          "test:unit": "vitest run --pool=forks",
+          "test:complex": "vitest run && echo done",
+          "test:watch": "vitest",
+        },
+      }),
+    );
+
+    const direct = expandVitestCommand({ argv: ["vitest", "run"], cwd: dir });
+    expect(direct?.canSelect).toBe(true);
+    expect(direct?.positionals).toEqual([]);
+
+    const flagRun = expandVitestCommand({ argv: ["vitest", "--run"], cwd: dir });
+    expect(flagRun?.canSelect).toBe(true);
+
+    const bunxRun = expandVitestCommand({ argv: ["bunx", "vitest", "run"], cwd: dir });
+    expect(bunxRun?.canSelect).toBe(true);
+
+    const npxRun = expandVitestCommand({ argv: ["npx", "vitest", "run"], cwd: dir });
+    expect(npxRun?.canSelect).toBe(true);
+
+    const pnpmExec = expandVitestCommand({ argv: ["pnpm", "exec", "vitest", "run"], cwd: dir });
+    expect(pnpmExec?.canSelect).toBe(true);
+
+    for (const argv of [
+      ["bun", "run", "test"],
+      ["npm", "test"],
+      ["npm", "run", "test"],
+      ["pnpm", "test"],
+      ["pnpm", "run", "test"],
+      ["yarn", "test"],
+    ]) {
+      const exp = expandVitestCommand({ argv, cwd: dir });
+      expect(exp).toBeDefined();
+      expect(exp?.expandedFromScript).toBe("test");
+      expect(exp?.scriptEnv).toEqual({ NODE_ENV: "test" });
+      expect(exp?.canSelect).toBe(true);
+    }
+
+    // Targeted file commands must never be narrowed.
+    const targeted = expandVitestCommand({ argv: ["bun", "run", "test", "src/foo.test.ts"], cwd: dir });
+    expect(targeted?.canSelect).toBe(false);
+    expect(targeted?.positionals).toEqual(["src/foo.test.ts"]);
+
+    // Ineligible flags disable selection without rejecting the command.
+    const cov = expandVitestCommand({ argv: ["vitest", "run", "--coverage"], cwd: dir });
+    expect(cov?.canSelect).toBe(false);
+    const bail = expandVitestCommand({ argv: ["vitest", "run", "--bail=1"], cwd: dir });
+    expect(bail?.canSelect).toBe(false);
+
+    // Watch / UI / complex shell scripts are rejected completely.
+    expect(expandVitestCommand({ argv: ["vitest", "watch"], cwd: dir })).toBeUndefined();
+    expect(expandVitestCommand({ argv: ["vitest", "run", "--watch"], cwd: dir })).toBeUndefined();
+    expect(expandVitestCommand({ argv: ["vitest", "run", "--ui"], cwd: dir })).toBeUndefined();
+    expect(expandVitestCommand({ argv: ["bun", "run", "test:complex"], cwd: dir })).toBeUndefined();
+    expect(expandVitestCommand({ argv: ["bun", "run", "test:watch"], cwd: dir })).toBeUndefined();
+  });
+
+  test("expands workspace --filter commands for bun and pnpm including mixed packages", () => {
+    const root = makeTempDir("proctor-vitest-ws-");
+    mkdirSync(path.join(root, "packages", "alpha"), { recursive: true });
+    mkdirSync(path.join(root, "packages", "beta"), { recursive: true });
+    writeFileSync(
+      path.join(root, "package.json"),
+      JSON.stringify({ name: "root", workspaces: ["packages/*"] }),
+    );
+    writeFileSync(
+      path.join(root, "packages", "alpha", "package.json"),
+      JSON.stringify({ name: "@acme/alpha", scripts: { test: "vitest run" } }),
+    );
+    writeFileSync(
+      path.join(root, "packages", "beta", "package.json"),
+      JSON.stringify({ name: "@acme/beta", scripts: { test: "node --test" } }),
+    );
+
+    const bunTargets = expandVitestWorkspaceCommand({
+      argv: ["bun", "run", "--filter", "@acme/*", "test"],
+      cwd: root,
+    });
+    expect(bunTargets?.map((t) => [t.name, t.kind])).toEqual([
+      ["@acme/alpha", "vitest"],
+      ["@acme/beta", "passthrough"],
+    ]);
+
+    // `--filter '*'` must match scoped `@acme/*` packages as well as unscoped packages.
+    const starTargets = expandVitestWorkspaceCommand({
+      argv: ["bun", "run", "--filter", "*", "test"],
+      cwd: root,
+    });
+    expect(starTargets?.map((t) => t.name)).toEqual(["@acme/alpha", "@acme/beta"]);
+
+    const pnpmTargets = expandVitestWorkspaceCommand({
+      argv: ["pnpm", "--filter", "@acme/alpha", "test"],
+      cwd: root,
+    });
+    expect(pnpmTargets?.map((t) => [t.name, t.kind])).toEqual([["@acme/alpha", "vitest"]]);
+
+    // Dependency-graph filters (`...`) fall back safely.
+    expect(
+      expandVitestWorkspaceCommand({ argv: ["bun", "run", "--filter", "@acme/alpha...", "test"], cwd: root }),
+    ).toBeUndefined();
+  });
+
+  test("casEligible and laneOf cover vitest direct, wrapper, and npm/pnpm/yarn test commands", () => {
+    expect(casEligible(["vitest", "run"])).toBe(true);
+    expect(casEligible(["vitest", "watch"])).toBe(false);
+    expect(casEligible(["vitest", "run", "--ui"])).toBe(false);
+    expect(casEligible(["bunx", "vitest", "run"])).toBe(true);
+    expect(casEligible(["npx", "vitest", "run"])).toBe(true);
+    expect(casEligible(["npm", "test"])).toBe(true);
+    expect(casEligible(["pnpm", "run", "test"])).toBe(true);
+    expect(casEligible(["pnpm", "--filter", "@acme/*", "test"])).toBe(true);
+    expect(casEligible(["npm", "run", "e2e"])).toBe(false);
+
+    expect(laneOf(["vitest", "run"])).toBe("heavy");
+    expect(laneOf(["bunx", "vitest", "run"])).toBe("heavy");
+    expect(laneOf(["pnpm", "--filter", "@acme/*", "test"])).toBe("heavy");
+  });
+});
+
+describe("vitest selection soundness & cache isolation", () => {
+  test("selects changed code files since baseline and falls back to full run on any doubt", async () => {
+    const repo = makeTempDir("proctor-vitest-sel-");
+    const home = makeTempDir("proctor-vitest-home-");
+    initGitRepo(repo);
+
+    mkdirSync(path.join(repo, "packages", "dep", "src"), { recursive: true });
+    mkdirSync(path.join(repo, "packages", "app", "src"), { recursive: true });
+    writeFileSync(path.join(repo, "package.json"), JSON.stringify({ name: "root", workspaces: ["packages/*"] }));
+    writeFileSync(path.join(repo, "packages", "dep", "package.json"), JSON.stringify({ name: "@acme/dep" }));
+    writeFileSync(path.join(repo, "packages", "dep", "src", "index.ts"), "export const x = 1;\n");
+    writeFileSync(
+      path.join(repo, "packages", "app", "package.json"),
+      JSON.stringify({
+        name: "@acme/app",
+        dependencies: { "@acme/dep": "workspace:*" },
+        scripts: { test: "vitest run" },
+      }),
+    );
+    writeFileSync(path.join(repo, "packages", "app", "vitest.config.ts"), "export default {};\n");
+    writeFileSync(path.join(repo, "packages", "app", "src", "a.ts"), "export const a = 1;\n");
+    writeFileSync(path.join(repo, "packages", "app", "src", "fixture.json"), '{"v":1}\n');
+    gitCommitAll(repo, "init");
+
+    const appDir = path.join(repo, "packages", "app");
+    const expanded = expandVitestCommand({ argv: ["bun", "run", "test"], cwd: appDir })!;
+
+    // 1. Missing baseline -> full run.
+    const cold = await computeVitestSelection({
+      home,
+      worktree: repo,
+      cwd: appDir,
+      expanded,
+      env: {},
+      vitestVersion: "vitest/4.1.8",
+    });
+    expect(cold.mode).toBe("full");
+    expect(cold.reason).toBe("no-baseline");
+    saveVitestState(cold.statePath, cold.snapshot!);
+
+    // 2. Edit a .ts file inside package -> narrowed `related`.
+    writeFileSync(path.join(appDir, "src", "a.ts"), "export const a = 2;\n");
+    const narrowed = await computeVitestSelection({
+      home,
+      worktree: repo,
+      cwd: appDir,
+      expanded,
+      env: {},
+      vitestVersion: "vitest/4.1.8",
+    });
+    expect(narrowed.mode).toBe("related");
+    expect(narrowed.changedFiles).toEqual(["packages/app/src/a.ts"]);
+
+    // 3. Build argv includes `related`, `--run`, `--passWithNoTests`, `--maxWorkers`, and per-worktree fsModuleCache.
+    const cacheDir = vitestCacheDir(home, repo, "packages/app");
+    const relArgv = buildVitestArgv({
+      expanded,
+      selection: narrowed,
+      worktree: repo,
+      maxWorkers: 2,
+      cacheDir,
+      vitestMajor: 4,
+    });
+    expect(relArgv).toContain("related");
+    expect(relArgv).toContain("--run");
+    expect(relArgv).toContain("--passWithNoTests");
+    expect(relArgv).toContain("--maxWorkers=2");
+    expect(relArgv).toContain("--experimental.fsModuleCache");
+    expect(relArgv).toContain(`--experimental.fsModuleCachePath=${cacheDir}`);
+
+    // Vitest 3 omits `--experimental.fsModuleCache` and pairs `--minWorkers=1` with `--maxWorkers`.
+    const v3Argv = buildVitestArgv({
+      expanded,
+      selection: narrowed,
+      worktree: repo,
+      maxWorkers: 2,
+      cacheDir,
+      vitestMajor: 3,
+    });
+    expect(v3Argv).not.toContain("--experimental.fsModuleCache");
+    expect(v3Argv).toContain("--minWorkers=1");
+    expect(v3Argv).toContain("--maxWorkers=2");
+
+    // 4. Targeted command is never narrowed even when a baseline exists.
+    const targetedExp = expandVitestCommand({ argv: ["bun", "run", "test", "src/a.test.ts"], cwd: appDir })!;
+    const targetedSel = await computeVitestSelection({
+      home,
+      worktree: repo,
+      cwd: appDir,
+      expanded: targetedExp,
+      env: {},
+      vitestVersion: "vitest/4.1.8",
+    });
+    expect(targetedSel.mode).toBe("full");
+    expect(targetedSel.reason).toBe("targeted");
+
+    // 5. Merge-gate always runs full.
+    const gateSel = await computeVitestSelection({
+      home,
+      worktree: repo,
+      cwd: appDir,
+      expanded,
+      env: {},
+      vitestVersion: "vitest/4.1.8",
+      tier: "gate",
+    });
+    expect(gateSel.mode).toBe("full");
+    expect(gateSel.reason).toBe("merge-gate");
+
+    // 6. Non-code fixture edit inside package -> full fallback; top-level README.md -> narrowed `related`.
+    execFileSync("git", ["checkout", "-q", "--", "."], { cwd: repo });
+    writeFileSync(path.join(appDir, "README.md"), "# docs\n");
+    const docSel = await computeVitestSelection({
+      home,
+      worktree: repo,
+      cwd: appDir,
+      expanded,
+      env: {},
+      vitestVersion: "vitest/4.1.8",
+    });
+    expect(docSel.mode).toBe("related");
+    expect(docSel.changedFiles).toEqual(["packages/app/README.md"]);
+
+    rmSync(path.join(appDir, "README.md"));
+    writeFileSync(path.join(appDir, "src", "fixture.json"), '{"v":2}\n');
+    const fixtureSel = await computeVitestSelection({
+      home,
+      worktree: repo,
+      cwd: appDir,
+      expanded,
+      env: {},
+      vitestVersion: "vitest/4.1.8",
+    });
+    expect(fixtureSel.mode).toBe("full");
+    expect(fixtureSel.reason).toBe("non-code-pkg-file");
+
+    // 7. Workspace dependency edit -> full fallback.
+    execFileSync("git", ["checkout", "-q", "--", "."], { cwd: repo });
+    writeFileSync(path.join(repo, "packages", "dep", "src", "index.ts"), "export const x = 2;\n");
+    const depSel = await computeVitestSelection({
+      home,
+      worktree: repo,
+      cwd: appDir,
+      expanded,
+      env: {},
+      vitestVersion: "vitest/4.1.8",
+    });
+    expect(depSel.mode).toBe("full");
+    expect(depSel.reason).toBe("workspace-dep-changed");
+
+    // 8. Config edit -> full fallback.
+    execFileSync("git", ["checkout", "-q", "--", "."], { cwd: repo });
+    writeFileSync(path.join(appDir, "vitest.config.ts"), "export default { test: {} };\n");
+    const cfgSel = await computeVitestSelection({
+      home,
+      worktree: repo,
+      cwd: appDir,
+      expanded,
+      env: {},
+      vitestVersion: "vitest/4.1.8",
+    });
+    expect(cfgSel.mode).toBe("full");
+    expect(cfgSel.reason).toBe("config-or-env-changed");
+
+    // 9. Deleted file -> full fallback.
+    execFileSync("git", ["checkout", "-q", "--", "."], { cwd: repo });
+    rmSync(path.join(appDir, "src", "a.ts"));
+    const delSel = await computeVitestSelection({
+      home,
+      worktree: repo,
+      cwd: appDir,
+      expanded,
+      env: {},
+      vitestVersion: "vitest/4.1.8",
+    });
+    expect(delSel.mode).toBe("full");
+    expect(delSel.reason).toBe("file-deleted");
+  });
+
+  test("end-to-end CLI runs full -> CAS hit -> related -> per-worktree cache isolation", () => {
+    const repo = makeTempDir("proctor-vitest-e2e-");
+    const wt2 = makeTempDir("proctor-vitest-wt2-");
+    const home = makeTempDir("proctor-vitest-e2e-home-");
+    initGitRepo(repo);
+
+    mkdirSync(path.join(repo, "node_modules", ".bin"), { recursive: true });
+    mkdirSync(path.join(repo, "src"), { recursive: true });
+    const argsLog = path.join(home, "vitest-invocations.jsonl");
+
+    // Fake local vitest binary that logs its exact argv & cwd.
+    const fakeVitest = `#!/usr/bin/env node
+const fs = require("node:fs");
+if (process.argv.includes("--version")) {
+  console.log("vitest/4.1.8 darwin-arm64 node-v24.0.0");
+  process.exit(0);
+}
+fs.appendFileSync(${JSON.stringify(argsLog)}, JSON.stringify({ cwd: process.cwd(), argv: process.argv.slice(2) }) + "\\n");
+console.log("PASS");
+`;
+    const binPath = path.join(repo, "node_modules", ".bin", "vitest");
+    writeFileSync(binPath, fakeVitest);
+    chmodSync(binPath, 0o755);
+
+    writeFileSync(path.join(repo, "package.json"), JSON.stringify({ name: "e2e", scripts: { test: "vitest run" } }));
+    writeFileSync(path.join(repo, "bun.lock"), "{}\n");
+    writeFileSync(path.join(repo, ".gitignore"), "node_modules/\n");
+    writeFileSync(path.join(repo, "src", "math.ts"), "export const add = (a, b) => a + b;\n");
+    gitCommitAll(repo, "init");
+
+    // Create linked worktree with its own fake local vitest binary.
+    rmSync(wt2, { recursive: true, force: true });
+    execFileSync("git", ["worktree", "add", "-q", "--detach", wt2, "HEAD"], { cwd: repo });
+    mkdirSync(path.join(wt2, "node_modules", ".bin"), { recursive: true });
+    const binPath2 = path.join(wt2, "node_modules", ".bin", "vitest");
+    writeFileSync(binPath2, fakeVitest);
+    chmodSync(binPath2, 0o755);
+
+    const env = {
+      ...process.env,
+      PROCTOR_HOME: home,
+      PROCTOR_CAS_DIR: path.join(home, "verdicts"),
+      PROCTOR_CAS_VERIFY: "0",
+      PROCTOR_SLOTS: "off",
+    };
+
+    // 1. Cold full run in repo.
+    execFileSync("node", [cli, "run", "bun", "run", "test"], { cwd: repo, env });
+    // 2. Identical tree in wt2 hits CAS (0 new vitest invocations!).
+    execFileSync("node", [cli, "run", "bun", "run", "test"], { cwd: wt2, env });
+    // 3. Edit src/math.ts in repo -> narrowed `vitest related`.
+    writeFileSync(path.join(repo, "src", "math.ts"), "export const add = (a, b) => a + b + 0;\n");
+    execFileSync("node", [cli, "run", "bun", "run", "test"], { cwd: repo, env });
+    // 4. Edit src/math.ts differently in wt2 -> inherits clean-HEAD repo baseline -> narrowed `related` with wt2's own cache dir.
+    writeFileSync(path.join(wt2, "src", "math.ts"), "export const add = (a, b) => a + b + 1;\n");
+    execFileSync("node", [cli, "run", "bun", "run", "test"], { cwd: wt2, env });
+    // 5. Edit vitest.config.ts in wt2 -> falls back to full `run`.
+    writeFileSync(path.join(wt2, "vitest.config.ts"), "export default {};\n");
+    execFileSync("node", [cli, "run", "bun", "run", "test"], { cwd: wt2, env });
+    // 6. Targeted single-file run never narrows and admits on the fast lane.
+    execFileSync("node", [cli, "run", "bun", "run", "test", "src/math.test.ts"], { cwd: repo, env });
+
+    const calls = readFileSync(argsLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    expect(calls).toHaveLength(5);
+    expect(calls[0].argv[0]).toBe("run");
+    expect(calls[1].argv[0]).toBe("related");
+    expect(calls[1].argv).toContain("--passWithNoTests");
+    expect(calls[2].argv[0]).toBe("related");
+    expect(calls[3].argv[0]).toBe("run");
+    expect(calls[4].argv[0]).toBe("run");
+    expect(calls[4].argv).toContain("src/math.test.ts");
+
+    const runs = readFileSync(path.join(home, "runs.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    expect(runs.at(-1)?.admittedLane).toBe("fast");
+
+    const cacheFlag0 = calls[0].argv.find((a: string) => a.startsWith("--experimental.fsModuleCachePath="));
+    const cacheFlag2 = calls[2].argv.find((a: string) => a.startsWith("--experimental.fsModuleCachePath="));
+    expect(cacheFlag0).toBeDefined();
+    expect(cacheFlag2).toBeDefined();
+    expect(cacheFlag0).not.toBe(cacheFlag2);
+
+    execFileSync("git", ["worktree", "remove", "--force", wt2], { cwd: repo });
+  }, 30_000);
+
+  test("per-package content key shares verdicts across worktrees when unrelated files or packages change, and invalidates on dep edit", async () => {
+    const repo = makeTempDir("proctor-vitest-pkgkey-");
+    const wt2 = makeTempDir("proctor-vitest-pkgkey-wt2-");
+    initGitRepo(repo);
+
+    mkdirSync(path.join(repo, "packages", "dep", "src"), { recursive: true });
+    mkdirSync(path.join(repo, "packages", "a", "src"), { recursive: true });
+    mkdirSync(path.join(repo, "packages", "b", "src"), { recursive: true });
+    writeFileSync(path.join(repo, "package.json"), JSON.stringify({ name: "root", workspaces: ["packages/*"] }));
+    writeFileSync(path.join(repo, "bun.lock"), "{}\n");
+    writeFileSync(path.join(repo, "README.md"), "hello\n");
+    writeFileSync(path.join(repo, "packages", "dep", "package.json"), JSON.stringify({ name: "@acme/dep" }));
+    writeFileSync(path.join(repo, "packages", "dep", "src", "index.ts"), "export const d = 1;\n");
+    writeFileSync(
+      path.join(repo, "packages", "a", "package.json"),
+      JSON.stringify({ name: "@acme/a", dependencies: { "@acme/dep": "workspace:*" }, scripts: { test: "vitest run" } }),
+    );
+    writeFileSync(path.join(repo, "packages", "a", "src", "a.ts"), "export const a = 1;\n");
+    writeFileSync(
+      path.join(repo, "packages", "b", "package.json"),
+      JSON.stringify({ name: "@acme/b", scripts: { test: "vitest run" } }),
+    );
+    writeFileSync(path.join(repo, "packages", "b", "src", "b.ts"), "export const b = 1;\n");
+    gitCommitAll(repo, "init");
+
+    rmSync(wt2, { recursive: true, force: true });
+    execFileSync("git", ["worktree", "add", "-q", "--detach", wt2, "HEAD"], { cwd: repo });
+
+    const expA1 = expandVitestCommand({ argv: ["bun", "run", "test"], cwd: path.join(repo, "packages", "a") })!;
+    const expA2 = expandVitestCommand({ argv: ["bun", "run", "test"], cwd: path.join(wt2, "packages", "a") })!;
+
+    const k1 = await computeVitestPackageKey({
+      worktree: repo,
+      cwd: path.join(repo, "packages", "a"),
+      repo: "acme",
+      expanded: expA1,
+      env: {},
+      vitestVersion: "vitest/4.1.8",
+    });
+    expect(k1).toBeDefined();
+
+    // Edit README.md and sibling package b in wt2: @acme/a's key MUST stay identical!
+    writeFileSync(path.join(wt2, "README.md"), "changed docs\n");
+    writeFileSync(path.join(wt2, "packages", "b", "src", "b.ts"), "export const b = 999;\n");
+    const k2 = await computeVitestPackageKey({
+      worktree: wt2,
+      cwd: path.join(wt2, "packages", "a"),
+      repo: "acme",
+      expanded: expA2,
+      env: {},
+      vitestVersion: "vitest/4.1.8",
+    });
+    expect(k2).toBe(k1);
+
+    // Edit workspace dependency @acme/dep in wt2: @acme/a's key MUST change!
+    writeFileSync(path.join(wt2, "packages", "dep", "src", "index.ts"), "export const d = 2;\n");
+    const k3 = await computeVitestPackageKey({
+      worktree: wt2,
+      cwd: path.join(wt2, "packages", "a"),
+      repo: "acme",
+      expanded: expA2,
+      env: {},
+      vitestVersion: "vitest/4.1.8",
+    });
+    expect(k3).not.toBe(k1);
+
+    execFileSync("git", ["worktree", "remove", "--force", wt2], { cwd: repo });
+  });
+});

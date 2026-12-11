@@ -1,0 +1,66 @@
+{
+  "name": "@valuin/proctor",
+  "version": "0.1.0",
+  "private": true,
+  "description": "One machine-wide budget for test, typecheck, lint and e2e runs across every repository and worktree on a machine: two scheduling lanes, memory-pressure-aware parallelism, orphan Postgres sweeping and a cross-worktree cache of passing results.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/valuin/proctor.git"
+  },
+  "homepage": "https://github.com/valuin/proctor#readme",
+  "bugs": {
+    "url": "https://github.com/valuin/proctor/issues"
+  },
+  "keywords": [
+    "test",
+    "ci",
+    "scheduler",
+    "worktree",
+    "cache",
+    "bun",
+    "agents",
+    "monorepo"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "src/*.js",
+    "src/*.d.ts",
+    "shims/",
+    "scripts/"
+  ],
+  "exports": {
+    ".": {
+      "types": "./src/slots.d.ts",
+      "default": "./src/slots.js"
+    },
+    "./runs": {
+      "types": "./src/runs.d.ts",
+      "default": "./src/runs.js"
+    },
+    "./pressure": {
+      "types": "./src/pressure.d.ts",
+      "default": "./src/pressure.js"
+    },
+    "./sweeper": {
+      "types": "./src/sweeper.d.ts",
+      "default": "./src/sweeper.js"
+    },
+    "./cas": {
+      "types": "./src/cas.d.ts",
+      "default": "./src/cas.js"
+    }
+  },
+  "scripts": {
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.3"
+  },
+  "bin": {
+    "proctor": "./src/cli.js"
+  }
+}

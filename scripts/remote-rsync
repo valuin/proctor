@@ -1,0 +1,60 @@
+#!/bin/sh
+# A PROCTOR_REMOTE program: runs a heavy job on another machine over SSH.
+#
+#   remote-rsync <worktree> -- <command...>
+#   remote-rsync --runtime <worktree> -- <bin>
+#
+# Syncs the worktree (without node_modules) and its last 30 commits to
+# ~/proctor/<repo>/<worktree name> on PROCTOR_REMOTE_HOST, installs Bun dependencies
+# when the worktree has a bun.lock, and runs the command there from PROCTOR_REMOTE_CWD.
+# One job at a time runs in each remote worktree. Exits with the command's exit code.
+# With --runtime it syncs nothing and prints one line naming the host, its OS and
+# <bin>'s version there, which proctor keys the run's cached pass on.
+#
+#   PROCTOR_REMOTE_HOST   SSH host to run on (required); the remote needs git, rsync and flock
+#   PROCTOR_REMOTE_SSH    SSH command (default: ssh)
+#   PROCTOR_REMOTE_WAKE   command to run once when the host doesn't answer, e.g. to resume a paused VM
+set -eu
+
+probe=
+[ "$1" = --runtime ] && { probe=1; shift; }
+worktree=$1
+shift 2
+host=${PROCTOR_REMOTE_HOST:?set PROCTOR_REMOTE_HOST}
+ssh=${PROCTOR_REMOTE_SSH:-ssh}
+cache=${PROCTOR_REMOTE_CACHE:-${TMPDIR:-/tmp}/proctor-remote}
+
+if ! $ssh -o ConnectTimeout=8 "$host" true 2>/dev/null; then
+  [ -n "${PROCTOR_REMOTE_WAKE:-}" ] || { echo "proctor remote: $host does not answer" >&2; exit 255; }
+  sh -c "$PROCTOR_REMOTE_WAKE" >&2
+fi
+
+if [ -n "$probe" ]; then
+  bin=$(printf '%s' "$1" | sed "s/'/'\\\\''/g")
+  exec $ssh "$host" "v=\$('$bin' --version 2>/dev/null | head -n 1); echo \"$host \$(uname -sm) \${v:-unknown}\""
+fi
+
+common=$(git -C "$worktree" rev-parse --path-format=absolute --git-common-dir)
+repo=$(basename "$(dirname "$common")")
+sha=$(git -C "$worktree" rev-parse HEAD)
+dir=proctor/$repo/$(basename "$worktree")
+
+# Shallow history: enough for git-reading tests, without copying the whole object store.
+history=$cache/$repo.git
+[ -d "$history" ] || git init -q --bare "$history"
+git -C "$history" fetch -q --depth=30 \
+  --upload-pack='git -c uploadpack.allowAnySHA1InWant=true upload-pack' "file://$common" "$sha"
+
+$ssh "$host" "mkdir -p $dir"
+rsync -a --delete -e "$ssh" "$history/" "$host:$dir/.git/"
+rsync -a --delete --exclude=/.git --exclude=/.proctor-\* --exclude=node_modules -e "$ssh" "$worktree/" "$host:$dir/"
+
+quoted=
+for arg in "$@"; do
+  quoted="$quoted '$(printf '%s' "$arg" | sed "s/'/'\\\\''/g")'"
+done
+cwd=${PROCTOR_REMOTE_CWD:-.}
+exec $ssh "$host" "cd $dir && exec flock .proctor-lock sh -c '
+  git config core.bare false && git update-ref HEAD $sha && git reset -q &&
+  if [ -f bun.lock ]; then bun install --frozen-lockfile >.proctor-install.log 2>&1 || { cat .proctor-install.log; exit 1; }; fi &&
+  cd \"\$0\" && exec \"\$@\"' '$cwd' $quoted"

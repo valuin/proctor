@@ -1,0 +1,326 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { remoteReasonOf } from "../src/remote.js";
+
+const cli = path.join(import.meta.dir, "..", "src", "cli.js");
+
+let home: string;
+
+beforeEach(() => {
+  home = mkdtempSync(path.join(tmpdir(), "proctor-remote-home-"));
+});
+
+afterEach(() => {
+  rmSync(home, { recursive: true, force: true });
+});
+
+describe("remoteReasonOf", () => {
+  const heavyRoot = () => path.join(home, "slots", "heavy");
+  const on = { PROCTOR_REMOTE: "/bin/remote", PROCTOR_REMOTE_REPOS: "web, api" };
+  // `cap: null` stands for slots off.
+  const reason = (env: NodeJS.ProcessEnv, cap: number | null = 1, repo = "api") =>
+    remoteReasonOf({ repo, lane: "heavy", heavyRoot: heavyRoot(), cap: () => cap ?? undefined, env });
+  const holdSlot = () => {
+    mkdirSync(path.join(heavyRoot(), "slot-0"), { recursive: true });
+    writeFileSync(path.join(heavyRoot(), "slot-0", "pid"), String(process.pid));
+  };
+
+  test("stays local unless a program is set and the repo is listed", () => {
+    holdSlot();
+    expect(reason({})).toBeUndefined();
+    expect(reason({ PROCTOR_REMOTE_REPOS: "api" })).toBeUndefined();
+    expect(reason(on, 1, "other")).toBeUndefined();
+    expect(reason(on)).toBe("full");
+  });
+
+  test("covers every repo when PROCTOR_REMOTE_REPOS is unset", () => {
+    holdSlot();
+    expect(reason({ PROCTOR_REMOTE: "/bin/remote" }, 1, "other")).toBe("full");
+  });
+
+  test("goes remote when every heavy slot is held, and stays local while one is free", () => {
+    expect(reason(on)).toBeUndefined();
+    holdSlot();
+    expect(reason(on, 2)).toBeUndefined();
+    expect(reason(on, 1)).toBe("full");
+  });
+
+  test("goes remote when jobs already wait for the heavy lane", () => {
+    mkdirSync(path.join(heavyRoot(), "queue"), { recursive: true });
+    writeFileSync(
+      path.join(heavyRoot(), "queue", "w.json"),
+      JSON.stringify({ id: "w", pid: process.pid, priority: 60_000, enqueuedAt: Date.now() }),
+    );
+    expect(reason(on, 4)).toBe("queued");
+  });
+
+  test("a brief job waits here even when the lane is full, unless asked or forced", () => {
+    holdSlot();
+    const brief = (env: NodeJS.ProcessEnv, asked = false) =>
+      remoteReasonOf({ repo: "api", lane: "heavy", asked, brief: true, heavyRoot: heavyRoot(), cap: () => 1, env });
+    expect(reason(on)).toBe("full");
+    expect(brief(on)).toBeUndefined();
+    expect(brief(on, true)).toBe("asked");
+    expect(brief({ ...on, PROCTOR_REMOTE_FORCE: "1" })).toBe("forced");
+  });
+
+  test("stays local with slots off, unless forced", () => {
+    holdSlot();
+    expect(reason(on, null)).toBeUndefined();
+    expect(reason({ ...on, PROCTOR_REMOTE_FORCE: "1" }, null)).toBe("forced");
+  });
+
+  test("--remote sends a job in any lane, but only from a listed repo", () => {
+    const asked = (env: NodeJS.ProcessEnv, repo = "api") =>
+      remoteReasonOf({ repo, lane: "fast", asked: true, heavyRoot: heavyRoot(), cap: () => 4, env });
+    expect(asked(on)).toBe("asked");
+    expect(asked(on, "other")).toBeUndefined();
+    expect(asked({ PROCTOR_REMOTE_REPOS: "api" })).toBeUndefined();
+    expect(remoteReasonOf({ repo: "api", lane: "fast", heavyRoot: heavyRoot(), cap: () => 4, env: { ...on, PROCTOR_REMOTE_FORCE: "1" } })).toBeUndefined();
+  });
+});
+
+describe("proctor run with a remote heavy lane", () => {
+  let repo: string;
+  let program: string;
+  let record: string;
+
+  beforeEach(() => {
+    repo = realpathSync(mkdtempSync(path.join(tmpdir(), "proctor-remote-repo-")));
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    mkdirSync(path.join(repo, "sub"));
+    record = path.join(home, "record.json");
+    program = path.join(home, "fake-remote");
+    writeFileSync(
+      program,
+      `#!/bin/sh\nnode -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify({ args: process.argv.slice(2), cwd: process.env.PROCTOR_REMOTE_CWD, cache: process.env.PROCTOR_REMOTE_CACHE }))' "${record}" "$@"\nexit 3\n`,
+    );
+    chmodSync(program, 0o755);
+  });
+
+  afterEach(() => {
+    rmSync(repo, { recursive: true, force: true });
+  });
+
+  const proctor = (args: string[], env: Record<string, string>) =>
+    spawnSync(process.execPath, [cli, "run", ...args], {
+      cwd: path.join(repo, "sub"),
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PROCTOR_HOME: home,
+        PROCTOR_CAS: "off",
+        PROCTOR_SWEEP: "off",
+        PROCTOR_JOB: "1",
+        PROCTOR_REMOTE: program,
+        PROCTOR_REMOTE_REPOS: path.basename(repo),
+        ...env,
+      },
+    });
+
+  test("hands the job to the program from the same folder, and logs its exit", () => {
+    const res = proctor(["--lane", "heavy", "--", "bun", "test", "a.test.ts"], {
+      PROCTOR_REMOTE_FORCE: "1",
+      PROCTOR_REMOTE_CORES: "4",
+    });
+    expect(res.status).toBe(3);
+    expect(res.stderr).toContain("heavy lane forced: running on fake-remote");
+    expect(JSON.parse(readFileSync(record, "utf8"))).toEqual({
+      args: [repo, "--", "bun", "test", "--parallel=4", "a.test.ts"],
+      cwd: "sub",
+      cache: path.join(home, "remote"),
+    });
+    const lines = readFileSync(path.join(home, "runs.jsonl"), "utf8").trim().split("\n");
+    const line = JSON.parse(lines.at(-1) ?? "{}");
+    expect(line).toMatchObject({ remote: "forced", lane: "heavy", exit: 3, waitMs: 0, repo: path.basename(repo) });
+  });
+
+  test("a tool the shim names by its path here goes to the remote by name", () => {
+    const res = proctor(["--lane", "heavy", "--", "/opt/tools/bin/bun", "test", "a.test.ts"], { PROCTOR_REMOTE_FORCE: "1" });
+    expect(res.status).toBe(3);
+    expect(JSON.parse(readFileSync(record, "utf8")).args).toEqual([repo, "--", "bun", "test", "a.test.ts"]);
+    proctor(["--remote", "--", "./scripts/check.sh"], {});
+    expect(JSON.parse(readFileSync(record, "utf8")).args).toEqual([repo, "--", "./scripts/check.sh"]);
+  });
+
+  test("a bun test that names a test file or two runs here even with the heavy lane full", () => {
+    writeFileSync(path.join(repo, "sub", "a.test.ts"), 'import { test } from "bun:test";\ntest("here", () => {});\n');
+    mkdirSync(path.join(home, "slots", "heavy", "slot-0"), { recursive: true });
+    writeFileSync(path.join(home, "slots", "heavy", "slot-0", "pid"), String(process.pid));
+    const env = { PROCTOR_SLOTS: "1", PROCTOR_FAST_SLOTS: "2", PROCTOR_CAS: "on", PROCTOR_JOB: "" };
+    const named = proctor(["--", "bun", "test", "a.test.ts"], env);
+    expect(named.status).toBe(0);
+    expect(named.stderr).not.toContain("running on");
+    expect(existsSync(record)).toBe(false);
+
+    const whole = proctor(["--", "bun", "run", "build"], env);
+    expect(whole.status).toBe(3);
+    expect(whole.stderr).toContain("heavy lane full: running on fake-remote");
+  });
+
+  test("--remote sends a fast job too, and refuses rather than run here when it can't", () => {
+    const sent = proctor(["--remote", "--", "sh", "-c", "echo here"], {});
+    expect(sent.status).toBe(3);
+    expect(sent.stdout).not.toContain("here");
+    expect(sent.stderr).toContain("--remote: running on fake-remote");
+    expect(JSON.parse(readFileSync(record, "utf8")).args).toEqual([repo, "--", "sh", "-c", "echo here"]);
+
+    const refused = proctor(["--remote", "--", "sh", "-c", "echo here"], { PROCTOR_REMOTE_REPOS: "other" });
+    expect(refused.status).toBe(2);
+    expect(refused.stdout).not.toContain("here");
+    expect(refused.stderr).toContain(`${path.basename(repo)} in PROCTOR_REMOTE_REPOS when that is set`);
+  });
+
+  test("a job the program could not start runs here, unless it was sent with --remote", () => {
+    const unstarted = path.join(home, "unstarted");
+    writeFileSync(unstarted, "#!/bin/sh\necho 'box does not answer' >&2\nexit 75\n");
+    chmodSync(unstarted, 0o755);
+    const sent = proctor(["--lane", "heavy", "--", "sh", "-c", "echo here"], { PROCTOR_REMOTE: unstarted, PROCTOR_REMOTE_FORCE: "1" });
+    expect(sent.status).toBe(0);
+    expect(sent.stdout).toContain("here");
+    expect(sent.stderr).toContain("unstarted could not start it, so it runs here");
+    const lines = readFileSync(path.join(home, "runs.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(lines.at(-2)).toMatchObject({ remote: "forced", exit: 75, fallback: "local" });
+    expect(lines.at(-1)).toMatchObject({ exit: 0 });
+    expect(lines.at(-1).remote).toBeUndefined();
+
+    const asked = proctor(["--remote", "--", "sh", "-c", "echo here"], { PROCTOR_REMOTE: unstarted });
+    expect(asked.status).toBe(75);
+    expect(asked.stdout).not.toContain("here");
+  });
+
+  test("a fast job, or a free heavy lane, runs here", () => {
+    const fast = proctor(["--lane", "fast", "--", "sh", "-c", "echo here"], { PROCTOR_REMOTE_FORCE: "1" });
+    expect(fast.status).toBe(0);
+    expect(fast.stdout).toContain("here");
+    const free = proctor(["--lane", "heavy", "--", "sh", "-c", "echo here"], { PROCTOR_SLOTS: "4" });
+    expect(free.status).toBe(0);
+    expect(free.stdout).toContain("here");
+    expect(free.stderr).not.toContain("running on");
+  });
+});
+
+describe("proctor-cas verdicts from remote runs", () => {
+  let repo: string;
+  let calls: string;
+  let runtime: string;
+  let exitCode: string;
+  let program: string;
+
+  beforeEach(() => {
+    repo = realpathSync(mkdtempSync(path.join(tmpdir(), "proctor-remote-cas-")));
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    mkdirSync(path.join(repo, "sub"));
+    writeFileSync(path.join(repo, "sub", "a.test.ts"), 'import { test } from "bun:test";\ntest("local", () => {});\n');
+    calls = path.join(home, "calls");
+    runtime = path.join(home, "runtime");
+    exitCode = path.join(home, "exit");
+    program = path.join(home, "fake-remote");
+    // Answers --runtime from a file, so a test can change the remote's runtime without touching the env.
+    writeFileSync(
+      program,
+      `#!/bin/sh
+if [ "$1" = --runtime ]; then echo "probe $4" >> "${calls}"; exec cat "${runtime}"; fi
+echo run >> "${calls}"
+echo "remote out"
+echo "remote err" >&2
+exit $(cat "${exitCode}")
+`,
+    );
+    chmodSync(program, 0o755);
+    writeFileSync(runtime, "box Linux x86_64 1.3.4\n");
+    writeFileSync(exitCode, "0");
+  });
+
+  afterEach(() => {
+    rmSync(repo, { recursive: true, force: true });
+  });
+
+  const proctor = (args: string[]) =>
+    spawnSync(process.execPath, [cli, "run", ...args], {
+      cwd: path.join(repo, "sub"),
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PROCTOR_HOME: home,
+        PROCTOR_CAS: "on",
+        PROCTOR_CAS_VERIFY: "0",
+        PROCTOR_RTS: "off",
+        PROCTOR_SWEEP: "off",
+        PROCTOR_JOB: "1",
+        PROCTOR_REMOTE: program,
+        PROCTOR_REMOTE_REPOS: path.basename(repo),
+      },
+    });
+  const remote = (...extra: string[]) => proctor(["--remote", ...extra, "--", "bun", "test", "a.test.ts"]);
+  const callLog = () => readFileSync(calls, "utf8").trim().split("\n");
+  const lastRun = () => JSON.parse(readFileSync(path.join(home, "runs.jsonl"), "utf8").trim().split("\n").at(-1) ?? "{}");
+
+  test("a remote pass replays for the next identical remote run without shipping it", () => {
+    const first = remote();
+    expect(first.status).toBe(0);
+    expect(first.stdout).toContain("remote out");
+    expect(first.stderr).toContain("remote err");
+    const ran = lastRun();
+    expect(ran).toMatchObject({ remote: "asked", cas: "miss", exit: 0 });
+    expect(readFileSync(ran.logPath, "utf8")).toContain("remote out");
+
+    const again = remote();
+    expect(again.status).toBe(0);
+    expect(again.stdout).toBe("remote out\n");
+    expect(again.stderr).toContain("remote err");
+    expect(again.stderr).toContain("[proctor-cas] hit");
+    expect(again.stderr).not.toContain("running on");
+    expect(lastRun()).toMatchObject({ remote: "asked", cas: "hit", casKey: ran.casKey, exit: 0 });
+    expect(callLog()).toEqual(["probe bun", "run", "probe bun"]);
+  });
+
+  test("the runtime is asked for the tool's name when the shim gave its path here", () => {
+    expect(proctor(["--remote", "--", "/opt/tools/bin/bun", "test", "a.test.ts"]).status).toBe(0);
+    expect(callLog()).toEqual(["probe bun", "run"]);
+  });
+
+  test("a remote pass never replays here, or on a remote that reports another runtime", () => {
+    expect(remote().status).toBe(0);
+
+    const here = proctor(["--lane", "fast", "--", "bun", "test", "a.test.ts"]);
+    expect(here.status).toBe(0);
+    expect(here.stdout).not.toContain("remote out");
+    expect(here.stderr).not.toContain("[proctor-cas] hit");
+    expect(lastRun()).toMatchObject({ cas: "miss" });
+    expect(lastRun().remote).toBeUndefined();
+
+    // A local pass doesn't replay remotely either.
+    expect(remote().stdout).toBe("remote out\n");
+    expect(lastRun()).toMatchObject({ remote: "asked", cas: "hit" });
+
+    writeFileSync(runtime, "box Linux x86_64 1.3.5\n");
+    const upgraded = remote();
+    expect(upgraded.stderr).not.toContain("[proctor-cas] hit");
+    expect(lastRun()).toMatchObject({ remote: "asked", cas: "miss" });
+    expect(callLog().filter((c) => c === "run")).toHaveLength(2);
+  });
+
+  test("a failing run, an unanswered --runtime, --no-cas and a merge-gate run store nothing", () => {
+    writeFileSync(exitCode, "3");
+    expect(remote().status).toBe(3);
+    expect(remote().status).toBe(3);
+    expect(lastRun()).toMatchObject({ cas: "miss", exit: 3 });
+
+    writeFileSync(exitCode, "0");
+    rmSync(runtime);
+    const unanswered = remote();
+    expect(unanswered.status).toBe(0);
+    expect(unanswered.stderr).toContain("fake-remote --runtime gave no answer");
+    expect(lastRun()).toMatchObject({ cas: "bypass" });
+
+    writeFileSync(calls, "");
+    expect(remote("--no-cas").status).toBe(0);
+    expect(remote("--tier", "gate").status).toBe(0);
+    expect(callLog()).toEqual(["run", "run"]);
+  });
+});
