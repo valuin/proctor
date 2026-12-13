@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { planSync, shallowTails, shq, snapshotTree } from "../src/remote-git.js";
+import { planSync, shallowTails, shq, snapshotTree } from "../src/remote-git.ts";
 
 const program = path.join(import.meta.dir, "..", "scripts", "remote-git");
 

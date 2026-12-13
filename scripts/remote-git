@@ -1,5 +1,10 @@
 #!/bin/sh
 # A PROCTOR_REMOTE program: runs a job on another machine over one shared SSH connection,
 # sending the worktree as git objects. Usage, behaviour and variables are at the top of
-# src/remote-git.js.
-exec node "$(dirname "$0")/../src/remote-git.js" "$@"
+# src/remote-git.ts.
+#
+# Node's compile cache saves the ~25 ms it takes to strip the types from that file on each
+# start. proctor sets it for the programs it runs; this folder is Node's default, for a run
+# started some other way.
+export NODE_COMPILE_CACHE="${NODE_COMPILE_CACHE:-${TMPDIR:-/tmp}/node-compile-cache}"
+exec node "$(dirname "$0")/../src/remote-git.ts" "$@"

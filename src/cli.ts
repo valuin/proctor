@@ -1,0 +1,1372 @@
+#!/usr/bin/env node
+// proctor run [--lane fast|heavy] [--tier inner|gate] [--no-cas] [--remote] [--] <command...>
+// proctor status
+// proctor report [--since <date>]
+// proctor sweep [--dry-run] [--max-age <minutes>] [--quiet]
+// proctor cas <stats|clear>
+// proctor warm [list|stop [<name>] [--force]]
+// proctor last-fail
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { availableParallelism, loadavg, tmpdir } from "node:os";
+import path from "node:path";
+
+import * as v from "valibot";
+
+import type { ExpandedBunTest, WorkspaceTestTarget } from "./bun-test.ts";
+import { discoverTestFiles, expandBunTestCommand, expandBunWorkspaceTestCommand } from "./bun-test.ts";
+import type { CasMode, GateTier } from "./cas.ts";
+import { casEligible, casModeOf, clearVerdicts, computeCasKey, tierOf, verdictsDir, verdictStats, verifyEveryOf } from "./cas.ts";
+import type { Tee } from "./job.ts";
+import {
+  activeJobs,
+  appendLog,
+  cliFile,
+  enterSlot,
+  exitCodeOf,
+  home,
+  logFile,
+  replayOrClaim,
+  replayTail,
+  runHead,
+  runTail,
+  settleVerdict,
+  slotCountNow,
+  spawnJob,
+  startTee,
+} from "./job.ts";
+import { bunParallelFor, pgliteSnapEnabled, sampleMemoryPressure } from "./pressure.ts";
+import type { FileVerdict, JunitFileResult } from "./rts.ts";
+import {
+  computeBaseContextHash,
+  computeTraceVerdictKey,
+  dropFileVerdict,
+  FileHasher,
+  loadFileTimings,
+  makeWholeTreeKeyFactory,
+  parseJunitReport,
+  FileTrace,
+  readFileTrace,
+  readFileVerdict,
+  fileClaimFile,
+  rtsModeOf,
+  rtsStats,
+  saveFileTimings,
+  traceStableAcrossRun,
+  writeFileTrace,
+  writeFileVerdict,
+} from "./rts.ts";
+import type { GitPlace, Lane, Role } from "./runs.ts";
+import {
+  commandFor,
+  e2eSlotsOf,
+  gitPlace,
+  injectBunParallel,
+  isE2eRun,
+  laneOf,
+  lastFailOf,
+  runRows,
+  repoConfigOf,
+  roleOf,
+  slotCountFor,
+  slotPolicyForLane,
+  typicalMsOf,
+} from "./runs.ts";
+import type { RemoteReason } from "./remote.ts";
+import { acquire, type Lease, stillHeld } from "./lease.js";
+import { NOT_STARTED, remoteArgvOf, remoteReasonOf, remoteRuntime, runRemote } from "./remote.ts";
+import { countHeldSlots, hasQueuedWaiters } from "./slots.js";
+import { readJson } from "./store.ts";
+import { sweepOrphanPostgres } from "./sweeper.ts";
+import { listWarm, reapWarm, stopWarm, useWarm } from "./warm.ts";
+import type { ExpandedVitest, VitestWorkspaceContext, WorkspaceVitestTarget } from "./vitest.ts";
+import {
+  buildVitestArgv,
+  computeVitestPackageKey,
+  computeVitestSelection,
+  createVitestWorkspaceContext,
+  expandVitestCommand,
+  expandVitestWorkspaceCommand,
+  saveVitestState,
+  vitestCacheDir,
+  vitestSnapshotStable,
+  vitestVersionOf,
+} from "./vitest.ts";
+
+const preloadFile = path.join(path.dirname(cliFile), "preload.ts");
+const quiet = () => process.env.PROCTOR_CAS_QUIET === "1";
+
+/** One `proctor run` as every strategy sees it. */
+type Job = {
+  queued: Date;
+  cmd: string;
+  argv: string[];
+  cwd: string;
+  place: GitPlace | undefined;
+  role: Role;
+  lane: Lane;
+  explicitLane: boolean;
+  tier: GateTier;
+  casMode: CasMode;
+  casDir: string;
+  eligible: boolean;
+};
+type WorktreeJob = Job & { place: GitPlace };
+
+type Slot = Awaited<ReturnType<typeof enterSlot>>;
+/** The machine as a job found it when its slot opened. */
+type Before = ReturnType<Slot["before"]>;
+
+type RtsCounts = { total: number; hit: number; ran: number; joined: number; verified: number; mismatches: number; failed?: string[] };
+/** What `runRts` hands a workspace run, with `exitOnDone: false`. */
+type RtsReplaySummary = {
+  handled: true;
+  cas: string;
+  rts: RtsCounts;
+  savedMs: number;
+  waitMs: number;
+  ms: number;
+  exit: number;
+  signal: null;
+};
+type RtsRunSummary = {
+  handled: true;
+  cas: string;
+  casVerify: "match" | "mismatch" | undefined;
+  logPath: string | undefined;
+  rts: RtsCounts;
+  savedMs: number;
+  arm: Slot["arm"];
+  clamped: boolean;
+  goThreads: number | undefined;
+  goMemLimit: string | undefined;
+  bunParallel: number | undefined;
+  slotCount: number | undefined;
+  waitMs: number;
+  ms: number;
+  exit: number | null;
+  signal: NodeJS.Signals | null;
+  firstBefore: Before | undefined;
+};
+type RtsResult = { handled: false } | RtsReplaySummary | RtsRunSummary;
+
+/** What `runVitest` hands a workspace run, with `exitOnDone: false`. */
+type VitestReplaySummary = {
+  cas: string;
+  savedMs: number;
+  waitMs: number;
+  ms: number;
+  exit: number;
+  signal: NodeJS.Signals | null;
+  vitest: { mode: string; reason: string; changedFiles: number };
+};
+type VitestRunSummary = {
+  cas: string;
+  vitest: { mode: string; reason: string; changedFiles: number; maxWorkers?: number; fsCache?: boolean };
+  savedMs: number;
+  arm: Slot["arm"];
+  clamped: boolean;
+  slotCount: number | undefined;
+  waitMs: number;
+  ms: number;
+  exit: number | null;
+  signal: NodeJS.Signals | null;
+  before: Before;
+};
+type VitestResult = VitestReplaySummary | VitestRunSummary;
+
+/**
+ * The environment every job's child gets on top of its own.
+ */
+const jobEnv = ({ lane, tier, goThreads, goMemLimit, workers }: { lane: string; tier: string; goThreads?: number; goMemLimit?: string | undefined; workers?: number | undefined }) => ({
+  PROCTOR_JOB: "1",
+  PROCTOR_LANE: lane,
+  PROCTOR_TIER: tier,
+  ...(goThreads && { GOMAXPROCS: String(goThreads) }),
+  ...(goMemLimit && { GOMEMLIMIT: goMemLimit }),
+  ...(workers && { PROCTOR_WORKERS: String(workers) }),
+});
+
+/** A tee that captures output for a verdict, or undefined so the child keeps the terminal. */
+const teeFor = (hasKey: boolean) => (hasKey || process.env.PROCTOR_TEE === "1" ? startTee({ capture: true }) : undefined);
+
+/**
+ * A `bun test` that names one or two test files: seconds of work, which the per-file path
+ * answers from its cache or runs in the fast lane.
+ */
+function namesFewTestFiles(argv: string[]) {
+  if (path.basename(argv[0] ?? "") !== "bun" || argv[1] !== "test") return false;
+  const named = argv.slice(2).filter((arg) => !arg.startsWith("-"));
+  return named.length >= 1 && named.length <= 2 && named.every((arg) => /\.(test|spec)\.[cm]?[jt]sx?$/.test(arg));
+}
+
+/** Rough SRPT priority hint (ms) for non-RTS commands. */
+function estimateCommandPriorityMs(argv: string[], lane: Lane) {
+  if (lane === "fast") return 5_000;
+  const bin = path.basename(argv[0] ?? "");
+  const sub = argv[1] ?? "";
+  const arg2 = argv[2] ?? "";
+  if (bin === "playwright" || (bin === "bun" && sub === "run" && (arg2 === "e2e" || arg2.startsWith("e2e:")))) {
+    return 120_000;
+  }
+  if (bin === "bun" && sub === "test" && argv.slice(2).some((a) => !a.startsWith("-"))) {
+    return 3_000;
+  }
+  return 60_000;
+}
+
+function parseRunArgs(raw: string[]) {
+  let lane: Lane | undefined;
+  let tier: GateTier | undefined;
+  let noCas = false;
+  let remote = false;
+  let i = 0;
+  for (; i < raw.length; i++) {
+    const a = raw[i];
+    const next = raw[i + 1];
+    if (a === "--") {
+      i++;
+      break;
+    }
+    if (a === "--lane" && (next === "fast" || next === "heavy")) (lane = next), i++;
+    else if (a === "--tier" && (next === "inner" || next === "gate")) (tier = next), i++;
+    else if (a === "--no-cas") noCas = true;
+    else if (a === "--remote") remote = true;
+    else break;
+  }
+  return { lane, tier, noCas, remote, argv: raw.slice(i) };
+}
+
+async function run(raw: string[]) {
+  const opts = parseRunArgs(raw);
+  const argv = opts.argv;
+  if (argv.length === 0) {
+    console.error("usage: proctor run [--lane fast|heavy] [--tier inner|gate] [--no-cas] [--remote] [--] <command...>");
+    process.exit(2);
+  }
+
+  const cwd = process.cwd();
+  const place = gitPlace(cwd);
+  const cmd = [path.basename(argv[0] ?? ""), ...argv.slice(1)].join(" ");
+  const repoConfig = repoConfigOf(cwd);
+  const tier = opts.tier ?? tierOf(argv);
+  const job: Job = {
+    queued: new Date(),
+    cmd,
+    argv,
+    cwd,
+    place,
+    role: roleOf(place),
+    lane:
+      opts.lane ??
+      laneOf(argv, process.env, {
+        lanes: repoConfig.lanes,
+        typicalMs: place ? typicalMsOf(logFile, { repo: place.repo, cmd }) : undefined,
+      }),
+    explicitLane: Boolean(opts.lane || process.env.PROCTOR_LANE),
+    tier,
+    casMode: opts.noCas ? "off" : casModeOf(),
+    casDir: verdictsDir(),
+    // Judged on the resolved tier, so `--tier gate` keeps a merge-gate run from replaying a pass.
+    eligible: !opts.noCas && casEligible(argv, { ...process.env, PROCTOR_TIER: tier }),
+  };
+
+  if (place?.worktree) {
+    // Remote lane: a job asked for with --remote, or a heavy job that would wait here, runs on
+    // PROCTOR_REMOTE instead, before any local warm service, RTS, CAS or slot is taken for it.
+    const reason = remoteReasonOf({
+      repo: place.repo,
+      lane: job.lane,
+      asked: opts.remote,
+      brief: namesFewTestFiles(argv),
+      heavyRoot: path.join(home, "slots", "heavy"),
+      cap: () => {
+        const policy = slotPolicyForLane("heavy");
+        return policy ? slotCountNow(policy) : undefined;
+      },
+    });
+    if (reason) await runOnRemote({ ...job, place }, reason);
+  }
+  // An explicit --remote never falls back to running here.
+  if (opts.remote) {
+    console.error(
+      place?.worktree
+        ? `proctor: --remote needs PROCTOR_REMOTE set, and ${place.repo} in PROCTOR_REMOTE_REPOS when that is set`
+        : "proctor: --remote needs a git worktree",
+    );
+    process.exit(2);
+  }
+  if (!place?.worktree) return runWhole(job);
+
+  const warm = useWarm({ home, cliFile, repo: place.repo, worktree: place.worktree, config: repoConfig.warm });
+  Object.assign(process.env, warm.env);
+  process.on("exit", warm.release);
+
+  const wt: WorktreeJob = { ...job, place };
+  if (rtsModeOf() === "on") {
+    // Ekstazi per-file RTS for `bun test` and simple `bun run test*` scripts.
+    if (job.eligible) {
+      const expanded = expandBunTestCommand({ argv, cwd });
+      if (expanded) {
+        if ((await runRts(wt, expanded)).handled) return;
+      } else {
+        const targets = expandBunWorkspaceTestCommand({ argv, cwd });
+        if (targets && (await runWorkspaceRts(wt, targets))) return;
+      }
+    }
+    // Vitest: native `related` selection, a per-worktree module cache and `--maxWorkers`,
+    // with the pass cache and queueing on top.
+    const expandedVitest = expandVitestCommand({ argv, cwd });
+    if (expandedVitest) return void (await runVitest(wt, expandedVitest));
+    const vitestTargets = expandVitestWorkspaceCommand({ argv, cwd });
+    if (vitestTargets) return runWorkspaceVitest(wt, vitestTargets);
+  }
+  return runWhole(job);
+}
+
+/**
+ * Runs the job on PROCTOR_REMOTE and exits, unless proctor sent it there on its own and it
+ * never started, in which case it returns so the job runs here.
+ */
+async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
+  const { place, casMode, casDir, tier } = job;
+  const program = process.env.PROCTOR_REMOTE as string;
+  const argv = injectBunParallel(remoteArgvOf(job.argv), Number(process.env.PROCTOR_REMOTE_CORES) || undefined);
+  const head = { ...runHead({ ...job, argv }), remote: reason };
+  // A remote pass is keyed on the machine and runtime the program reports, asked again on
+  // every run, so it replays only for a remote run that reports the same, and never here.
+  const remote = job.eligible ? await remoteRuntime({ program, worktree: place.worktree, bin: argv[0] ?? "" }) : undefined;
+  if (job.eligible && !remote && !quiet()) {
+    process.stderr.write(`[proctor-cas] ${path.basename(program)} --runtime gave no answer, so this run is not cached\n`);
+  }
+  const rekey = () => computeCasKey({ argv: job.argv, cwd: job.cwd, place, tier, remote });
+  const casKey = remote ? await rekey() : undefined;
+  const claim = casKey ? await replayOrClaim({ casKey, casMode, casDir }) : undefined;
+  if (claim?.replay) exitReplayed({ ...head, cas: claim.replay.joined ? "joined" : "hit", casKey }, claim.replay);
+
+  const why = reason === "asked" ? "--remote" : `heavy lane ${reason}`;
+  process.stderr.write(`[proctor] ${why}: running on ${path.basename(program)}\n`);
+  const tee = teeFor(Boolean(casKey));
+  const { child, done } = runRemote({ program, worktree: place.worktree, cwd: job.cwd, argv, cacheDir: path.join(home, "remote"), piped: Boolean(tee) });
+  tee?.attach(child);
+  const result = await done;
+  // A job proctor sent on its own that never started there runs here after all; --remote does not.
+  const fallBack = result.exit === NOT_STARTED && !result.signal && reason !== "asked";
+  const output = tee?.end();
+  const cas = fallBack
+    ? { cas: "bypass" }
+    : await settleVerdict({
+        casKey,
+        casMode,
+        casDir,
+        verifying: claim?.verifying ?? false,
+        code: result.signal ? null : result.exit,
+        output,
+        rekey,
+        verdict: { cmd: job.cmd, repo: place.repo, tier, ms: result.ms },
+      });
+  appendLog({
+    ...head,
+    ...cas,
+    ...(casKey && { casKey }),
+    ...(tee?.logPath && { logPath: tee.logPath }),
+    waitMs: 0,
+    ms: result.ms,
+    exit: result.exit,
+    signal: result.signal,
+    cores: availableParallelism(),
+    ...(fallBack && { fallback: "local" }),
+  });
+  if (!fallBack) process.exit(result.exit);
+  claim?.release();
+  process.stderr.write(`[proctor] ${path.basename(program)} could not start it, so it runs here\n`);
+}
+
+/**
+ * Logs a replayed or joined pass and exits 0.
+ */
+function exitReplayed(head: Record<string, unknown>, { waitMs, savedMs }: { waitMs: number; savedMs: number }): never {
+  appendLog({ ...head, savedMs, ...replayTail(waitMs) });
+  process.exit(0);
+}
+
+/**
+ * Any command as one unit: whole-tree pass cache, then a slot, then the command.
+ */
+async function runWhole(job: Job) {
+  const { argv, cwd, place, role, lane, tier, casMode, casDir } = job;
+  const rekey = () => computeCasKey({ argv, cwd, place, tier });
+  const casKey = job.eligible ? await rekey() : undefined;
+  const claim = casKey ? await replayOrClaim({ casKey, casMode, casDir }) : undefined;
+  if (claim?.replay) exitReplayed({ ...runHead(job), cas: claim.replay.joined ? "joined" : "hit", casKey }, claim.replay);
+
+  const slot = await enterSlot({ lane, priority: estimateCommandPriorityMs(argv, lane), e2e: isE2eRun(argv), role, tier, cmd: job.cmd });
+  const { pressure, goThreads, goMemLimit } = slot;
+  const bunParallel =
+    lane === "heavy"
+      ? bunParallelFor({ cores: slot.cores, activeHeavy: slot.activeHeavy, tier: pressure.tier, totalMemBytes: pressure.totalMemBytes })
+      : undefined;
+  const effectiveArgv = injectBunParallel(argv, bunParallel);
+  const command = commandFor(effectiveArgv, role, slot.arm);
+  const before = slot.before();
+  const tee = teeFor(Boolean(casKey));
+  const { code, signal, usage } = await spawnJob(command, {
+    env: { ...process.env, ...jobEnv({ lane, tier, goThreads, goMemLimit, workers: bunParallel }) },
+    tee,
+    usage: true,
+  });
+  slot.release();
+  const ms = Date.now() - slot.started.getTime();
+  // The slot is already released, so the rehash in settleVerdict never holds one.
+  const cas = await settleVerdict({
+    casKey,
+    casMode,
+    casDir,
+    verifying: claim?.verifying ?? false,
+    code,
+    output: tee?.end(),
+    rekey,
+    verdict: { cmd: job.cmd, repo: place?.repo, tier, ms },
+  });
+  claim?.release();
+  appendLog({
+    ...runHead(job),
+    ...cas,
+    ...(casKey && { casKey }),
+    ...(tee?.logPath && { logPath: tee.logPath }),
+    arm: slot.arm,
+    clamped: command !== effectiveArgv,
+    goThreads,
+    goMemLimit,
+    bunParallel,
+    slotCount: slot.slotCount,
+    waitMs: slot.started.getTime() - job.queued.getTime(),
+    ms,
+    exit: code,
+    signal,
+    ...usage,
+    ...runTail(lane, before),
+  });
+  process.exit(exitCodeOf(code, signal));
+}
+
+/**
+ * Loads optional repo-local `test-timings.json` (Bun's `--timings` file) as a fallback
+ * duration hint when proctor's own `file-timings.json` has not seen a file yet.
+ */
+const RepoTimings = v.object({ files: v.record(v.string(), v.number()) });
+function readRepoTimings(cwd: string, timingsPath: string | undefined): Record<string, number> {
+  if (!timingsPath) return {};
+  return readJson(path.resolve(cwd, timingsPath), RepoTimings)?.files ?? {};
+}
+
+/** The `casVerify` field for a run that reran `verified` sampled hits. */
+const casVerifyOf = (verified: number, mismatches: number): "match" | "mismatch" | undefined => (verified > 0 ? (mismatches > 0 ? "mismatch" : "match") : undefined);
+
+/**
+ * Ekstazi-style per-file test selection + machine-wide file single-flight for
+ * `bun test` / `bun run test*`. Logs and exits, or with `exitOnDone: false` returns a
+ * summary for a workspace run to add up. `handled: false` means no test files matched.
+ */
+async function runRts(
+  job: WorktreeJob,
+  expanded: ExpandedBunTest,
+  { preHasher: sharedHasher, exitOnDone = true }: { preHasher?: FileHasher; exitOnDone?: boolean } = {},
+): Promise<RtsResult> {
+  const { argv, place, role, lane, explicitLane, tier, cmd, casMode, casDir } = job;
+  const worktree = realpathSync(place.worktree);
+  const realCwd = realpathSync(job.cwd);
+  const files = discoverTestFiles({
+    worktree,
+    cwd: realCwd,
+    positionals: expanded.positionals,
+    ignorePatterns: expanded.ignorePatterns,
+  });
+  if (files.length === 0) return { handled: false };
+
+  const replaying = casMode === "on" || casMode === "force";
+  const repoId = place.repo || path.basename(worktree);
+  const effectiveEnv = { ...process.env, ...expanded.scriptEnv };
+  const preHasher = sharedHasher ?? new FileHasher(worktree);
+  const baseContextHash = await computeBaseContextHash({
+    worktree,
+    cwd: realCwd,
+    bunBin: expanded.bunBin,
+    keyFlags: expanded.keyFlags,
+    runner: expanded.runner,
+    env: effectiveEnv,
+    hasher: preHasher,
+  });
+  const wholeTreeKeyFor = makeWholeTreeKeyFactory({ argv, cwd: realCwd, place, tier, env: effectiveEnv });
+  const timings = { ...readRepoTimings(realCwd, expanded.timingsPath), ...loadFileTimings(home, repoId) };
+
+  type Hit = { file: string; verdictKey: string; verdict: FileVerdict };
+  type Miss = { file: string; verdictKey?: string | undefined; claimKey?: string | undefined };
+
+  /** One file against the current trace and verdict cache. */
+  const evalFile = async (file: string, hasher: FileHasher) => {
+    const trace = readFileTrace(casDir, repoId, file);
+    let verdictKey: string | undefined;
+    if (trace) {
+      verdictKey = trace.untraceable ? await wholeTreeKeyFor(file) : computeTraceVerdictKey({ baseContextHash, trace, hasher });
+    }
+    const verdict = verdictKey && replaying ? readFileVerdict(casDir, verdictKey) : undefined;
+    return { file, verdictKey, verdict };
+  };
+  /** The file's verdict as a hit, if a stored one matches now. */
+  const hitOf = async (file: string, hasher: FileHasher): Promise<Hit | undefined> => {
+    const res = await evalFile(file, hasher);
+    return res.verdict && res.verdictKey ? { file, verdictKey: res.verdictKey, verdict: res.verdict } : undefined;
+  };
+
+  const hits: Hit[] = [];
+  const misses: Miss[] = [];
+  for (const file of files) {
+    const res = await evalFile(file, preHasher);
+    if (res.verdict && res.verdictKey) hits.push({ file, verdictKey: res.verdictKey, verdict: res.verdict });
+    else misses.push({ file, verdictKey: res.verdictKey });
+  }
+
+  // Sampled verification: one hit in PROCTOR_CAS_VERIFY reruns instead of replaying.
+  const verifySet = new Map<string, Hit>();
+  if (hits.length > 0 && replaying) {
+    const every = verifyEveryOf();
+    if (every === 1) {
+      for (const h of hits) verifySet.set(h.file, h);
+    } else if (every > 1 && Math.random() * every < 1) {
+      const pick = hits[Math.floor(Math.random() * hits.length)];
+      if (pick) verifySet.set(pick.file, pick);
+    }
+  }
+  const keptHits = hits.filter((h) => !verifySet.has(h.file));
+  const initialHitCount = keptHits.length;
+  const sumOf = (field: "ms" | "tests") => keptHits.reduce((sum, h) => sum + (Number(h.verdict[field]) || 0), 0);
+
+  /** Every file was cached or joined from a live peer: print a summary and replay. */
+  const finishReplay = (joined: number, waitMs: number): RtsReplaySummary => {
+    const savedMs = sumOf("ms");
+    const cachedTests = sumOf("tests");
+    const allJoined = joined > 0 && initialHitCount === 0;
+    process.stdout.write(` ${cachedTests} pass\n 0 fail\nRan ${cachedTests} tests across ${files.length} files (cached).\n`);
+    if (!quiet()) {
+      process.stderr.write(
+        allJoined
+          ? `[proctor-cas] joined (rts: ${joined}/${files.length} files, waited ${waitMs}ms, ${(savedMs / 1000).toFixed(2)}s saved)\n`
+          : `[proctor-cas] hit (rts: ${keptHits.length}/${files.length} files cached, ${joined > 0 ? `${joined} joined, ` : ""}${(savedMs / 1000).toFixed(2)}s saved)\n`,
+      );
+    }
+    const summary: RtsReplaySummary = {
+      handled: true,
+      cas: allJoined ? "joined" : "hit",
+      rts: { total: files.length, hit: initialHitCount, ran: 0, joined, verified: 0, mismatches: 0 },
+      savedMs: Math.max(0, savedMs - waitMs),
+      waitMs,
+      ms: 0,
+      exit: 0,
+      signal: null,
+    };
+    if (!exitOnDone) return summary;
+    exitReplayed({ ...runHead(job), cas: summary.cas, rts: summary.rts }, summary);
+  };
+
+  if (misses.length === 0 && verifySet.size === 0) return finishReplay(0, 0);
+
+  // Slowest first (LPT), so stragglers start first.
+  misses.sort((a, b) => (timings[b.file] ?? 2_000) - (timings[a.file] ?? 2_000));
+
+  // Per-file claims this run holds; every exit path releases them.
+  const heldClaims = new Map<string, () => void>();
+  const releaseClaims = (keys: Iterable<string | undefined>) => {
+    for (const k of keys) {
+      if (k === undefined) continue;
+      heldClaims.get(k)?.();
+      heldClaims.delete(k);
+    }
+  };
+  const onProcessExit = () => releaseClaims([...heldClaims.keys()]);
+  process.on("exit", onProcessExit);
+
+  if (replaying) for (const m of misses) m.claimKey = m.verdictKey ?? (await wholeTreeKeyFor(m.file));
+
+  let pendingMisses: Miss[] = [...misses];
+  let pendingVerify: Hit[] = [...verifySet.values()];
+  let waiting: (Miss & { claimKey: string; holder: Lease })[] = [];
+
+  const totals = { ran: 0, joined: 0, verified: 0, mismatches: 0, stored: 0, changed: 0, waitMs: 0, execMs: 0 };
+  const failedFiles: string[] = [];
+  let finalExit: number | null = 0;
+  let finalSignal: NodeJS.Signals | null = null;
+  let tee: Tee | undefined;
+  let firstBefore: Before | undefined;
+  let last: { slot: Slot; parallel: number | undefined; clamped: boolean } | undefined;
+
+  const SHORT_TEST_MAX_FILES = 2;
+  const SHORT_TEST_MAX_MS = 5_000;
+  const TARGETED_SINGLE_MAX_MS = 30_000;
+  const isTargetedSingle = expanded.positionals.length > 0 && files.length <= SHORT_TEST_MAX_FILES;
+
+  /**
+   * Runs one batch of files with `bun test` and stores a verdict and trace for each file that passed.
+   * Short 1–2 file checks (estimated `<= 5 s`) and explicitly targeted 1–2 file runs (`<= 30 s`)
+   * admit on the fast lane, so they never wait behind a multi-file suite holding the heavy lane.
+   */
+  const runBatch = async (batch: Miss[], remainingEstMs: number) => {
+    const batchLane =
+      !explicitLane &&
+      lane === "heavy" &&
+      batch.length <= SHORT_TEST_MAX_FILES &&
+      (remainingEstMs <= SHORT_TEST_MAX_MS || (isTargetedSingle && remainingEstMs <= TARGETED_SINGLE_MAX_MS))
+        ? "fast"
+        : lane;
+    const slot = await enterSlot({ lane: batchLane, priority: Math.max(100, remainingEstMs), role, tier, cmd });
+    totals.waitMs += slot.waitMs;
+    const { pressure, goThreads, goMemLimit } = slot;
+    const rawParallel = bunParallelFor({ cores: slot.cores, activeHeavy: slot.activeHeavy, tier: pressure.tier, totalMemBytes: pressure.totalMemBytes });
+    const wanted = rawParallel ?? expanded.requestedParallel;
+    const parallel = wanted ? Math.max(1, Math.min(wanted, expanded.requestedParallel ?? wanted, batch.length)) : undefined;
+    firstBefore ??= slot.before();
+    tee ??= startTee({ capture: false });
+
+    const scratchDir = mkdtempSync(path.join(tmpdir(), "proctor-rts-"));
+    const traceDir = path.join(scratchDir, "traces");
+    const junitPath = path.join(scratchDir, "junit.xml");
+    mkdirSync(traceDir, { recursive: true });
+    const cwdRelOf = (file: string) => path.relative(realCwd, path.join(worktree, file)).split(path.sep).join("/");
+    // Always pass `--parallel=<N>` (even `=1`) for multi-file batches so Bun isolates
+    // each file's preload state and `require.cache` into its own worker VM.
+    const bunArgv = [
+      ...(expanded.runner?.command ?? [expanded.bunBin, "test"]),
+      ...(batch.length > 1 ? [`--parallel=${parallel ?? 1}`] : []),
+      `--preload=${preloadFile}`,
+      "--reporter=junit",
+      `--reporter-outfile=${junitPath}`,
+      ...expanded.passThroughFlags,
+      ...batch.map((item) => {
+        const rel = cwdRelOf(item.file);
+        return rel.startsWith(".") ? rel : `./${rel}`;
+      }),
+    ];
+    const command = commandFor(bunArgv, role, slot.arm);
+    last = { slot, parallel, clamped: command !== bunArgv };
+
+    const { code, signal } = await spawnJob(command, {
+      cwd: realCwd,
+      tee,
+      env: {
+        ...effectiveEnv,
+        ...jobEnv({ lane: batchLane, tier, goThreads, goMemLimit, workers: parallel }),
+        PROCTOR_HOME: home,
+        PROCTOR_TRACE_DIR: traceDir,
+        PROCTOR_WORKTREE: worktree,
+        PROCTOR_PGLITE_SNAP: pgliteSnapEnabled({ totalMemBytes: pressure.totalMemBytes, tier: pressure.tier, env: effectiveEnv }) ? "on" : "off",
+      },
+    });
+    slot.release();
+
+    const ms = Date.now() - slot.started.getTime();
+    totals.execMs += ms;
+    totals.ran += batch.length;
+    if (signal) finalSignal = signal;
+    if (code !== 0 && finalExit === 0) finalExit = code;
+
+    const junitMap = existsSync(junitPath) ? parseJunitReport(readFileSync(junitPath, "utf8")) : new Map<string, JunitFileResult>();
+    const postHasher = new FileHasher(worktree);
+    const postWholeTreeKeyFor = makeWholeTreeKeyFactory({ argv, cwd: realCwd, place, tier, env: effectiveEnv });
+    const timingUpdates: Record<string, number> = {};
+
+    for (const item of batch) {
+      const cwdRel = cwdRelOf(item.file);
+      const j = junitMap.get(item.file) ?? junitMap.get(cwdRel) ?? junitMap.get(`./${cwdRel}`);
+      const filePassed = Boolean(j ? j.passed : code === 0 && junitMap.size === 0);
+
+      const verifiedHit = verifySet.get(item.file);
+      if (verifiedHit && code !== null) {
+        totals.verified++;
+        if (!filePassed) {
+          totals.mismatches++;
+          dropFileVerdict(casDir, verifiedHit.verdictKey);
+        }
+      }
+      if (!filePassed) {
+        failedFiles.push(item.file);
+        continue;
+      }
+      if (j) timingUpdates[item.file] = j.ms;
+
+      const traceKey = createHash("sha256").update(item.file).digest("hex").slice(0, 24);
+      const emittedPath = path.join(traceDir, `${traceKey}.json`);
+      const trace = casMode === "off" ? undefined : readJson(emittedPath, FileTrace);
+      if (trace?.file !== item.file) continue;
+      try {
+        let finalKey: string | undefined;
+        if (trace.untraceable) {
+          const postKey = await postWholeTreeKeyFor(item.file);
+          if (postKey && postKey === (await wholeTreeKeyFor(item.file))) finalKey = postKey;
+        } else if (traceStableAcrossRun(trace, preHasher, postHasher, slot.started.getTime())) {
+          finalKey = computeTraceVerdictKey({ baseContextHash, trace, hasher: postHasher });
+        }
+        if (!finalKey) {
+          totals.changed++;
+          continue;
+        }
+        writeFileTrace(casDir, repoId, trace);
+        writeFileVerdict(casDir, finalKey, {
+          file: item.file,
+          repo: place.repo,
+          exit: 0,
+          ms: j?.ms ?? ms,
+          tests: j?.tests ?? 0,
+          assertions: j?.assertions ?? 0,
+          skipped: j?.skipped ?? 0,
+        });
+        totals.stored++;
+      } catch {
+        // A key that cannot be computed leaves the file uncached.
+      }
+    }
+
+    saveFileTimings(home, repoId, timingUpdates);
+    rmSync(scratchDir, { recursive: true, force: true });
+    // Released after the verdicts are written, so waiting peers read hits at once.
+    releaseClaims(batch.map((b) => b.claimKey));
+  };
+
+  // Cooperative single-flight wave loop: running solo, one `bun test` takes every miss; with
+  // other heavy jobs active, a bounded wave is claimed so worktrees shard shared files.
+  const loopWaitStart = Date.now();
+  while (pendingMisses.length > 0 || pendingVerify.length > 0 || waiting.length > 0) {
+    const batch: Miss[] = pendingVerify.map((v) => ({ file: v.file, verdictKey: v.verdictKey }));
+    pendingVerify = [];
+
+    if (pendingMisses.length > 0) {
+      const activeHeavyNow = Math.max(
+        activeJobs().filter((j) => (j.lane ?? "heavy") === "heavy").length,
+        countHeldSlots(path.join(home, "slots", "heavy")),
+      );
+      const queuedNow = hasQueuedWaiters(path.join(home, "slots", lane));
+      const waveBudget =
+        (activeHeavyNow > 0 || queuedNow) && pendingMisses.length > 4
+          ? Math.max(2, Math.min(6, bunParallelFor({ cores: availableParallelism(), activeHeavy: activeHeavyNow }) ?? 4))
+          : pendingMisses.length;
+      const nextPending: Miss[] = [];
+      for (const m of pendingMisses) {
+        if (!replaying || !m.claimKey) {
+          batch.push(m);
+          continue;
+        }
+        // A peer may have just finished this file.
+        const fresh = await hitOf(m.file, preHasher);
+        if (fresh) {
+          keptHits.push(fresh);
+          totals.joined++;
+          continue;
+        }
+        if (batch.length >= waveBudget) {
+          nextPending.push(m);
+          continue;
+        }
+        const claim = acquire(fileClaimFile(casDir, m.claimKey));
+        if (!claim.held && claim.holder) {
+          waiting.push({ ...m, claimKey: m.claimKey, holder: claim.holder });
+          continue;
+        }
+        // A claim that could not be read runs the file here without one.
+        if (claim.held) heldClaims.set(m.claimKey, claim.release);
+        batch.push(m);
+      }
+      pendingMisses = nextPending;
+    }
+
+    if (batch.length > 0) {
+      const remainingEstMs = [...batch, ...pendingMisses].reduce((s, item) => s + (timings[item.file] ?? 2_000), 0);
+      await runBatch(batch, remainingEstMs);
+      if (finalSignal) break;
+      continue;
+    }
+
+    // Nothing to run here now: wait outside admission for live leaders to finish their files.
+    const stillWaiting: typeof waiting = [];
+    const freshHasher = new FileHasher(worktree);
+    for (const w of waiting) {
+      const fresh = await hitOf(w.file, freshHasher);
+      if (fresh) {
+        keptHits.push(fresh);
+        totals.joined++;
+      } else if (!stillHeld(fileClaimFile(casDir, w.claimKey), w.holder)) {
+        // The leader let go without storing a pass (failed or killed), so run it here.
+        pendingMisses.push({ file: w.file, verdictKey: w.verdictKey, claimKey: w.claimKey });
+      } else {
+        stillWaiting.push(w);
+      }
+    }
+    waiting = stillWaiting;
+    if (pendingMisses.length === 0 && waiting.length > 0) await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+
+  const logPath = tee?.end() && tee.logPath;
+  process.off("exit", onProcessExit);
+
+  if (totals.ran === 0) return finishReplay(totals.joined, Date.now() - loopWaitStart);
+
+  const savedMs = sumOf("ms");
+  if (keptHits.length > 0 && !quiet()) {
+    process.stderr.write(
+      `[proctor-rts] ${keptHits.length}/${files.length} files cached${totals.joined > 0 ? ` (${totals.joined} joined)` : ""} (${totals.ran} ran, ${sumOf("tests")} cached tests, ${(savedMs / 1000).toFixed(2)}s saved)\n`,
+    );
+  }
+
+  const casVerify = casVerifyOf(totals.verified, totals.mismatches);
+  const cas =
+    totals.verified > 0 && misses.length === 0
+      ? "verify"
+      : totals.changed > 0 && totals.stored === 0 && keptHits.length === 0
+        ? "changed"
+        : keptHits.length > 0
+          ? "partial"
+          : casMode === "shadow"
+            ? totals.stored > 0
+              ? "shadow-stored"
+              : "shadow"
+            : "miss";
+  const admitted = last?.slot.lane ?? lane;
+  const summary: RtsRunSummary = {
+    handled: true,
+    cas,
+    casVerify,
+    logPath,
+    rts: {
+      total: files.length,
+      hit: initialHitCount,
+      ran: totals.ran,
+      joined: totals.joined,
+      verified: totals.verified,
+      mismatches: totals.mismatches,
+      ...(failedFiles.length > 0 && { failed: failedFiles.sort() }),
+    },
+    savedMs,
+    arm: last?.slot.arm ?? "none",
+    clamped: last?.clamped ?? false,
+    goThreads: last?.slot.goThreads,
+    goMemLimit: last?.slot.goMemLimit,
+    bunParallel: last?.parallel,
+    slotCount: last?.slot.slotCount,
+    waitMs: totals.waitMs,
+    ms: totals.execMs,
+    exit: finalExit,
+    signal: finalSignal,
+    firstBefore,
+  };
+  if (!exitOnDone) return summary;
+  const { handled: _, firstBefore: __, casVerify: ___, logPath: ____, ...fields } = summary;
+  appendLog({
+    ...runHead(job),
+    ...(admitted !== lane && { admittedLane: admitted }),
+    ...fields,
+    ...(casVerify && { casVerify }),
+    ...(logPath && { logPath }),
+    ...runTail(admitted, firstBefore),
+  });
+  process.exit(exitCodeOf(finalExit, finalSignal));
+}
+
+/**
+ * The cas field for a workspace run from what its packages did.
+ */
+const workspaceCasOf = ({ ran, hit, joined }: { ran: number; hit: number; joined: number }, casMode: CasMode) =>
+  ran === 0 ? (joined > 0 && hit === 0 ? "joined" : "hit") : hit > 0 || joined > 0 ? "partial" : casMode === "shadow" ? "shadow" : "miss";
+
+/**
+ * Runs a workspace `bun run --filter ... test` command by expanding each matched
+ * workspace package through `runRts`, sharing per-file verdicts with package-local runs.
+ * Returns false when no package had test files.
+ */
+async function runWorkspaceRts(job: WorktreeJob, targets: WorkspaceTestTarget[]) {
+  const preHasher = new FileHasher(realpathSync(job.place.worktree));
+  const rts = { total: 0, hit: 0, ran: 0, joined: 0, verified: 0, mismatches: 0 };
+  const sum = { savedMs: 0, waitMs: 0, ms: 0 };
+  let exit: number | null = 0;
+  let signal: NodeJS.Signals | null = null;
+  let anyHandled = false;
+  let lastFields: Record<string, unknown> = {};
+  let firstBefore: Before | undefined;
+
+  for (const target of targets) {
+    const res = await runRts(
+      {
+        ...job,
+        argv: [target.expanded.bunBin, "run", target.expanded.expandedFromScript ?? "test"],
+        cwd: target.cwd,
+        cmd: `${job.cmd} (${target.name})`,
+      },
+      target.expanded,
+      { preHasher, exitOnDone: false },
+    );
+    if (!res.handled) continue;
+    anyHandled = true;
+    for (const k of Object.keys(rts) as (keyof typeof rts)[]) rts[k] += res.rts[k];
+    sum.savedMs += res.savedMs;
+    sum.waitMs += res.waitMs;
+    sum.ms += res.ms;
+    if ("firstBefore" in res) {
+      firstBefore ??= res.firstBefore;
+      lastFields = { arm: res.arm, clamped: res.clamped, bunParallel: res.bunParallel, slotCount: res.slotCount };
+    }
+    signal ??= res.signal;
+    if (res.exit !== 0 && exit === 0) exit = res.exit;
+    if (signal) break;
+  }
+  if (!anyHandled) return false;
+  const casVerify = casVerifyOf(rts.verified, rts.mismatches);
+  appendLog({
+    ...runHead(job),
+    cas: workspaceCasOf(rts, job.casMode),
+    ...(casVerify && { casVerify }),
+    rts,
+    savedMs: sum.savedMs,
+    arm: "none",
+    clamped: false,
+    ...lastFields,
+    waitMs: sum.waitMs,
+    ms: sum.ms,
+    exit,
+    signal,
+    ...runTail(job.lane, firstBefore),
+  });
+  process.exit(exitCodeOf(exit, signal));
+}
+
+/**
+ * Runs a single Vitest package target with the pass cache and single-flight, Vitest's native
+ * `related` selection since the last passing baseline, a per-worktree `fsModuleCache`, and
+ * `--maxWorkers` sized under proctor's slot pool. Logs and exits, or with `exitOnDone: false`
+ * returns a summary for a workspace run.
+ */
+async function runVitest(
+  job: WorktreeJob,
+  expanded: ExpandedVitest,
+  { workspaceCtx, exitOnDone = true }: { workspaceCtx?: VitestWorkspaceContext; exitOnDone?: boolean } = {},
+): Promise<VitestResult> {
+  const { argv, place, role, lane, explicitLane, tier, cmd, casMode } = job;
+  const worktree = realpathSync(place.worktree);
+  const realCwd = realpathSync(job.cwd);
+  const relCwd = path.relative(worktree, realCwd).split(path.sep).join("/") || ".";
+  const env = { ...process.env, ...expanded.scriptEnv };
+  const vitestVer = await vitestVersionOf(expanded.binPrefix, realCwd);
+  const head = runHead({ ...job, cwd: realCwd });
+
+  // A package in a workspace is keyed on itself, its workspace dependencies and the root
+  // configs, so edits elsewhere in the tree still hit; anything else on the whole tree.
+  const pkgKeyOf = (ctx: VitestWorkspaceContext | undefined) =>
+    computeVitestPackageKey({ worktree, cwd: realCwd, repo: place.repo, expanded, env, vitestVersion: vitestVer.raw, workspaceCtx: ctx });
+  const pkgKey = job.eligible ? await pkgKeyOf(workspaceCtx) : undefined;
+  const casDir = pkgKey ? path.join(job.casDir, "vitest-pkg") : job.casDir;
+  const rekey = pkgKey ? () => pkgKeyOf(undefined) : () => computeCasKey({ argv, cwd: realCwd, place, tier, env });
+  const casKey = job.eligible ? (pkgKey ?? (await rekey())) : undefined;
+  const claim = casKey ? await replayOrClaim({ casKey, casMode, casDir }) : undefined;
+  if (claim?.replay) {
+    const { joined, waitMs, savedMs } = claim.replay;
+    const summary: VitestReplaySummary = {
+      cas: joined ? "joined" : "hit",
+      savedMs,
+      waitMs,
+      ms: 0,
+      exit: 0,
+      signal: null,
+      vitest: { mode: "cas-hit", reason: joined ? "joined" : pkgKey ? "pkg-hit" : "hit", changedFiles: 0 },
+    };
+    if (!exitOnDone) return summary;
+    exitReplayed({ ...head, cas: summary.cas, casKey, vitest: summary.vitest }, claim.replay);
+  }
+
+  let selection = await computeVitestSelection({
+    home,
+    worktree,
+    cwd: realCwd,
+    repo: place.repo,
+    expanded,
+    env,
+    vitestVersion: vitestVer.raw,
+    tier,
+    workspaceCtx,
+  });
+  if (claim?.verifying && selection.mode === "related") selection = { ...selection, mode: "full", reason: "cas-verify" };
+
+  // Targeted 1–2 file runs take the fast lane, so quick checks neither wait behind nor starve suites.
+  const isTargetedShort = expanded.positionals.length > 0 && expanded.positionals.length <= 2;
+  const admittedLane = !explicitLane && lane === "heavy" && isTargetedShort ? "fast" : lane;
+  const priority = selection.mode === "related" || isTargetedShort ? 5_000 : 60_000;
+  const slot = await enterSlot({ lane: admittedLane, priority, role, tier, cmd });
+  const { pressure, goThreads, goMemLimit, arm } = slot;
+  const maxWorkers =
+    lane === "heavy"
+      ? bunParallelFor({ cores: slot.cores, activeHeavy: slot.activeHeavy, tier: pressure.tier, totalMemBytes: pressure.totalMemBytes })
+      : undefined;
+  const vitestArgv = buildVitestArgv({
+    expanded,
+    selection,
+    worktree,
+    maxWorkers,
+    cacheDir: vitestCacheDir(home, worktree, relCwd),
+    vitestMajor: vitestVer.major,
+  });
+  const command = commandFor(vitestArgv, role, arm);
+  const before = slot.before();
+  const tee = teeFor(Boolean(casKey));
+  const { code, signal } = await spawnJob(command, {
+    cwd: realCwd,
+    tee,
+    env: { ...env, ...jobEnv({ lane, tier, goThreads, goMemLimit, workers: maxWorkers }) },
+  });
+  slot.release();
+  const output = tee?.end();
+  const ms = Date.now() - slot.started.getTime();
+
+  // The passing baseline is saved only for full or related suites, and only if the tree held still.
+  if (code === 0 && expanded.canSelect && selection.snapshot && (await vitestSnapshotStable(worktree, selection.snapshot))) {
+    saveVitestState(selection.statePath, selection.snapshot, selection.headStatePath);
+  }
+  const { cas, casVerify } = await settleVerdict({
+    casKey,
+    casMode,
+    casDir,
+    verifying: claim?.verifying ?? false,
+    code,
+    output,
+    rekey,
+    verdict: { cmd, repo: place.repo, tier, ms },
+  });
+  claim?.release();
+
+  const vitest: VitestRunSummary["vitest"] = {
+    mode: selection.mode,
+    reason: selection.reason,
+    changedFiles: selection.changedFiles?.length ?? 0,
+    ...(maxWorkers && { maxWorkers }),
+    ...(vitestVer.major >= 4 && !expanded.hasCustomCache && { fsCache: true }),
+  };
+  if (selection.mode === "related" && !quiet()) {
+    process.stderr.write(`[proctor-vitest] related (${vitest.changedFiles} changed file(s), ${ms}ms)\n`);
+  }
+  const clamped = command !== vitestArgv;
+  const waitMs = slot.waitMs;
+  if (!exitOnDone) return { cas, vitest, savedMs: 0, arm, clamped, slotCount: slot.slotCount, waitMs, ms, exit: code, signal, before };
+  appendLog({
+    ...head,
+    ...(admittedLane !== lane && { admittedLane }),
+    cas,
+    ...(casKey && { casKey }),
+    ...(casVerify && { casVerify }),
+    ...(tee?.logPath && { logPath: tee.logPath }),
+    vitest,
+    arm,
+    clamped,
+    goThreads,
+    goMemLimit,
+    slotCount: slot.slotCount,
+    waitMs,
+    ms,
+    exit: code,
+    signal,
+    ...runTail(lane, before),
+  });
+  process.exit(exitCodeOf(code, signal));
+}
+
+/**
+ * Runs a workspace `--filter ... test` command that reaches Vitest packages: the whole tree
+ * first as one cached unit, then each package through `runVitest` at once (bounded by the
+ * slots), and any other package's test script as it is.
+ */
+async function runWorkspaceVitest(job: WorktreeJob, targets: WorkspaceVitestTarget[]) {
+  const { argv, cwd, place, lane, tier, casMode, casDir } = job;
+  const rekey = () => computeCasKey({ argv, cwd, place, tier });
+  const casKey = job.eligible ? await rekey() : undefined;
+  const claim = casKey ? await replayOrClaim({ casKey, casMode, casDir }) : undefined;
+  const n = targets.length;
+  if (claim?.replay) {
+    const vitest = { mode: "workspace", targets: n, hit: n, related: 0, full: 0 };
+    exitReplayed({ ...runHead(job), cas: claim.replay.joined ? "joined" : "hit", casKey, vitest }, claim.replay);
+  }
+
+  const workspaceCtx = createVitestWorkspaceContext(place.worktree);
+  const started = Date.now();
+  const results = await Promise.all(
+    targets.map(async (target) => {
+      if (target.kind === "vitest") {
+        const pkgJob = { ...job, argv: target.pkgArgv, cwd: target.cwd, cmd: `${job.cmd} (${target.name})`, explicitLane: false };
+        return runVitest(pkgJob, target.expanded, { workspaceCtx, exitOnDone: false });
+      }
+      // A package in a mixed workspace that runs something else, such as `node --test`:
+      // admitted like any other job, so it counts against the lane's budget.
+      const slot = await enterSlot({ lane, role: job.role, tier, cmd: `${job.cmd} (${target.name})` });
+      try {
+        const res = await spawnJob(commandFor(target.pkgArgv, job.role, slot.arm), {
+          cwd: target.cwd,
+          env: { ...process.env, ...target.scriptEnv, ...jobEnv({ lane, tier, goThreads: slot.goThreads, goMemLimit: slot.goMemLimit }) },
+        });
+        return { exit: res.code, signal: res.signal, vitest: undefined };
+      } finally {
+        slot.release();
+      }
+    }),
+  );
+
+  const counts = { hit: 0, related: 0, full: 0 };
+  const sum = { savedMs: 0, waitMs: 0 };
+  let exit: number | null = 0;
+  let signal: NodeJS.Signals | null = null;
+  let lastFields: Record<string, unknown> = {};
+  let firstBefore: Before | undefined;
+  for (const res of results) {
+    signal ??= res.signal;
+    if (res.exit !== 0 && exit === 0) exit = res.exit;
+    if (!res.vitest) continue;
+    sum.savedMs += res.savedMs;
+    sum.waitMs += res.waitMs;
+    const mode = res.vitest.mode;
+    counts[mode === "cas-hit" ? "hit" : mode === "related" ? "related" : "full"]++;
+    if ("before" in res) {
+      firstBefore ??= res.before;
+      lastFields = { arm: res.arm, clamped: res.clamped, slotCount: res.slotCount };
+    }
+  }
+
+  const ms = Date.now() - started;
+  const { casVerify } = await settleVerdict({
+    casKey,
+    casMode,
+    casDir,
+    verifying: claim?.verifying ?? false,
+    code: signal ? null : exit,
+    output: { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), overflowed: false },
+    rekey,
+    verdict: { cmd: job.cmd, repo: place.repo, tier, ms },
+  });
+  claim?.release();
+
+  appendLog({
+    ...runHead(job),
+    cas: counts.hit === n ? "hit" : counts.hit > 0 ? "partial" : "miss",
+    ...(casVerify && { casVerify }),
+    vitest: { mode: "workspace", targets: n, ...counts },
+    savedMs: sum.savedMs,
+    arm: "none",
+    clamped: false,
+    ...lastFields,
+    waitMs: sum.waitMs,
+    ms,
+    exit,
+    signal,
+    ...runTail(lane, firstBefore),
+  });
+  process.exit(exitCodeOf(exit, signal));
+}
+
+const quantile = (values: number[], q: number) => {
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))] ?? NaN;
+};
+
+function report(argv: string[]) {
+  const sinceAt = argv.indexOf("--since");
+  const since = sinceAt >= 0 ? new Date(argv[sinceAt + 1] ?? "") : new Date(0);
+  let rows = runRows(logFile);
+  if (!rows) {
+    console.log(`No runs logged yet in ${logFile}.`);
+    return;
+  }
+  rows = rows.filter((row) => new Date(row.at ?? "") >= since);
+  const verified = rows.filter((r) => r.casVerify);
+  const mismatches = verified.filter((r) => r.casVerify === "mismatch");
+  rows = rows.filter((row) => row.exit === 0);
+
+  // A joined run waited for an identical run and replayed its pass, so it counts as a hit.
+  const casHits = rows.filter((r) => r.cas === "hit" || r.cas === "joined");
+  const casPartial = rows.filter((r) => r.cas === "partial");
+  const casJoined = casHits.filter((r) => r.cas === "joined").length;
+  const casMisses = rows.filter((r) => r.cas === "miss" || r.cas === "shadow" || r.cas === "shadow-stored" || r.cas === "changed");
+  const casChanged = casMisses.filter((r) => r.cas === "changed").length;
+  const savedSec = rows.reduce((sum, r) => sum + (Number(r.savedMs) || 0), 0) / 1000;
+  if (casHits.length + casPartial.length + casMisses.length > 0) {
+    const denom = casHits.length + casPartial.length + casMisses.length;
+    const rate = (((casHits.length + casPartial.length) / denom) * 100).toFixed(1);
+    console.log(
+      `CAS cache: ${casHits.length} hits / ${casPartial.length} partial / ${casMisses.length} misses (${rate}% hit+partial, ${savedSec.toFixed(1)}s saved)`,
+    );
+    if (casJoined + casChanged > 0) {
+      console.log(`  ${casJoined} hits joined an identical run in flight; ${casChanged} passes not stored because files changed during the run`);
+    }
+  }
+  if (verified.length > 0) {
+    console.log(`CAS verify: ${verified.length} sampled hits rerun, ${mismatches.length} failed where the cache said pass`);
+    for (const r of mismatches) console.log(`  - ${r.at} ${r.repo ?? "-"} ${r.cmd}`);
+  }
+  if (casHits.length + casMisses.length + verified.length > 0) console.log("");
+
+  const groups = new Map<string, Record<string, number[]>>();
+  for (const row of rows) {
+    if (row.role === "fg" && row.activeBg === 0 && !row.lane) continue;
+    const lane = row.lane ?? "legacy";
+    const key = `${row.repo ?? "-"}  ${lane}  ${row.role}  ${row.cmd}`;
+    const arms = groups.get(key) ?? { none: [], clamp: [] };
+    arms[row.arm ?? "none"]?.push((row.ms ?? 0) / 1000);
+    groups.set(key, arms);
+  }
+  console.log("repo  lane  role  command | unclamped n p50 p90 | clamped n p50 p90");
+  for (const [key, arms] of [...groups].sort()) {
+    const cell = (v: number[]) =>
+      v.length ? `${v.length} ${quantile(v, 0.5).toFixed(1)}s ${quantile(v, 0.9).toFixed(1)}s` : "0 - -";
+    console.log(`${key} | ${cell(arms.none ?? [])} | ${cell(arms.clamp ?? [])}`);
+  }
+}
+
+function status() {
+  const pressure = sampleMemoryPressure({ home });
+  const jobs = activeJobs();
+  const fastPolicy = slotPolicyForLane("fast");
+  const heavyPolicy = slotPolicyForLane("heavy");
+  const cores = availableParallelism();
+  const load1 = loadavg()[0] ?? 0;
+  const stats = verdictStats(verdictsDir());
+  const rts = rtsStats(verdictsDir());
+
+  console.log(`proctor status (${home})`);
+  console.log(
+    `  Memory pressure: ${pressure.tier} (xnu_level=${pressure.level}, compressed=${(pressure.compressedRatio * 100).toFixed(1)}%, swapouts/s=${pressure.swapoutsPerSec})`,
+  );
+  console.log(`  CPU load1:       ${load1.toFixed(2)} / ${cores} cores`);
+  console.log(
+    `  Fast lane cap:   ${fastPolicy ? slotCountFor(fastPolicy, { cores, load1, pressureTier: pressure.tier }) : "off"}`,
+  );
+  console.log(
+    `  Heavy lane cap:  ${heavyPolicy ? slotCountFor(heavyPolicy, { cores, load1, pressureTier: pressure.tier }) : "off"}`,
+  );
+  console.log(`  E2E at once:     ${heavyPolicy ? e2eSlotsOf() || "no limit" : "off"}`);
+  console.log(`  CAS verdicts:    ${stats.count} entries (${(stats.totalBytes / 1024 / 1024).toFixed(2)} MiB) in ${stats.dir}`);
+  console.log(
+    `  RTS per-file:    ${rts.verdictCount} verdicts, ${rts.traceCount} traces (${(rts.totalBytes / 1024 / 1024).toFixed(2)} MiB)`,
+  );
+  console.log(`  Active jobs:     ${jobs.length}`);
+  for (const j of jobs) {
+    console.log(`    - [${j.lane ?? "heavy"}/${j.role}] pid=${j.pid} ${j.cmd ?? ""}`);
+  }
+}
+
+function sweepCmd(argv: string[]) {
+  const dryRun = argv.includes("--dry-run");
+  const quiet = argv.includes("--quiet");
+  const ageIdx = argv.indexOf("--max-age");
+  const maxAgeMin =
+    ageIdx >= 0
+      ? Number(argv[ageIdx + 1])
+      : Number(process.env.PROCTOR_SWEEP_MAX_AGE_MIN ?? 120);
+  const res = sweepOrphanPostgres({ dryRun, maxAgeMin: Number.isFinite(maxAgeMin) ? maxAgeMin : 120 });
+  if (quiet) return;
+  console.log(
+    `Scanned ${res.scanned} running containers: ${res.candidates.length} orphan test Postgres candidates, ${dryRun ? "0 reaped (dry-run)" : `${res.reaped.length} reaped`}, ${res.skippedActive.length} skipped (active).`,
+  );
+  for (const c of res.candidates) {
+    const tag = dryRun ? "would-reap" : res.reaped.some((r) => r.id === c.id) ? "reaped" : "skipped";
+    console.log(`  - [${tag}] ${c.name} (${c.image}, created ${c.createdAt})`);
+  }
+  for (const e of res.errors) {
+    console.error(`  ! error removing ${e.name}: ${e.error}`);
+  }
+}
+
+function casCmd(argv: string[]) {
+  const sub = argv[0] ?? "stats";
+  const dir = verdictsDir();
+  if (sub === "stats") {
+    const s = verdictStats(dir);
+    console.log(`CAS verdicts: ${s.count} entries (${(s.totalBytes / 1024 / 1024).toFixed(2)} MiB) in ${s.dir}`);
+    return;
+  }
+  if (sub === "clear") {
+    const removed = clearVerdicts(dir);
+    console.log(`Cleared ${removed} CAS verdict entries from ${dir}`);
+    return;
+  }
+  console.error("usage: proctor cas <stats|clear>");
+  process.exit(2);
+}
+
+async function warmCmd(argv: string[]) {
+  const sub = argv[0] ?? "list";
+  if (sub === "list") {
+    const leases = listWarm(home);
+    if (leases.length === 0) console.log("No warm services.");
+    for (const lease of leases) {
+      const state =
+        lease.users.length > 0
+          ? `in use by ${lease.users.join(", ")}`
+          : `idle ${Math.round(lease.idleForMs / 1000)}s, stops in ${Math.max(0, Math.round((lease.idleMs - lease.idleForMs) / 1000))}s`;
+      console.log(`${lease.repo}/${lease.name}: ${state} (stop: ${lease.stop} in ${lease.cwd})`);
+    }
+    return;
+  }
+  if (sub === "stop") {
+    const name = argv.slice(1).find((arg) => !arg.startsWith("-"));
+    const results = stopWarm(home, { name, force: argv.includes("--force") });
+    if (results.length === 0) console.log("No warm services.");
+    for (const r of results) console.log(`${r.repo}/${r.name}: ${r.outcome}${r.detail ? ` (${r.detail})` : ""}`);
+    return;
+  }
+  if (sub === "reap") {
+    await reapWarm(home);
+    return;
+  }
+  console.error("usage: proctor warm [list|stop [<name>] [--force]]");
+  process.exit(2);
+}
+
+/** Lines that name a failure: a gate (`FAIL lint`), a test (`(fail)`, `✗`) or an error. */
+const FAILURE_LINE = /\bFAIL\b|\(fail\)|✗|^\s*error:/;
+
+/** Prints this worktree's newest failed run: what failed, where its log is, and how to run it again. */
+function lastFailCmd() {
+  const place = gitPlace(process.cwd());
+  if (!place?.worktree) {
+    console.error("proctor last-fail: not in a git worktree");
+    process.exit(2);
+  }
+  const found = lastFailOf(logFile, { worktree: place.worktree });
+  if (!found) {
+    console.log(`No failed run in ${place.worktree}.`);
+    return;
+  }
+  const { row, passedSince } = found;
+  const how = row.signal ? `killed by ${row.signal}` : `exit ${row.exit}`;
+  console.log(`${row.cmd}: ${how} after ${((row.ms ?? 0) / 1000).toFixed(1)}s, ${row.at}`);
+  if (passedSince) console.log("It has passed since.");
+  for (const file of row.rts?.failed ?? []) console.log(`  failed: ${file}`);
+  if (row.logPath && existsSync(row.logPath)) {
+    const lines = readFileSync(row.logPath, "utf8")
+      .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "")
+      .split("\n")
+      .filter((line) => FAILURE_LINE.test(line))
+      .map((line) => line.trim());
+    for (const line of [...new Set(lines)].slice(0, 12)) console.log(`  ${line}`);
+    console.log(`log: ${row.logPath}`);
+  }
+  // The job ran the real binary; the rerun goes through PATH so the shim sees it.
+  const quote = (word: string) => (/^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`);
+  const [bin, ...args] = row.argv ?? [];
+  const rerun = bin === undefined ? row.cmd : [path.basename(bin), ...args].map(quote).join(" ");
+  console.log(`rerun: cd ${quote(row.cwd ?? "")} && ${rerun}`);
+}
+
+const [command, ...rest] = process.argv.slice(2);
+if (command === "run") await run(rest);
+else if (command === "status") status();
+else if (command === "report") report(rest);
+else if (command === "sweep") sweepCmd(rest);
+else if (command === "cas") casCmd(rest);
+else if (command === "warm") await warmCmd(rest);
+else if (command === "last-fail") lastFailCmd();
+else {
+  console.error(
+    "usage: proctor run [--lane fast|heavy] [--tier inner|gate] [--no-cas] [--remote] [--] <command...> | proctor status | proctor report | proctor sweep | proctor cas <stats|clear> | proctor warm [list|stop] | proctor last-fail",
+  );
+  process.exit(2);
+}

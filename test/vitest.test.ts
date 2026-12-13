@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 
-import { casEligible } from "../src/cas.js";
-import { laneOf } from "../src/runs.js";
+import { casEligible } from "../src/cas.ts";
+import { laneOf } from "../src/runs.ts";
 import {
   buildVitestArgv,
   computeVitestPackageKey,
@@ -14,9 +14,9 @@ import {
   expandVitestWorkspaceCommand,
   saveVitestState,
   vitestCacheDir,
-} from "../src/vitest.js";
+} from "../src/vitest.ts";
 
-const cli = path.resolve(import.meta.dir, "..", "src", "cli.js");
+const cli = path.resolve(import.meta.dir, "..", "src", "proctor.js");
 const dirs: string[] = [];
 
 function makeTempDir(prefix: string) {
@@ -436,6 +436,34 @@ console.log("PASS");
 
     execFileSync("git", ["worktree", "remove", "--force", wt2], { cwd: repo });
   }, 30_000);
+
+  test("a workspace run admits its non-Vitest packages through the lane like any job", () => {
+    const repo = makeTempDir("proctor-vitest-mixed-");
+    const home = makeTempDir("proctor-vitest-mixed-home-");
+    initGitRepo(repo);
+    mkdirSync(path.join(repo, "node_modules", ".bin"), { recursive: true });
+    const binPath = path.join(repo, "node_modules", ".bin", "vitest");
+    writeFileSync(binPath, `#!/usr/bin/env node\nif (process.argv.includes("--version")) console.log("vitest/4.1.8 darwin-arm64 node-v24.0.0");\n`);
+    chmodSync(binPath, 0o755);
+    for (const name of ["a", "b"]) mkdirSync(path.join(repo, "packages", name), { recursive: true });
+    writeFileSync(path.join(repo, "package.json"), JSON.stringify({ name: "root", workspaces: ["packages/*"] }));
+    writeFileSync(path.join(repo, "bun.lock"), "{}\n");
+    writeFileSync(path.join(repo, ".gitignore"), "node_modules/\n");
+    writeFileSync(path.join(repo, "packages", "a", "package.json"), JSON.stringify({ name: "@acme/a", scripts: { test: "vitest run" } }));
+    // The other package's test lists the jobs proctor has admitted, which must include itself.
+    writeFileSync(
+      path.join(repo, "packages", "b", "package.json"),
+      JSON.stringify({ name: "@acme/b", scripts: { test: `node ${cli} status` } }),
+    );
+    gitCommitAll(repo, "init");
+
+    const out = execFileSync("node", [cli, "run", "bun", "run", "--filter", "*", "test"], {
+      cwd: repo,
+      encoding: "utf8",
+      env: { ...process.env, PROCTOR_HOME: home, PROCTOR_CAS_VERIFY: "0", PROCTOR_SLOTS: "off", PROCTOR_SWEEP: "off" },
+    });
+    expect(out).toMatch(/- \[\w+\/\w+\] pid=\d+ .*\(@acme\/b\)/);
+  });
 
   test("per-package content key shares verdicts across worktrees when unrelated files or packages change, and invalidates on dep edit", async () => {
     const repo = makeTempDir("proctor-vitest-pkgkey-");

@@ -36,14 +36,14 @@ change before `1.0`.
 ## Requirements
 
 - macOS or Linux. Memory-pressure readings use macOS's kernel counters; on Linux every run sees normal pressure.
-- Node.js 22 or later to run the CLI, and git (the result cache hashes the working tree).
+- Node.js 22.18 or later to run the CLI (it runs its TypeScript source directly), and git (the result cache hashes the working tree).
 - Docker, only for `proctor sweep`.
 
 ## Install
 
 ```sh
 git clone https://github.com/valuin/proctor.git ~/proctor
-ln -s ~/proctor/src/cli.js ~/.local/bin/proctor
+ln -s ~/proctor/src/proctor.js ~/.local/bin/proctor
 ```
 
 To route `bun`, `bunx` and `npx` checks through proctor without changing any
@@ -54,6 +54,13 @@ export PATH="$HOME/proctor/shims:$PATH"
 ```
 
 The shims pass every command proctor doesn't schedule straight to the real tool (see [The shims](#the-shims)).
+
+The CLI runs from a clone, not from `node_modules`: Node does not run TypeScript there. The npm package
+holds only the slot budget for test runners (see [`takeSlot`](#takeslot)).
+
+To upgrade, let running proctor jobs finish, pull, and point the `proctor` link at `src/proctor.js` (0.1.0
+had `src/cli.js`). A run started by an older proctor marks its slots and claims in a format this one does not
+read, so it would be counted as gone after 10 seconds.
 
 ## Quick start
 

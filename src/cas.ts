@@ -1,25 +1,42 @@
 // proctor-cas: a cross-worktree cache of passing verdicts, keyed on the whole
 // working tree, with a sampled rerun of hits to measure how often a replay is wrong.
 //
-// Plain JS (Node + Bun compatible); types live in cas.d.ts.
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
-  mkdirSync,
   readdirSync,
   readFileSync,
   realpathSync,
-  renameSync,
   rmSync,
   statSync,
   utimesSync,
-  writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+
+import * as v from "valibot";
+
+import { decode, writeAtomic } from "./store.ts";
+import type { GitPlace } from "./runs.ts";
+
+export type CasMode = "on" | "off" | "shadow" | "force";
+export type GateTier = "inner" | "gate";
+
+export interface CasVerdict {
+  v?: number;
+  key?: string;
+  cmd: string;
+  repo: string | undefined;
+  tier: GateTier;
+  exit: number;
+  ms: number;
+  at?: string;
+  stdout: Buffer;
+  stderr: Buffer;
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -43,26 +60,22 @@ const CAS_ELIGIBLE_BINS = new Set([
 ]);
 const CAS_ELIGIBLE_SCRIPTS = new Set(["check", "lint", "typecheck", "format", "test", "test:affected", "oxlint", "tsrs", "tsgo", "tsc", "knip"]);
 
-/** @type {Map<string, string>} */
-const versionCache = new Map();
+const versionCache = new Map<string, string>();
 
-/** @type {import("./cas.d.ts").verdictsDir} */
-export function verdictsDir(env = process.env) {
+export function verdictsDir(env: NodeJS.ProcessEnv = process.env): string {
   if (env.PROCTOR_CAS_DIR) return env.PROCTOR_CAS_DIR;
   // Isolate tests and custom PROCTOR_HOME setups from the user's global cache.
   if (env.PROCTOR_HOME) return path.join(env.PROCTOR_HOME, "verdicts");
   return path.join(env.XDG_CACHE_HOME || path.join(homedir(), ".cache"), "proctor", "verdicts");
 }
 
-/** @type {import("./cas.d.ts").casModeOf} */
-export function casModeOf(env = process.env) {
+export function casModeOf(env: NodeJS.ProcessEnv = process.env): CasMode {
   const mode = env.PROCTOR_CAS ?? "on";
   if (mode === "on" || mode === "off" || mode === "shadow" || mode === "force") return mode;
   throw new Error(`PROCTOR_CAS must be on, off, shadow or force, not ${mode}`);
 }
 
-/** @type {import("./cas.d.ts").tierOf} */
-export function tierOf(argv, env = process.env) {
+export function tierOf(argv: string[], env: NodeJS.ProcessEnv = process.env): GateTier {
   if (env.PROCTOR_TIER === "inner" || env.PROCTOR_TIER === "gate") return env.PROCTOR_TIER;
   const bin = path.basename(argv[0] ?? "");
   const sub = argv[1] ?? "";
@@ -74,8 +87,7 @@ export function tierOf(argv, env = process.env) {
   return "inner";
 }
 
-/** @param {string[]} args */
-function isVitestRunEligible(args) {
+function isVitestRunEligible(args: string[]): boolean {
   if (args.some((a) => a === "--watch" || a === "-w" || a === "--ui" || a === "--open" || a === "--standalone")) {
     return false;
   }
@@ -87,14 +99,12 @@ function isVitestRunEligible(args) {
 
 /**
  * `tsc` and `tsgo` write files unless told not to, and a replayed pass writes none.
- * @param {string} bin @param {string[]} args
  */
-function mayEmit(bin, args) {
+function mayEmit(bin: string, args: string[]): boolean {
   return (bin === "tsc" || bin === "tsgo") && !args.includes("--noEmit");
 }
 
-/** @param {string} scriptArg @param {import("./cas.d.ts").CasMode} mode */
-function isEligiblePackageScript(scriptArg, mode) {
+function isEligiblePackageScript(scriptArg: string, mode: CasMode): boolean {
   if (scriptArg === "e2e" || scriptArg.startsWith("e2e:") || scriptArg === "land") return mode === "force";
   return (
     CAS_ELIGIBLE_SCRIPTS.has(scriptArg) ||
@@ -105,8 +115,7 @@ function isEligiblePackageScript(scriptArg, mode) {
   );
 }
 
-/** @type {import("./cas.d.ts").casEligible} */
-export function casEligible(argv, env = process.env) {
+export function casEligible(argv: string[], env: NodeJS.ProcessEnv = process.env): boolean {
   const mode = casModeOf(env);
   if (mode === "off") return false;
   if (argv.some((a) => a === "--watch" || a === "--hot" || a === "--help" || a === "-h" || a === "--version")) {
@@ -165,8 +174,7 @@ export function casEligible(argv, env = process.env) {
   return !mayEmit(bin, argv.slice(1));
 }
 
-/** @param {string} bin @returns {Promise<string>} */
-async function runtimeVersion(bin) {
+async function runtimeVersion(bin: string): Promise<string> {
   const base = path.basename(bin);
   const cached = versionCache.get(base);
   if (cached !== undefined) return cached;
@@ -181,8 +189,7 @@ async function runtimeVersion(bin) {
   return ver;
 }
 
-/** @param {string[]} argv */
-function normalizeCommandForKey(argv) {
+function normalizeCommandForKey(argv: string[]): string[] {
   const out = [path.basename(argv[0] ?? "")];
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i] ?? "";
@@ -197,8 +204,7 @@ function normalizeCommandForKey(argv) {
   return out;
 }
 
-/** @param {string} worktree @param {string[]} args @param {NodeJS.ProcessEnv} [env] */
-const git = async (worktree, args, env) =>
+const git = async (worktree: string, args: string[], env?: NodeJS.ProcessEnv): Promise<string> =>
   (
     await execFileAsync("git", args, {
       cwd: worktree,
@@ -209,8 +215,13 @@ const git = async (worktree, args, env) =>
     })
   ).stdout;
 
-/** @type {import("./cas.d.ts").copyIndex} */
-export function copyIndex(from, to) {
+/**
+ * Copies a git index file and keeps its modification time. Git trusts a file's saved size and
+ * time unless the file changed in or after the second its index was written, and reads that
+ * second from the index file's own time. A copy stamped with the time of copying would let an
+ * edit that kept the file's size, made in that second, pass as unchanged.
+ */
+export function copyIndex(from: string, to: string): void {
   copyFileSync(from, to);
   const { atime, mtimeMs } = statSync(from);
   utimesSync(to, atime, Math.floor(mtimeMs) / 1000);
@@ -219,9 +230,8 @@ export function copyIndex(from, to) {
 /**
  * Computes a sound git working-tree hash (tracked + staged + unstaged + untracked
  * non-ignored files) without mutating the repository's real git index.
- * @param {string} worktree
  */
-async function gitWorkingTreeHash(worktree) {
+async function gitWorkingTreeHash(worktree: string): Promise<string> {
   const gitDir = (await git(worktree, ["rev-parse", "--path-format=absolute", "--git-dir"])).trim();
   const realIndex = path.join(gitDir, "index");
   const tmpIndex = path.join(tmpdir(), `proctor-idx-${process.pid}-${Math.random().toString(36).slice(2)}`);
@@ -247,8 +257,8 @@ const VOLATILE_ENV = [
   /SESSION|TOKEN|AUTHORIZATION|_PID$|SOCK(ET)?$/i,
 ];
 
-/** @type {import("./cas.d.ts").envForKey} */
-export function envForKey(env = process.env) {
+/** The environment as the key sees it: sorted `NAME=value` pairs without volatile variables. */
+export function envForKey(env: NodeJS.ProcessEnv = process.env): string {
   return Object.keys(env)
     .filter((name) => env[name] !== undefined && !VOLATILE_ENV.some((pattern) => pattern.test(name)))
     .sort()
@@ -261,8 +271,7 @@ const IGNORED_NOISE = /(^|\/)(\.DS_Store|\.eslintcache|[^/]*\.tsbuildinfo|[^/]*\
 /** Ignored non-hidden directories of tool caches and reports that no check reads as input. */
 const CACHE_DIRS = new Set(["coverage", "_", "tmp", "playwright-report", "test-results"]);
 
-/** @param {string} file */
-const contentOrStatStamp = (file) => {
+const contentOrStatStamp = (file: string): string => {
   try {
     const st = statSync(file, { bigint: true });
     if (st.isFile() && st.size <= 2n * 1024n * 1024n) {
@@ -274,8 +283,7 @@ const contentOrStatStamp = (file) => {
   }
 };
 
-/** @param {string} worktree @param {string[]} args */
-const lsIgnored = async (worktree, args) =>
+const lsIgnored = async (worktree: string, args: string[]): Promise<string[]> =>
   (await git(worktree, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", ...args])).split("\0");
 
 /**
@@ -284,15 +292,11 @@ const lsIgnored = async (worktree, args) =>
  * tree as `installs`. Hidden folders (`.turbo`, `.tanstack`, e2e uploads, nested agent
  * worktrees) and report folders hold tool state that changes on every run without
  * deciding a result, so they are left out.
- * @type {import("./cas.d.ts").ignoredInputs}
  */
-export async function ignoredInputs(worktree) {
-  /** @type {string[]} */
-  const files = [];
-  /** @type {string[]} */
-  const installs = [];
-  /** @type {string[]} */
-  const expand = [];
+export async function ignoredInputs(worktree: string): Promise<{ files: string[]; installs: string[] }> {
+  const files: string[] = [];
+  const installs: string[] = [];
+  const expand: string[] = [];
   for (const rel of await lsIgnored(worktree, ["--directory"])) {
     if (!rel || IGNORED_NOISE.test(rel)) continue;
     const parts = rel.replace(/\/$/, "").split("/");
@@ -319,9 +323,8 @@ export async function ignoredInputs(worktree) {
 /**
  * Fingerprints `ignoredInputs`: files by content (by size and nanosecond mtime above
  * 2 MB), installed dependencies by their install markers.
- * @param {string} worktree
  */
-export async function ignoredInputsHash(worktree) {
+export async function ignoredInputsHash(worktree: string): Promise<string> {
   const hasLockfile = ["bun.lock", "bun.lockb", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"].some((f) =>
     existsSync(path.join(worktree, f)),
   );
@@ -338,8 +341,8 @@ export async function ignoredInputsHash(worktree) {
   return createHash("sha256").update(stamps.sort().join("\n")).digest("hex");
 }
 
-/** The commit the worktree has checked out, or "-" before the first commit. @param {string} worktree */
-async function headCommit(worktree) {
+/** The commit the worktree has checked out, or "-" before the first commit. */
+async function headCommit(worktree: string): Promise<string> {
   try {
     return (await git(worktree, ["rev-parse", "-q", "--verify", "HEAD"])).trim();
   } catch {
@@ -347,8 +350,23 @@ async function headCommit(worktree) {
   }
 }
 
-/** @type {import("./cas.d.ts").computeCasKey} */
-export async function computeCasKey({ argv, cwd, place, tier = "inner", env = process.env, remote }) {
+export async function computeCasKey({
+  argv,
+  cwd,
+  place,
+  tier = "inner",
+  env = process.env,
+  remote,
+}: {
+  argv: string[];
+  cwd: string;
+  place: GitPlace | undefined;
+  tier?: GateTier;
+  /** Defaults to process.env. Session-specific variables are left out of the key. */
+  env?: NodeJS.ProcessEnv;
+  /** For a remote run, the line its program printed for `--runtime`, keyed in place of this machine's runtime. */
+  remote?: string;
+}): Promise<string | undefined> {
   if (!place?.worktree) return undefined;
   // Real paths, so a cwd reached through a symlink (macOS /var -> /private/var)
   // gives the same relative cwd as git's own toplevel.
@@ -358,7 +376,7 @@ export async function computeCasKey({ argv, cwd, place, tier = "inner", env = pr
   // a test can read any file (a migration, a fixture, a snapshot) without
   // importing it, so no narrower set of files is safe to key on.
   // The inputs are independent git calls, so they run at once.
-  let parts;
+  let parts: [string, string, string, string];
   try {
     parts = await Promise.all([
       gitWorkingTreeHash(worktree),
@@ -391,8 +409,11 @@ export async function computeCasKey({ argv, cwd, place, tier = "inner", env = pr
   return h.digest("hex").slice(0, 32);
 }
 
-/** @type {import("./cas.d.ts").verifyEveryOf} */
-export function verifyEveryOf(env = process.env) {
+/**
+ * Rerun one cache hit in every N instead of replaying it, and log whether the
+ * real run agreed (`PROCTOR_CAS_VERIFY`, default 10; 0 never reruns).
+ */
+export function verifyEveryOf(env: NodeJS.ProcessEnv = process.env): number {
   const raw = env.PROCTOR_CAS_VERIFY ?? "10";
   const every = Number(raw);
   if (!Number.isInteger(every) || every < 0) {
@@ -401,113 +422,73 @@ export function verifyEveryOf(env = process.env) {
   return every;
 }
 
-/** @type {import("./cas.d.ts").dropVerdict} */
-export function dropVerdict(dir, key) {
-  for (const ext of ["json", "stdout", "stderr"]) rmSync(path.join(dir, `${key}.${ext}`), { force: true });
+/**
+ * A saved pass is one file, `<key>.verdict`: a JSON header line, then the run's stdout and
+ * stderr bytes. Written whole by one rename, it is never one run's header with another's
+ * streams, and a reader replays it only when every byte the header counts is there.
+ */
+const VerdictHeader = v.object({
+  v: v.literal(2),
+  key: v.string(),
+  cmd: v.string(),
+  repo: v.optional(v.string()),
+  tier: v.picklist(["inner", "gate"]),
+  exit: v.literal(0),
+  ms: v.number(),
+  at: v.string(),
+  stdoutBytes: v.pipe(v.number(), v.safeInteger(), v.minValue(0)),
+  stderrBytes: v.pipe(v.number(), v.safeInteger(), v.minValue(0)),
+});
+const verdictFile = (dir: string, key: string) => path.join(dir, `${key}.verdict`);
+
+/** Removes a saved verdict, after a rerun showed its key no longer means a pass. */
+export function dropVerdict(dir: string, key: string): void {
+  rmSync(verdictFile(dir, key), { force: true });
 }
 
-/** @param {number} pid */
-const alive = (pid) => {
+/** The lease (lease.js) on running a missed key, so identical concurrent runs execute once. */
+export const runClaimFile = (dir: string, key: string): string => path.join(dir, `${key}.running`);
+
+export function readVerdict(dir: string, key: string): CasVerdict | undefined {
+  let bytes: Buffer;
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return /** @type {NodeJS.ErrnoException} */ (error).code === "EPERM";
-  }
-};
-
-/** @type {import("./cas.d.ts").claimRun} */
-export function claimRun(dir, key) {
-  const file = path.join(dir, `${key}.running`);
-  mkdirSync(dir, { recursive: true });
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      writeFileSync(file, String(process.pid), { flag: "wx" });
-      return { leader: true };
-    } catch {
-      let holder = 0;
-      try {
-        holder = Number(readFileSync(file, "utf8"));
-      } catch {
-        continue; // The leader released between our write and read; try again.
-      }
-      if (holder > 0 && alive(holder)) return { leader: false, holder };
-      // The leader died without releasing. Remove only the claim we read, then retry once.
-      rmSync(file, { force: true });
-    }
-  }
-  return { leader: false, holder: 0 };
-}
-
-/** @type {import("./cas.d.ts").releaseRun} */
-export function releaseRun(dir, key) {
-  const file = path.join(dir, `${key}.running`);
-  try {
-    if (Number(readFileSync(file, "utf8")) === process.pid) rmSync(file, { force: true });
-  } catch {
-    // Nothing claimed.
-  }
-}
-
-/** @type {import("./cas.d.ts").runIsLive} */
-export function runIsLive(holder) {
-  return holder > 0 && alive(holder);
-}
-
-/** @type {import("./cas.d.ts").readVerdict} */
-export function readVerdict(dir, key) {
-  const metaPath = path.join(dir, `${key}.json`);
-  try {
-    const meta = JSON.parse(readFileSync(metaPath, "utf8"));
-    if (meta.exit !== 0) return undefined;
-    const stdoutPath = path.join(dir, `${key}.stdout`);
-    const stderrPath = path.join(dir, `${key}.stderr`);
-    const stdout = existsSync(stdoutPath) ? readFileSync(stdoutPath) : Buffer.alloc(0);
-    const stderr = existsSync(stderrPath) ? readFileSync(stderrPath) : Buffer.alloc(0);
-    return { ...meta, stdout, stderr };
+    bytes = readFileSync(verdictFile(dir, key));
   } catch {
     return undefined;
   }
+  const end = bytes.indexOf(10);
+  const header = end < 0 ? undefined : decode(VerdictHeader, bytes.subarray(0, end).toString("utf8"));
+  if (!header || header.key !== key || end + 1 + header.stdoutBytes + header.stderrBytes !== bytes.length) return undefined;
+  const stdout = bytes.subarray(end + 1, end + 1 + header.stdoutBytes);
+  return { ...header, repo: header.repo, stdout, stderr: bytes.subarray(end + 1 + header.stdoutBytes) };
 }
 
-/** @param {string} target @param {string | Buffer} data */
-function atomicWrite(target, data) {
-  const tmp = `${target}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 8)}`;
-  writeFileSync(tmp, data);
-  renameSync(tmp, target);
-}
-
-/** @type {import("./cas.d.ts").writeVerdict} */
-export function writeVerdict(dir, key, verdict) {
+export function writeVerdict(dir: string, key: string, verdict: CasVerdict): boolean {
   if (verdict.exit !== 0) return false;
   if (verdict.stdout.length > MAX_VERDICT_STREAM_BYTES || verdict.stderr.length > MAX_VERDICT_STREAM_BYTES) {
     return false;
   }
+  const header: v.InferOutput<typeof VerdictHeader> = {
+    v: 2,
+    key,
+    cmd: verdict.cmd,
+    repo: verdict.repo,
+    tier: verdict.tier,
+    exit: 0,
+    ms: verdict.ms,
+    at: verdict.at ?? new Date().toISOString(),
+    stdoutBytes: verdict.stdout.length,
+    stderrBytes: verdict.stderr.length,
+  };
   try {
-    mkdirSync(dir, { recursive: true });
-    atomicWrite(path.join(dir, `${key}.stdout`), verdict.stdout);
-    atomicWrite(path.join(dir, `${key}.stderr`), verdict.stderr);
-    const meta = {
-      v: 1,
-      key,
-      cmd: verdict.cmd,
-      repo: verdict.repo,
-      tier: verdict.tier,
-      exit: 0,
-      ms: verdict.ms,
-      at: verdict.at ?? new Date().toISOString(),
-      stdoutBytes: verdict.stdout.length,
-      stderrBytes: verdict.stderr.length,
-    };
-    atomicWrite(path.join(dir, `${key}.json`), JSON.stringify(meta));
+    writeAtomic(verdictFile(dir, key), Buffer.concat([Buffer.from(`${JSON.stringify(header)}\n`), verdict.stdout, verdict.stderr]));
     return true;
   } catch {
     return false;
   }
 }
 
-/** @type {import("./cas.d.ts").verdictStats} */
-export function verdictStats(dir) {
+export function verdictStats(dir: string): { count: number; totalBytes: number; dir: string } {
   if (!existsSync(dir)) return { count: 0, totalBytes: 0, dir };
   let count = 0;
   let totalBytes = 0;
@@ -516,7 +497,7 @@ export function verdictStats(dir) {
     try {
       const st = statSync(full);
       totalBytes += st.size;
-      if (name.endsWith(".json")) count++;
+      if (name.endsWith(".verdict")) count++;
     } catch {
       // Removed concurrently.
     }
@@ -524,8 +505,7 @@ export function verdictStats(dir) {
   return { count, totalBytes, dir };
 }
 
-/** @type {import("./cas.d.ts").clearVerdicts} */
-export function clearVerdicts(dir) {
+export function clearVerdicts(dir: string): number {
   if (!existsSync(dir)) return 0;
   let removed = 0;
   for (const name of readdirSync(dir)) {
@@ -541,7 +521,7 @@ export function clearVerdicts(dir) {
         continue;
       }
       rmSync(full, { force: true });
-      if (name.endsWith(".json")) removed++;
+      if (name.endsWith(".verdict")) removed++;
     } catch {
       // Ignore concurrent removal.
     }
@@ -549,8 +529,7 @@ export function clearVerdicts(dir) {
   return removed;
 }
 
-/** @type {import("./cas.d.ts").pruneLogs} */
-export function pruneLogs(logsDir, { maxFiles = 100 } = {}) {
+export function pruneLogs(logsDir: string, { maxFiles = 100 }: { maxFiles?: number } = {}): void {
   if (!existsSync(logsDir)) return;
   try {
     const entries = readdirSync(logsDir)

@@ -4,9 +4,9 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { remoteReasonOf } from "../src/remote.js";
+import { remoteReasonOf } from "../src/remote.ts";
 
-const cli = path.join(import.meta.dir, "..", "src", "cli.js");
+const cli = path.join(import.meta.dir, "..", "src", "proctor.js");
 
 let home: string;
 
@@ -18,16 +18,19 @@ afterEach(() => {
   rmSync(home, { recursive: true, force: true });
 });
 
+/** Writes a lease that this test process holds, as another proctor run would. */
+const holdLease = (file: string, data: Record<string, unknown> = {}) => {
+  mkdirSync(file, { recursive: true });
+  writeFileSync(path.join(file, "test"), JSON.stringify({ ...data, pid: process.pid, start: 0, nonce: "test" }));
+};
+
 describe("remoteReasonOf", () => {
   const heavyRoot = () => path.join(home, "slots", "heavy");
   const on = { PROCTOR_REMOTE: "/bin/remote", PROCTOR_REMOTE_REPOS: "web, api" };
   // `cap: null` stands for slots off.
   const reason = (env: NodeJS.ProcessEnv, cap: number | null = 1, repo = "api") =>
     remoteReasonOf({ repo, lane: "heavy", heavyRoot: heavyRoot(), cap: () => cap ?? undefined, env });
-  const holdSlot = () => {
-    mkdirSync(path.join(heavyRoot(), "slot-0"), { recursive: true });
-    writeFileSync(path.join(heavyRoot(), "slot-0", "pid"), String(process.pid));
-  };
+  const holdSlot = () => holdLease(path.join(heavyRoot(), "slot-0"));
 
   test("stays local unless a program is set and the repo is listed", () => {
     holdSlot();
@@ -50,11 +53,7 @@ describe("remoteReasonOf", () => {
   });
 
   test("goes remote when jobs already wait for the heavy lane", () => {
-    mkdirSync(path.join(heavyRoot(), "queue"), { recursive: true });
-    writeFileSync(
-      path.join(heavyRoot(), "queue", "w.json"),
-      JSON.stringify({ id: "w", pid: process.pid, priority: 60_000, enqueuedAt: Date.now() }),
-    );
+    holdLease(path.join(heavyRoot(), "queue", "w.json"), { id: "w", priority: 60_000, enqueuedAt: Date.now() });
     expect(reason(on, 4)).toBe("queued");
   });
 
@@ -149,8 +148,7 @@ describe("proctor run with a remote heavy lane", () => {
 
   test("a bun test that names a test file or two runs here even with the heavy lane full", () => {
     writeFileSync(path.join(repo, "sub", "a.test.ts"), 'import { test } from "bun:test";\ntest("here", () => {});\n');
-    mkdirSync(path.join(home, "slots", "heavy", "slot-0"), { recursive: true });
-    writeFileSync(path.join(home, "slots", "heavy", "slot-0", "pid"), String(process.pid));
+    holdLease(path.join(home, "slots", "heavy", "slot-0"));
     const env = { PROCTOR_SLOTS: "1", PROCTOR_FAST_SLOTS: "2", PROCTOR_CAS: "on", PROCTOR_JOB: "" };
     const named = proctor(["--", "bun", "test", "a.test.ts"], env);
     expect(named.status).toBe(0);

@@ -5,18 +5,49 @@
 //   - `kern.memorystatus_vm_pressure_level` (1=normal, 2=warn, 4=critical)
 //   - `vm_stat` compressor occupancy ratio and swapout/compression delta rates
 //
-// Plain JS (Node + Bun compatible); types live in pressure.d.ts.
 import { execFile, execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { totalmem } from "node:os";
 import path from "node:path";
 
-/** @type {import("./pressure.d.ts").parseVmStat} */
-export function parseVmStat(text) {
+import * as v from "valibot";
+
+import { updateJson } from "./store.ts";
+
+const VmSample = v.object({ at: v.number(), swapouts: v.number(), compressions: v.number() });
+
+export type PressureTier = "normal" | "elevated" | "warn" | "critical";
+
+export interface VmStatSample {
+  pageSize: number;
+  pagesFree: number;
+  pagesInactive: number;
+  pagesPurgeable: number;
+  pagesWired: number;
+  pagesCompressed: number;
+  compressions: number;
+  decompressions: number;
+  swapins: number;
+  swapouts: number;
+}
+
+export interface MemoryPressure {
+  /** macOS XNU `kern.memorystatus_vm_pressure_level`: 1=normal, 2=warn, 4=critical. */
+  level: number;
+  tier: PressureTier;
+  totalMemBytes: number;
+  compressedBytes: number;
+  compressedRatio: number;
+  availRatio: number;
+  swapoutsPerSec: number;
+  compressionsPerSec: number;
+  /** Legacy `kern.memorystatus_level` percentage, retained for telemetry continuity. */
+  memFree: number | undefined;
+}
+
+export function parseVmStat(text: string): VmStatSample {
   const pageMatch = text.match(/page size of (\d+) bytes/i);
   const pageSize = pageMatch ? Number(pageMatch[1]) : 16384;
-  /** @param {string} label */
-  const read = (label) => {
+  const read = (label: string) => {
     const re = new RegExp(`^${label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:\\s+(\\d+)\\.?`, "m");
     const m = text.match(re);
     return m ? Number(m[1]) : 0;
@@ -35,16 +66,28 @@ export function parseVmStat(text) {
   };
 }
 
-/** @type {import("./pressure.d.ts").classifyPressure} */
-export function classifyPressure({ level = 1, compressedRatio = 0, swapoutsPerSec = 0, compressionsPerSec = 0 }) {
+export function classifyPressure({
+  level = 1,
+  compressedRatio = 0,
+  swapoutsPerSec = 0,
+  compressionsPerSec = 0,
+}: {
+  level?: number;
+  compressedRatio?: number;
+  swapoutsPerSec?: number;
+  compressionsPerSec?: number;
+}): PressureTier {
   if (level >= 4 || compressedRatio >= 0.35 || swapoutsPerSec >= 500) return "critical";
   if (level >= 2 || compressedRatio >= 0.22 || swapoutsPerSec >= 100) return "warn";
   if (compressedRatio >= 0.14 || swapoutsPerSec >= 20 || compressionsPerSec >= 2000) return "elevated";
   return "normal";
 }
 
-/** @type {import("./pressure.d.ts").sampleMemoryPressure} */
-export function sampleMemoryPressure({ home, platform = process.platform, nowMs = Date.now() } = {}) {
+export function sampleMemoryPressure({
+  home,
+  platform = process.platform,
+  nowMs = Date.now(),
+}: { home?: string; platform?: NodeJS.Platform; nowMs?: number } = {}): MemoryPressure {
   const totalMemBytes = totalmem();
   if (platform !== "darwin") {
     return {
@@ -61,7 +104,7 @@ export function sampleMemoryPressure({ home, platform = process.platform, nowMs 
   }
 
   let level = 1;
-  let memFree;
+  let memFree: number | undefined;
   let sysTotal = totalMemBytes;
   try {
     const out = execFileSync(
@@ -96,23 +139,16 @@ export function sampleMemoryPressure({ home, platform = process.platform, nowMs 
     availRatio = sysTotal > 0 ? Math.min(1, reclaimableBytes / sysTotal) : 1;
 
     if (home) {
-      const stateFile = path.join(home, "vm_stat_prev.json");
       try {
-        const prev = JSON.parse(readFileSync(stateFile, "utf8"));
-        const dtSec = (nowMs - prev.at) / 1000;
-        if (dtSec > 0.2 && dtSec <= 300) {
-          if (vm.swapouts >= prev.swapouts) swapoutsPerSec = (vm.swapouts - prev.swapouts) / dtSec;
-          if (vm.compressions >= prev.compressions) compressionsPerSec = (vm.compressions - prev.compressions) / dtSec;
-        }
-      } catch {
-        // First sample or unreadable state file.
-      }
-      try {
-        mkdirSync(home, { recursive: true });
-        writeFileSync(
-          stateFile,
-          JSON.stringify({ at: nowMs, swapouts: vm.swapouts, compressions: vm.compressions }),
-        );
+        // Rates are the change since the previous sample, by any process.
+        updateJson(path.join(home, "vm_stat_prev.json"), VmSample, (prev) => {
+          const dtSec = prev ? (nowMs - prev.at) / 1000 : 0;
+          if (prev && dtSec > 0.2 && dtSec <= 300) {
+            if (vm.swapouts >= prev.swapouts) swapoutsPerSec = (vm.swapouts - prev.swapouts) / dtSec;
+            if (vm.compressions >= prev.compressions) compressionsPerSec = (vm.compressions - prev.compressions) / dtSec;
+          }
+          return { at: nowMs, swapouts: vm.swapouts, compressions: vm.compressions };
+        });
       } catch {
         // Best-effort delta persistence.
       }
@@ -135,11 +171,11 @@ export function sampleMemoryPressure({ home, platform = process.platform, nowMs 
   };
 }
 
-/** @type {import("./pressure.d.ts").goMemLimitFor} */
-export function goMemLimitFor(totalMemBytes, tier, env = process.env) {
+/** Returns a Go `GOMEMLIMIT` string (e.g. `"6GiB"`) unless `env.GOMEMLIMIT` is already set. */
+export function goMemLimitFor(totalMemBytes: number, tier: PressureTier, env: NodeJS.ProcessEnv = process.env): string | undefined {
   if (env.GOMEMLIMIT) return undefined;
   const totalGiB = Math.max(4, Math.floor(totalMemBytes / 1024 ** 3));
-  let gib;
+  let gib: number;
   if (tier === "critical") gib = totalGiB <= 16 ? 1 : 2;
   else if (tier === "warn") gib = Math.min(4, Math.max(1, Math.floor(totalGiB / 12)));
   else if (tier === "elevated") gib = Math.min(6, Math.max(2, Math.floor(totalGiB / 8)));
@@ -147,8 +183,20 @@ export function goMemLimitFor(totalMemBytes, tier, env = process.env) {
   return `${gib}GiB`;
 }
 
-/** @type {import("./pressure.d.ts").bunParallelFor} */
-export function bunParallelFor({ cores, activeHeavy = 0, tier = "normal", totalMemBytes, env = process.env }) {
+/** Computes dynamic `--parallel=W` worker budget across active heavy jobs, physical RAM, and memory pressure. */
+export function bunParallelFor({
+  cores,
+  activeHeavy = 0,
+  tier = "normal",
+  totalMemBytes,
+  env = process.env,
+}: {
+  cores: number;
+  activeHeavy?: number;
+  tier?: PressureTier;
+  totalMemBytes?: number;
+  env?: NodeJS.ProcessEnv;
+}): number | undefined {
   if (env.PROCTOR_PARALLEL === "off" || env.PROCTOR_PARALLEL === "0") return undefined;
   if (env.PROCTOR_PARALLEL) {
     const fixed = Number(env.PROCTOR_PARALLEL);
@@ -181,9 +229,12 @@ const PGLITE_SNAP_MIN_BYTES = 32 * 1024 ** 3;
  * Decides whether the lazy PGlite empty-initdb snapshot preload should run.
  * Defaults to `auto`: enabled on >=32 GiB machines (unless memory pressure is
  * critical), opt-in via `PROCTOR_PGLITE_SNAP=on` on smaller laptops.
- * @type {import("./pressure.d.ts").pgliteSnapEnabled}
  */
-export function pgliteSnapEnabled({ totalMemBytes = totalmem(), tier = "normal", env = process.env } = {}) {
+export function pgliteSnapEnabled({
+  totalMemBytes = totalmem(),
+  tier = "normal",
+  env = process.env,
+}: { totalMemBytes?: number; tier?: PressureTier; env?: NodeJS.ProcessEnv } = {}): boolean {
   const mode = env.PROCTOR_PGLITE_SNAP ?? "auto";
   if (mode === "off" || mode === "0") return false;
   if (mode === "on" || mode === "1") return true;
@@ -191,8 +242,11 @@ export function pgliteSnapEnabled({ totalMemBytes = totalmem(), tier = "normal",
   return totalMemBytes >= PGLITE_SNAP_MIN_BYTES && tier !== "critical";
 }
 
-/** @type {import("./pressure.d.ts").groupUsage} */
-export function groupUsage(psOut, pgid) {
+/**
+ * From `ps -A -o pgid=,rss=,pcpu=` output, what the processes of one process group use right
+ * now: resident memory in KB and CPU in cores (ps's recent-use average, 1.0 per busy core).
+ */
+export function groupUsage(psOut: string, pgid: number): { rssKb: number; cores: number } {
   let rssKb = 0;
   let cores = 0;
   for (const line of psOut.split("\n")) {
@@ -204,8 +258,13 @@ export function groupUsage(psOut, pgid) {
   return { rssKb, cores };
 }
 
-/** @type {import("./pressure.d.ts").watchUsage} */
-export function watchUsage(pgid, { everyMs = 5_000 } = {}) {
+/**
+ * Samples a job's process group while it runs (after a second, then every `everyMs`, default
+ * 5 s). The returned function stops sampling and gives the job's peak resident memory and its
+ * mean CPU use in cores, or `{}` for a job that ended before the first sample. Processes the
+ * job starts outside its group (a Docker container, a daemon) are not counted.
+ */
+export function watchUsage(pgid: number, { everyMs = 5_000 }: { everyMs?: number } = {}): () => { peakRssMb?: number; avgCores?: number } {
   let peakRssKb = 0;
   let coresSum = 0;
   let samples = 0;

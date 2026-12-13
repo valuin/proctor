@@ -24,11 +24,10 @@
   ],
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.18"
   },
   "files": [
-    "src/*.js",
-    "src/*.d.ts",
+    "src/",
     "shims/",
     "scripts/"
   ],
@@ -36,31 +35,17 @@
     ".": {
       "types": "./src/slots.d.ts",
       "default": "./src/slots.js"
-    },
-    "./runs": {
-      "types": "./src/runs.d.ts",
-      "default": "./src/runs.js"
-    },
-    "./pressure": {
-      "types": "./src/pressure.d.ts",
-      "default": "./src/pressure.js"
-    },
-    "./sweeper": {
-      "types": "./src/sweeper.d.ts",
-      "default": "./src/sweeper.js"
-    },
-    "./cas": {
-      "types": "./src/cas.d.ts",
-      "default": "./src/cas.js"
     }
   },
   "scripts": {
-    "test": "bun test"
+    "test": "bun test",
+    "typecheck": "tsc"
   },
   "devDependencies": {
-    "@types/bun": "1.4.3"
+    "@types/bun": "1.4.3",
+    "typescript": "7.0.2"
   },
-  "bin": {
-    "proctor": "./src/cli.js"
+  "dependencies": {
+    "valibot": "1.6.0"
   }
 }

@@ -14,10 +14,10 @@ import {
   verdictStats,
   verifyEveryOf,
   writeVerdict,
-} from "../src/cas.js";
-import { gitPlace } from "../src/runs.js";
+} from "../src/cas.ts";
+import { gitPlace } from "../src/runs.ts";
 
-const cli = path.join(import.meta.dir, "..", "src", "cli.js");
+const cli = path.join(import.meta.dir, "..", "src", "proctor.js");
 let home: string;
 let repo: string;
 let wt: string;

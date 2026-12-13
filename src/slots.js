@@ -1,5 +1,5 @@
-// A slot is a directory, since `mkdir` is atomic on every filesystem; the holder
-// writes its pid, and a slot whose holder died (a killed run) is taken over.
+// A slot is a lease (lease.js) in `<root>`, `slot-0` to `slot-<n-1>`; a slot whose
+// holder died (a killed run) is taken over.
 //
 // Waiters register in `<root>/queue/` with an estimated work priority (ms) so
 // short jobs (e.g. single-file `bun test` or small Ekstazi diffs) jump ahead of
@@ -7,53 +7,25 @@
 //
 // Plain JS: Playwright's config and specs run under Node, which does not strip
 // types under node_modules. The types and docs are in slots.d.ts.
-import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import path from "node:path";
 
-/** @type {import("./slots.d.ts").SLOTS_ROOT} */
-export const SLOTS_ROOT = path.join(tmpdir(), "proctor-e2e-slots");
+import { acquire, liveLeases } from "./lease.js";
 
-/** @type {import("./slots.d.ts").defaultSlotCount} */
+/**
+ * Where every suite's slots live, so suites from different repositories share one budget.
+ * proctor 0.1.0 kept slots of another shape in `proctor-e2e-slots`; a separate root keeps
+ * either version from clearing the other's live slots while both are installed.
+ */
+export const SLOTS_ROOT = path.join(tmpdir(), "proctor-slots");
+
+/** A quarter of the cores, at most 4. */
 export const defaultSlotCount = () => Math.max(1, Math.min(4, availableParallelism() >> 2));
 
 const DEFAULT_PRIORITY_MS = 30_000;
 const AGING_HALF_LIFE_SEC = 30;
 let waiterSeq = 0;
-
-/** @param {number} pid */
-const alive = (pid) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    // EPERM: the process exists but belongs to someone else.
-    return String(error).includes("EPERM");
-  }
-};
-
-/** @param {string} slot */
-function tryTake(slot) {
-  try {
-    mkdirSync(slot, { recursive: false });
-  } catch {
-    let holder = 0;
-    try {
-      holder = Number(readFileSync(path.join(slot, "pid"), "utf8"));
-    } catch {
-      // Released in between, or just taken and its pid not written yet; a pid
-      // still missing after seconds belongs to a holder that died in between.
-      const stale = statSync(slot, { throwIfNoEntry: false });
-      if (stale && Date.now() - stale.mtimeMs > 10_000) rmSync(slot, { recursive: true, force: true });
-      return false;
-    }
-    if (!holder || alive(holder)) return false;
-    rmSync(slot, { recursive: true, force: true });
-    return false;
-  }
-  writeFileSync(path.join(slot, "pid"), String(process.pid));
-  return true;
-}
 
 /**
  * Aged SRPT score (lower runs first). Waiting 30 s halves effective priority,
@@ -73,83 +45,44 @@ export function effectivePriority(entry, now) {
  * @param {number} now
  */
 function readQueue(queueDir, now) {
-  /** @type {{ id: string, pid: number, priority: number, enqueuedAt: number, score: number }[]} */
-  const entries = [];
-  let names;
-  try {
-    names = readdirSync(queueDir);
-  } catch {
-    return entries;
-  }
-  for (const name of names) {
-    if (!name.endsWith(".json")) continue;
-    const file = path.join(queueDir, name);
-    try {
-      const parsed = JSON.parse(readFileSync(file, "utf8"));
-      if (typeof parsed?.pid !== "number" || !alive(parsed.pid)) {
-        rmSync(file, { force: true });
-        continue;
-      }
-      const priority = Number.isFinite(parsed.priority) && parsed.priority > 0 ? parsed.priority : DEFAULT_PRIORITY_MS;
-      const enqueuedAt = Number.isFinite(parsed.enqueuedAt) ? parsed.enqueuedAt : now;
-      entries.push({
-        id: String(parsed.id ?? name),
-        pid: parsed.pid,
-        priority,
-        enqueuedAt,
-        score: effectivePriority({ priority, enqueuedAt }, now),
-      });
-    } catch {
-      const stale = statSync(file, { throwIfNoEntry: false });
-      if (stale && now - stale.mtimeMs > 10_000) rmSync(file, { force: true });
-    }
-  }
+  const entries = liveLeases(queueDir, (name) => name.endsWith(".json")).map(({ file, lease }) => {
+    const priority = Number(lease.priority) > 0 ? Number(lease.priority) : DEFAULT_PRIORITY_MS;
+    const enqueuedAt = Number.isFinite(lease.enqueuedAt) ? Number(lease.enqueuedAt) : now;
+    const id = typeof lease.id === "string" ? lease.id : path.basename(file, ".json");
+    return { id, priority, enqueuedAt, score: effectivePriority({ priority, enqueuedAt }, now) };
+  });
   entries.sort((a, b) => a.score - b.score || a.enqueuedAt - b.enqueuedAt || a.id.localeCompare(b.id));
   return entries;
 }
 
-/** Counts currently live held slots in `root` for `0..n-1`. @param {string} root @param {number} n */
-function freeSlotEstimate(root, n) {
-  let held = 0;
-  for (let i = 0; i < n; i++) {
-    const slot = path.join(root, `slot-${i}`);
-    try {
-      const holder = Number(readFileSync(path.join(slot, "pid"), "utf8"));
-      if (holder > 0 && alive(holder)) held++;
-    } catch {
-      // Free or being created.
-    }
-  }
-  return Math.max(0, n - held);
-}
-
-/** @type {import("./slots.d.ts").hasQueuedWaiters} */
+/**
+ * Returns true if any live waiter is currently queued in `root`.
+ * @param {string} [root]
+ * @returns {boolean}
+ */
 export function hasQueuedWaiters(root = SLOTS_ROOT) {
   return readQueue(path.join(root, "queue"), Date.now()).length > 0;
 }
 
-/** @type {import("./slots.d.ts").countHeldSlots} */
+/**
+ * Counts currently held live slots (`slot-*`) in `root`.
+ * @param {string} [root]
+ * @returns {number}
+ */
 export function countHeldSlots(root = SLOTS_ROOT) {
-  let entries;
-  try {
-    entries = readdirSync(root, { withFileTypes: true });
-  } catch {
-    return 0;
-  }
-  let held = 0;
-  for (const entry of entries) {
-    if (!entry.isDirectory() || !entry.name.startsWith("slot-")) continue;
-    try {
-      const holder = Number(readFileSync(path.join(root, entry.name, "pid"), "utf8"));
-      if (holder > 0 && alive(holder)) held++;
-    } catch {
-      // Slot released or pid file being written right now.
-    }
-  }
-  return held;
+  return heldBelow(root, Infinity);
 }
 
-/** @type {import("./slots.d.ts").takeSlot} */
+/** Live held slots among `slot-0` to `slot-<n-1>`. @param {string} root @param {number} n */
+const heldBelow = (root, n) => liveLeases(root, (name) => /^slot-\d+$/.test(name) && Number(name.slice(5)) < n).length;
+
+/**
+ * Waits for one of `count` slots (default `defaultSlotCount()`; 0 turns the
+ * budget off) and returns its release. Pass `priority` (estimated work in ms,
+ * lower runs first) for SRPT ordering with anti-starvation aging.
+ * @param {{ count?: number | (() => number), root?: string, priority?: number }} [options]
+ * @returns {Promise<() => void>}
+ */
 export async function takeSlot({ count = defaultSlotCount(), root = SLOTS_ROOT, priority = DEFAULT_PRIORITY_MS } = {}) {
   const countNow = typeof count === "function" ? count : () => count;
   if (countNow() === 0) return () => {};
@@ -159,12 +92,12 @@ export async function takeSlot({ count = defaultSlotCount(), root = SLOTS_ROOT, 
   const enqueuedAt = Date.now();
   const id = `${process.pid}-${++waiterSeq}-${Math.random().toString(36).slice(2, 8)}`;
   const waiterFile = path.join(queueDir, `${id}.json`);
-  let registered = false;
+  /** @type {(() => void) | undefined} */
+  let registered;
 
   const unregister = () => {
-    if (!registered) return;
-    registered = false;
-    rmSync(waiterFile, { force: true });
+    registered?.();
+    registered = undefined;
   };
   const onExit = () => unregister();
 
@@ -175,7 +108,7 @@ export async function takeSlot({ count = defaultSlotCount(), root = SLOTS_ROOT, 
       const queue = readQueue(queueDir, now);
       const myRank = registered ? queue.findIndex((e) => e.id === id) : -1;
       const myScore = effectivePriority({ priority: normalizedPriority, enqueuedAt }, now);
-      const freeEst = freeSlotEstimate(root, n);
+      const freeEst = Math.max(0, n - heldBelow(root, n));
 
       // Only contend for a slot if no strictly higher-priority live waiter is ahead of us
       // (or there are enough free slots for everyone ahead of us too).
@@ -194,17 +127,17 @@ export async function takeSlot({ count = defaultSlotCount(), root = SLOTS_ROOT, 
         const offset = Math.floor(Math.random() * n);
         for (let i = 0; i < n; i++) {
           const slot = path.join(root, `slot-${(offset + i) % n}`);
-          if (tryTake(slot)) {
+          const taken = acquire(slot);
+          if (taken.held) {
             unregister();
-            return () => rmSync(slot, { recursive: true, force: true });
+            return taken.release;
           }
         }
       }
 
       if (!registered) {
-        mkdirSync(queueDir, { recursive: true });
-        writeFileSync(waiterFile, JSON.stringify({ id, pid: process.pid, priority: normalizedPriority, enqueuedAt }));
-        registered = true;
+        const waiter = acquire(waiterFile, { id, priority: normalizedPriority, enqueuedAt });
+        registered = waiter.held ? waiter.release : () => {};
         process.once("exit", onExit);
       }
 

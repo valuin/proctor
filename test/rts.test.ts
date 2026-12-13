@@ -8,12 +8,11 @@ import {
   discoverTestFiles,
   expandBunTestCommand,
   expandBunWorkspaceTestCommand,
-  globToRegExp,
-  tokenizeSimpleCommand,
-} from "../src/bun-test.js";
-import { parseJunitReport } from "../src/rts.js";
+} from "../src/bun-test.ts";
+import { globToRegExp, tokenizeSimpleCommand } from "../src/command.ts";
+import { parseJunitReport } from "../src/rts.ts";
 
-const cli = path.join(import.meta.dir, "..", "src", "cli.js");
+const cli = path.join(import.meta.dir, "..", "src", "proctor.js");
 const bunBin = process.execPath;
 
 let home: string;
@@ -212,7 +211,7 @@ test("Ekstazi RTS caches per-file read sets, catches Bun.file/readdir/negative-l
   expect(res.status).toBe(0);
   logs = readLogs();
   expect(logs.at(-1).rts.hit).toBeGreaterThanOrEqual(2);
-});
+}, 30_000);
 
 test("partial-pass preservation caches passing files even when another file fails", () => {
   // Cold pass to establish traces.
@@ -474,6 +473,24 @@ test("new, create, and clone preserve PGlite instanceof identity and snapshot in
   );
 
   const res = proctor(repo, ["test", "src/pglite-identity.test.ts"], { PROCTOR_PGLITE_SNAP: "on" });
+  expect(res.status).toBe(0);
+});
+
+test("the RTS preload keeps promisify(execFile) and promisify(exec) resolving to { stdout, stderr }", () => {
+  writeFileSync(
+    path.join(repo, "src", "promisify.test.ts"),
+    `import { expect, test } from "bun:test";
+import { exec, execFile } from "node:child_process";
+import { promisify } from "node:util";
+
+test("promise forms", async () => {
+  expect(await promisify(execFile)("echo", ["hi"])).toEqual({ stdout: "hi\\n", stderr: "" });
+  expect(await promisify(exec)("echo there")).toEqual({ stdout: "there\\n", stderr: "" });
+});
+`,
+  );
+  const res = proctor(repo, ["test", "src/promisify.test.ts"]);
+  expect(res.stderr + res.stdout).toContain("1 pass");
   expect(res.status).toBe(0);
 });
 

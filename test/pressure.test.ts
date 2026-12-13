@@ -13,8 +13,8 @@ import {
   pgliteSnapEnabled,
   sampleMemoryPressure,
   watchUsage,
-} from "../src/pressure.js";
-import { slotCountFor } from "../src/runs.js";
+} from "../src/pressure.ts";
+import { slotCountFor } from "../src/runs.ts";
 
 const SAMPLE_VM_STAT = `Mach Virtual Memory Statistics: (page size of 16384 bytes)
 Pages free:                                     7645.

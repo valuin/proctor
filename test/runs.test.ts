@@ -20,9 +20,9 @@ import {
   slotPolicyForLane,
   slotPolicyOf,
   typicalMsOf,
-} from "../src/runs.js";
+} from "../src/runs.ts";
 
-const cli = path.join(import.meta.dir, "..", "src", "cli.js");
+const cli = path.join(import.meta.dir, "..", "src", "proctor.js");
 let home: string;
 let repo: string;
 beforeEach(() => {
@@ -352,4 +352,12 @@ test("last-fail prints the newest failed run here, its failure lines and the exa
   out = proctor(["last-fail"]).stdout;
   expect(out).toContain("exit 3");
   expect(out).toContain("It has passed since.");
+}, 30_000);
+
+test("report skips a torn run-log line instead of losing every row", () => {
+  const row = (ms: number) =>
+    JSON.stringify({ at: new Date().toISOString(), repo: "r", lane: "fast", role: "bg", arm: "none", cmd: "bun test", ms, exit: 0 });
+  writeFileSync(path.join(home, "runs.jsonl"), `${row(1000)}\n{"at":"2026-01-01","cm\n${row(3000)}\n`);
+  const out = spawnSync("node", [cli, "report"], { encoding: "utf8", env: { ...process.env, PROCTOR_HOME: home } });
+  expect(out.stdout).toContain("r  fast  bg  bun test | 2 ");
 });
