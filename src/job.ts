@@ -22,6 +22,11 @@ export const home = proctorHome();
 const activeDir = path.join(home, "active");
 const logsDir = path.join(home, "logs");
 export const logFile = path.join(home, "runs.jsonl");
+/**
+ * A lane's slots. proctor 0.1.0 kept slots of another shape in `<home>/slots/<lane>`; a separate
+ * root keeps either version from clearing the other's live slots while both are installed.
+ */
+export const slotsRoot = (lane: Lane | "e2e") => path.join(home, "lane-slots", lane);
 /** `PROCTOR_CAS_QUIET=1` silences the cache's notes on stderr. */
 export const quiet = () => configOf().PROCTOR_CAS_QUIET;
 
@@ -91,9 +96,10 @@ export async function enterSlot({
   const admitStart = Date.now();
   const policy = slotPolicyForLane(lane);
   let leave = () => {};
+  let adopt = (_group: number) => {};
   let slotCount: number | undefined;
   if (policy) {
-    const leaveE2e = e2e ? await takeSlot({ count: configOf().PROCTOR_E2E_SLOTS, root: path.join(home, "slots", "e2e"), priority }) : () => {};
+    const leaveE2e = e2e ? await takeSlot({ count: configOf().PROCTOR_E2E_SLOTS, root: slotsRoot("e2e"), priority }) : undefined;
     let sampledAt = 0;
     let count = policy.min;
     const countNow = () => {
@@ -103,11 +109,15 @@ export async function enterSlot({
       }
       return count;
     };
-    const leaveLane = await takeSlot({ count: countNow, root: path.join(home, "slots", lane), priority });
+    const leaveLane = await takeSlot({ count: countNow, root: slotsRoot(lane), priority });
     slotCount = count;
     leave = () => {
       leaveLane();
-      leaveE2e();
+      leaveE2e?.();
+    };
+    adopt = (group) => {
+      leaveLane.adopt(group);
+      leaveE2e?.adopt(group);
     };
   }
   const started = new Date();
@@ -118,7 +128,7 @@ export async function enterSlot({
   const cores = availableParallelism();
   const pressure = sampleMemoryPressure({ home });
   const others = activeJobs().filter((job) => job.pid !== process.pid);
-  const heldHeavy = countHeldSlots(path.join(home, "slots", "heavy"));
+  const heldHeavy = countHeldSlots(slotsRoot("heavy"));
   const activeHeavy = Math.max(
     others.filter((job) => (job.lane ?? "heavy") === "heavy").length,
     Math.max(0, heldHeavy - (lane === "heavy" ? 1 : 0)),
@@ -153,6 +163,11 @@ export async function enterSlot({
         compressedPct: Number((pressure.compressedRatio * 100).toFixed(1)),
         swapoutsPerSec: pressure.swapoutsPerSec,
       };
+    },
+    /** Keeps the slots and the active marker held while the job's process group runs, should this process die first. */
+    adopt(group: number) {
+      adopt(group);
+      if (marked.held) marked.adopt(group);
     },
     release() {
       leave();
@@ -208,11 +223,18 @@ export type Tee = ReturnType<typeof startTee>;
 
 /**
  * Runs `command` in its own process group, so stopping the run stops everything it started,
- * and forwards SIGINT, SIGTERM and SIGHUP to that group until it exits.
+ * and forwards SIGINT, SIGTERM and SIGHUP to that group until it exits. `slot` adopts the group,
+ * so the job keeps its slot should this process be killed before the group ends.
  */
 export function spawnJob(
   command: string[],
-  { cwd, env, tee, usage = false }: { cwd?: string; env: NodeJS.ProcessEnv; tee?: Tee; usage?: boolean },
+  {
+    cwd,
+    env,
+    tee,
+    usage = false,
+    slot,
+  }: { cwd?: string; env: NodeJS.ProcessEnv; tee?: Tee; usage?: boolean; slot: { adopt(group: number): void } },
 ): Promise<{ code: number | null; signal: NodeJS.Signals | null; usage: { peakRssMb?: number; avgCores?: number } }> {
   return new Promise((resolve) => {
     const child = spawn(command[0] ?? "", command.slice(1), {
@@ -221,6 +243,7 @@ export function spawnJob(
       detached: true,
       env,
     });
+    if (child.pid) slot.adopt(child.pid);
     tee?.attach(child);
     const measure = usage && child.pid ? watchUsage(child.pid) : () => ({});
     const forwarded: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];

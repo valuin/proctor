@@ -85,7 +85,7 @@ A job run as given (not through the per-file test paths) also logs `peakRssMb` a
 1. **2-lane scheduling (`fast` vs `heavy`).**
    - `fast`: `bun run check|lint|typecheck|format|knip`, `oxlint`, `tsrs`, `tsgo`, `tsc`, `biome`, `eslint`, `prettier`, `knip`.
    - `heavy`: `bun test`, `bun run test*`, `bun run e2e*`, `bun run build*`, `playwright`, `vitest`, `jest`.
-   - Each lane has its own slot pool (`<home>/slots/fast` and `<home>/slots/heavy`) so fast checks never queue behind long test/e2e runs.
+   - Each lane has its own slot pool (`<home>/lane-slots/fast` and `<home>/lane-slots/heavy`) so fast checks never queue behind long test/e2e runs.
    - `PROCTOR_SLOTS=off|auto|<N>` controls the heavy lane (`PROCTOR_HEAVY_SLOTS` overrides it). When slots are enabled, the fast lane gets an independent `auto` (`2..6`) pool (`PROCTOR_FAST_SLOTS` overrides it).
    - End-to-end runs (`bun run e2e*` except `e2e:serve`, and `playwright test`) go one at a time inside the heavy lane, and other heavy jobs still run beside the one that is up. `PROCTOR_E2E_SLOTS=<N>|off` changes that.
    - `PROCTOR_LANE=fast|heavy` or `--lane` overrides lane classification.

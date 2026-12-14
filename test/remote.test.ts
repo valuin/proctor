@@ -25,7 +25,7 @@ const holdLease = (file: string, data: Record<string, unknown> = {}) => {
 };
 
 describe("remoteReasonOf", () => {
-  const heavyRoot = () => path.join(home, "slots", "heavy");
+  const heavyRoot = () => path.join(home, "lane-slots", "heavy");
   const on = { PROCTOR_REMOTE: "/bin/remote", PROCTOR_REMOTE_REPOS: "web, api" };
   // `cap: null` stands for slots off.
   const reason = (env: NodeJS.ProcessEnv, cap: number | null = 1, repo = "api") =>
@@ -148,7 +148,7 @@ describe("proctor run with a remote heavy lane", () => {
 
   test("a bun test that names a test file or two runs here even with the heavy lane full", () => {
     writeFileSync(path.join(repo, "sub", "a.test.ts"), 'import { test } from "bun:test";\ntest("here", () => {});\n');
-    holdLease(path.join(home, "slots", "heavy", "slot-0"));
+    holdLease(path.join(home, "lane-slots", "heavy", "slot-0"));
     const env = { PROCTOR_SLOTS: "1", PROCTOR_FAST_SLOTS: "2", PROCTOR_CAS: "on", PROCTOR_JOB: "" };
     const named = proctor(["--", "bun", "test", "a.test.ts"], env);
     expect(named.status).toBe(0);

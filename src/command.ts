@@ -12,7 +12,7 @@ import { readJson } from "./store.ts";
 /** A field of the wrong shape reads as absent, as package managers treat it. */
 export const lenient = <T extends v.GenericSchema>(schema: T) => v.fallback(v.optional(schema), undefined);
 const PackageJson = v.looseObject({
-  name: v.optional(v.unknown()),
+  name: lenient(v.string()),
   scripts: lenient(v.record(v.string(), v.unknown())),
   workspaces: v.optional(v.unknown()),
   dependencies: lenient(v.record(v.string(), v.unknown())),
@@ -22,7 +22,7 @@ const PackageJson = v.looseObject({
   /** What a repository says about its own scripts (README: "Repo config"). */
   proctor: lenient(
     v.looseObject({
-      testRunner: lenient(v.looseObject({ command: v.optional(v.unknown()), inputs: v.optional(v.unknown()) })),
+      testRunner: lenient(v.looseObject({ command: v.string(), inputs: lenient(v.array(v.string())) })),
       /** A lane per script name, which wins over the name and the run history. */
       lanes: lenient(v.record(v.string(), lenient(Lane))),
       /** Services kept running between runs and stopped once idle (see warm.ts). */
@@ -174,7 +174,7 @@ export function workspacePackages(rootDir: string): WorkspacePackageInfo[] {
     const pkg = readPackage(real);
     if (!pkg) continue;
     pkgs.push({
-      name: typeof pkg.name === "string" ? pkg.name : path.basename(real),
+      name: pkg.name ?? path.basename(real),
       relDir: toPosix(path.relative(realpathSync(rootDir), real)),
       absDir: real,
       scripts: pkg.scripts ?? {},

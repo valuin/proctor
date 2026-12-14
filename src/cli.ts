@@ -33,6 +33,7 @@ import {
   runTail,
   settleVerdict,
   slotCountNow,
+  slotsRoot,
   spawnJob,
   startTee,
 } from "./job.ts";
@@ -282,7 +283,7 @@ async function run(raw: string[]) {
       lane: job.lane,
       asked: opts.remote,
       brief: namesFewTestFiles(argv),
-      heavyRoot: path.join(home, "slots", "heavy"),
+      heavyRoot: slotsRoot("heavy"),
       cap: () => {
         const policy = slotPolicyForLane("heavy");
         return policy ? slotCountNow(policy) : undefined;
@@ -416,6 +417,7 @@ async function runWhole(job: Job) {
   const before = slot.before();
   const tee = teeFor(Boolean(casKey));
   const { code, signal, usage } = await spawnJob(command, {
+    slot,
     env: { ...process.env, ...jobEnv({ lane, tier, goThreads, goMemLimit, workers: bunParallel }) },
     tee,
     usage: true,
@@ -545,7 +547,7 @@ async function runRts(
   }
   const keptHits = hits.filter((h) => !verifySet.has(h.file));
   const initialHitCount = keptHits.length;
-  const sumOf = (field: "ms" | "tests") => keptHits.reduce((sum, h) => sum + (Number(h.verdict[field]) || 0), 0);
+  const sumOf = (field: "ms" | "tests") => keptHits.reduce((sum, h) => sum + h.verdict[field], 0);
 
   /** Every file was cached or joined from a live peer: print a summary and replay. */
   const finishReplay = (joined: number, waitMs: number): RtsReplaySummary => {
@@ -655,6 +657,7 @@ async function runRts(
     last = { slot, parallel, clamped: command !== bunArgv };
 
     const { code, signal } = await spawnJob(command, {
+      slot,
       cwd: realCwd,
       tee,
       env: {
@@ -746,9 +749,9 @@ async function runRts(
     if (pendingMisses.length > 0) {
       const activeHeavyNow = Math.max(
         activeJobs().filter((j) => j.lane === "heavy").length,
-        countHeldSlots(path.join(home, "slots", "heavy")),
+        countHeldSlots(slotsRoot("heavy")),
       );
-      const queuedNow = hasQueuedWaiters(path.join(home, "slots", lane));
+      const queuedNow = hasQueuedWaiters(slotsRoot(lane));
       const waveBudget =
         (activeHeavyNow > 0 || queuedNow) && pendingMisses.length > 4
           ? Math.max(2, Math.min(6, bunParallelFor({ cores: availableParallelism(), activeHeavy: activeHeavyNow }) ?? 4))
@@ -1019,6 +1022,7 @@ async function runVitest(
   const before = slot.before();
   const tee = teeFor(Boolean(casKey));
   const { code, signal } = await spawnJob(command, {
+    slot,
     cwd: realCwd,
     tee,
     env: { ...env, ...jobEnv({ lane, tier, goThreads, goMemLimit, workers: maxWorkers }) },
@@ -1107,6 +1111,7 @@ async function runWorkspaceVitest(job: WorktreeJob, targets: WorkspaceVitestTarg
       const slot = await enterSlot({ lane, role: job.role, tier, cmd: `${job.cmd} (${target.name})` });
       try {
         const res = await spawnJob(commandFor(target.pkgArgv, job.role, slot.arm), {
+          slot,
           cwd: target.cwd,
           env: { ...process.env, ...target.scriptEnv, ...jobEnv({ lane, tier, goThreads: slot.goThreads, goMemLimit: slot.goMemLimit }) },
         });
@@ -1191,7 +1196,7 @@ function report(argv: string[]) {
   const casJoined = casHits.filter((r) => r.cas === "joined").length;
   const casMisses = rows.filter((r) => r.cas === "miss" || r.cas === "shadow" || r.cas === "shadow-stored" || r.cas === "changed");
   const casChanged = casMisses.filter((r) => r.cas === "changed").length;
-  const savedSec = rows.reduce((sum, r) => sum + (Number(r.savedMs) || 0), 0) / 1000;
+  const savedSec = rows.reduce((sum, r) => sum + (r.savedMs ?? 0), 0) / 1000;
   if (casHits.length + casPartial.length + casMisses.length > 0) {
     const denom = casHits.length + casPartial.length + casMisses.length;
     const rate = (((casHits.length + casPartial.length) / denom) * 100).toFixed(1);
@@ -1261,11 +1266,9 @@ function sweepCmd(argv: string[]) {
   const dryRun = argv.includes("--dry-run");
   const quiet = argv.includes("--quiet");
   const ageIdx = argv.indexOf("--max-age");
-  const maxAgeMin =
-    ageIdx >= 0
-      ? Number(argv[ageIdx + 1])
-      : configOf().PROCTOR_SWEEP_MAX_AGE_MIN;
-  const res = sweepOrphanPostgres({ dryRun, maxAgeMin: Number.isFinite(maxAgeMin) ? maxAgeMin : 120 });
+  const flagMin = ageIdx >= 0 ? Number(argv[ageIdx + 1]) : Number.NaN;
+  const maxAgeMin = Number.isFinite(flagMin) ? flagMin : configOf().PROCTOR_SWEEP_MAX_AGE_MIN;
+  const res = sweepOrphanPostgres({ dryRun, maxAgeMin });
   if (quiet) return;
   console.log(
     `Scanned ${res.scanned} running containers: ${res.candidates.length} orphan test Postgres candidates, ${dryRun ? "0 reaped (dry-run)" : `${res.reaped.length} reaped`}, ${res.skippedActive.length} skipped (active).`,
@@ -1312,7 +1315,7 @@ async function warmCmd(argv: string[]) {
   }
   if (sub === "stop") {
     const name = argv.slice(1).find((arg) => !arg.startsWith("-"));
-    const results = stopWarm(home, { name, force: argv.includes("--force") });
+    const results = await stopWarm(home, { name, force: argv.includes("--force") });
     if (results.length === 0) console.log("No warm services.");
     for (const r of results) console.log(`${r.repo}/${r.name}: ${r.outcome}${r.detail ? ` (${r.detail})` : ""}`);
     return;

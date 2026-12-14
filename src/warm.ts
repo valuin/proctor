@@ -9,14 +9,15 @@
 //
 // Every proctor run in that repo passes `env` to its job and holds a lease on the service:
 //   <home>/warm/<id>/lease.json   what to stop, where, and when it was last used
-//   <home>/warm/<id>/users/<pid>  one lease (lease.js) per run using it now
+//   <home>/warm/<id>/users/<pid>-<n>  one lease (lease.js) per registration using it now
 //   <home>/warm/<id>.lock         held while a run registers or the service stops, so a
-//                                 run never registers on a service being stopped
+//                                 run never registers on a service being stopped; the stop
+//                                 command's process group keeps it held, should the stopper die
 // A detached reaper (`proctor warm reap`) stops a service whose users are gone and whose
 // last use is older than its idle time, then exits once no lease is left.
 //
 // Node + Bun compatible; Node runs this file through type stripping.
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import path from "node:path";
@@ -55,6 +56,7 @@ type StopOutcome = Pick<StopResult, "outcome" | "detail">;
 
 const DEFAULT_IDLE_MINUTES = 15;
 const STOP_TIMEOUT_MS = 120_000;
+let registrations = 0;
 
 export function useWarm({
   home,
@@ -93,7 +95,7 @@ export function useWarm({
       idleMs: Math.round((Number(service.idleMinutes) || DEFAULT_IDLE_MINUTES) * 60_000),
       lastUsed: Date.now(),
     });
-    const user = leases.acquire(path.join(dir, "users", String(process.pid)));
+    const user = leases.acquire(path.join(dir, "users", `${process.pid}-${++registrations}`));
     lock.release();
     if (user.held) users.push(user.release);
     dirs.push(dir);
@@ -127,11 +129,11 @@ export function listWarm(home: string, now = Date.now()): WarmStatus[] {
  * Stops the matching services now (all when `name` is omitted) and drops their leases.
  * A service with live users is skipped unless `force` is set.
  */
-export function stopWarm(home: string, { name, force = false }: { name?: string; force?: boolean } = {}): StopResult[] {
+export async function stopWarm(home: string, { name, force = false }: { name?: string; force?: boolean } = {}): Promise<StopResult[]> {
   const results: StopResult[] = [];
   for (const lease of listWarm(home)) {
     if (name && lease.name !== name) continue;
-    const outcome = stopIfUnused(lease.dir, { force });
+    const outcome = await stopIfUnused(lease.dir, { force });
     results.push({ name: lease.name, repo: lease.repo, ...(outcome ?? { outcome: "in-use" }) });
   }
   return results;
@@ -162,7 +164,7 @@ async function reapUntilEmpty(home: string, log: (line: string) => void): Promis
     let kept = 0;
     for (const lease of listWarm(home)) {
       const leftMs = lease.idleMs - lease.idleForMs;
-      const stopped = lease.users.length === 0 && leftMs <= 0 ? stopIfUnused(lease.dir, { idle: true }) : undefined;
+      const stopped = lease.users.length === 0 && leftMs <= 0 ? await stopIfUnused(lease.dir, { idle: true }) : undefined;
       if (!stopped) {
         nextMs = Math.min(nextMs, leftMs > 0 ? leftMs : lease.idleMs);
         kept++;
@@ -196,7 +198,10 @@ function startReaper(home: string, cliFile: string, env: NodeJS.ProcessEnv): voi
  * time. The record is read under the lock, so a run that came and went since the caller
  * looked counts. Returns undefined when it did not stop it.
  */
-function stopIfUnused(dir: string, { force = false, idle = false }: { force?: boolean; idle?: boolean }): StopOutcome | undefined {
+async function stopIfUnused(
+  dir: string,
+  { force = false, idle = false }: { force?: boolean; idle?: boolean },
+): Promise<StopOutcome | undefined> {
   const lock = leases.acquire(stopLock(dir));
   if (!lock.held) return undefined;
   try {
@@ -204,7 +209,7 @@ function stopIfUnused(dir: string, { force = false, idle = false }: { force?: bo
     if (!lease) return undefined;
     if (!force && liveUsers(dir).length > 0) return undefined;
     if (idle && Date.now() - lease.lastUsed < lease.idleMs) return undefined;
-    const outcome = runStop(lease);
+    const outcome = await runStop(lease, lock.adopt);
     rmSync(dir, { recursive: true, force: true });
     return outcome;
   } finally {
@@ -212,19 +217,33 @@ function stopIfUnused(dir: string, { force = false, idle = false }: { force?: bo
   }
 }
 
-function runStop(lease: WarmLease): StopOutcome {
-  if (!existsSync(lease.cwd)) return { outcome: "failed", detail: `${lease.cwd} is gone` };
-  try {
-    execFileSync("/bin/sh", ["-c", lease.stop], {
+/** Runs the service's stop command in its own process group, which `adopt` hands the stop lock to. */
+function runStop(lease: WarmLease, adopt: (group: number) => void): Promise<StopOutcome> {
+  if (!existsSync(lease.cwd)) return Promise.resolve({ outcome: "failed", detail: `${lease.cwd} is gone` });
+  return new Promise((resolve) => {
+    const child = spawn("/bin/sh", ["-c", lease.stop], {
       cwd: lease.cwd,
       stdio: "ignore",
-      timeout: STOP_TIMEOUT_MS,
+      detached: true,
       env: { ...process.env, PROCTOR_JOB: "1" },
     });
-    return { outcome: "stopped" };
-  } catch (error) {
-    return { outcome: "failed", detail: (error as Error).message.split("\n")[0] };
-  }
+    if (child.pid) adopt(child.pid);
+    const timer = setTimeout(() => {
+      try {
+        if (child.pid) process.kill(-child.pid, "SIGKILL");
+      } catch {
+        // The group has already exited.
+      }
+    }, STOP_TIMEOUT_MS);
+    const done = (outcome: StopOutcome) => {
+      clearTimeout(timer);
+      resolve(outcome);
+    };
+    child.on("error", (error) => done({ outcome: "failed", detail: error.message }));
+    child.on("exit", (code, signal) =>
+      done(code === 0 ? { outcome: "stopped" } : { outcome: "failed", detail: signal ? `killed by ${signal}` : `exit code ${code}` }),
+    );
+  });
 }
 
 function leaseDir(home: string, repo: string, name: string): string {

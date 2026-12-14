@@ -9,7 +9,12 @@
 // - A lease is live while a process with its pid runs and started no later than the lease
 //   says, so a pid the system reused for a newer process never keeps a dead holder's lease
 //   alive. A holder states its start as its own clock origin, so only another process's
-//   lease costs a `ps` call.
+//   lease costs a `ps` call. Threads of one process share its pid but not its clock origin
+//   (Bun gives each worker its own), so a lease of our pid with another start is checked
+//   with `ps` like anyone else's.
+// - A holder can hand its lease to a process group it started (`adopt`): the lease then also
+//   lives while any process of that group runs, so a job outlives a killed scheduler without
+//   its slot or lock being taken from under it.
 // - Letting go, and clearing a dead holder's lease, unlink only that holder's nonce file and
 //   then remove the directory if it is empty. Whoever took the lease since owns another
 //   nonce file, which keeps the directory and their lease in place. So a live lease is never
@@ -22,7 +27,11 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
-/** `start` is the holder's start in epoch ms, or 0 when unknown. @typedef {{ pid: number, start: number, nonce: string }} Owner */
+/**
+ * `start` is the holder's start in epoch ms, or 0 when unknown; `group`, a process group it
+ * started whose processes keep the lease live too.
+ * @typedef {{ pid: number, start: number, nonce: string, group?: number }} Owner
+ */
 /** @typedef {Owner & Record<string, unknown>} Lease */
 
 /** Something at a lease's path that is not a lease is left this long, in case it is being written, then cleared. */
@@ -74,7 +83,12 @@ const checked = new Map();
  * either side falls back to the pid alone.
  * @param {Owner} owner
  */
-export function ownerAlive({ pid, start }) {
+export function ownerAlive({ pid, start, group }) {
+  return holderAlive(pid, start) || groupAlive(group);
+}
+
+/** @param {number} pid @param {number} start */
+function holderAlive(pid, start) {
   if (!(pid > 0)) return false;
   try {
     process.kill(pid, 0);
@@ -83,8 +97,7 @@ export function ownerAlive({ pid, start }) {
     if (/** @type {NodeJS.ErrnoException} */ (error).code !== "EPERM") return false;
   }
   if (!start) return true;
-  // This pid is ours: the lease is ours, or a dead predecessor's with another start.
-  if (pid === process.pid) return start === me().start;
+  if (pid === process.pid && start === me().start) return true;
   const key = `${pid}\0${start}`;
   const until = checked.get(key);
   if (until !== undefined && until > Date.now()) return true;
@@ -93,6 +106,17 @@ export function ownerAlive({ pid, start }) {
   if (began > start + PS_ROUNDING_MS) return false;
   checked.set(key, Date.now() + CHECKED_TTL_MS);
   return true;
+}
+
+/** Whether any process in process group `group` runs. @param {number | undefined} group */
+function groupAlive(group) {
+  if (!group || group < 0) return false;
+  try {
+    process.kill(-group, 0);
+    return true;
+  } catch (error) {
+    return /** @type {NodeJS.ErrnoException} */ (error).code === "EPERM";
+  }
 }
 
 /**
@@ -142,7 +166,10 @@ export function readLease(file) {
   return undefined;
 }
 
-/** @typedef {{ held: true, release: () => void } | { held: false, holder: Lease | undefined }} Acquired */
+/**
+ * `adopt(group)` keeps a held lease live while process group `group` runs, after this process ends.
+ * @typedef {{ held: true, release: () => void, adopt: (group: number) => void } | { held: false, holder: Lease | undefined }} Acquired
+ */
 
 /**
  * Takes the lease at `file` for this process, with `data` stored beside the owner.
@@ -155,7 +182,7 @@ export function acquire(file, data = {}) {
   mkdirSync(path.dirname(file), { recursive: true });
   for (let attempt = 0; attempt < 3; attempt++) {
     const lease = { ...data, ...me(), nonce: nonce() };
-    if (place(file, lease)) return { held: true, release: releaseOf(file, lease.nonce) };
+    if (place(file, lease)) return { held: true, release: releaseOf(file, lease.nonce), adopt: adoptOf(file, lease) };
     const current = readLease(file);
     if (current && ownerAlive(current)) return { held: false, holder: current };
     if (!clearIfStale(file, current)) break;
@@ -217,6 +244,27 @@ function releaseOf(file, nonce) {
     released = true;
     unlinkQuiet(path.join(file, nonce));
     rmdirQuiet(file);
+  };
+}
+
+/**
+ * Rewrites the lease `lease` at `file` to name process group `group`, while it is still there.
+ * The new file is renamed over the old one, so a reader sees either whole.
+ * @param {string} file
+ * @param {Lease} lease
+ */
+function adoptOf(file, lease) {
+  return (/** @type {number} */ group) => {
+    const own = path.join(file, lease.nonce);
+    if (!existsQuiet(own)) return;
+    const tmp = `${file}.${lease.nonce}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ ...lease, group }));
+    try {
+      renameSync(tmp, own);
+    } catch (error) {
+      unlinkQuiet(tmp);
+      if (!ABSENT.has(/** @type {NodeJS.ErrnoException} */ (error).code ?? "")) throw error;
+    }
   };
 }
 

@@ -490,28 +490,36 @@ export function verdictStats(dir: string): { count: number; totalBytes: number; 
   return { count, totalBytes, dir };
 }
 
+/**
+ * Removes every verdict and trace under `dir` and returns how many verdicts it removed. Claims
+ * (`*.running`, `rts-claims/`) are leases of runs going on now; their holders let go of them.
+ */
 export function clearVerdicts(dir: string): number {
-  if (!existsSync(dir)) return 0;
   let removed = 0;
-  for (const name of readdirSync(dir)) {
-    const full = path.join(dir, name);
-    try {
-      if (name === "rts-verdicts" || name === "rts-traces" || name === "rts-claims" || name === "vitest-pkg") {
-        if (name === "rts-verdicts" || name === "vitest-pkg") {
-          for (const entry of readdirSync(full)) {
-            if (entry.endsWith(".json")) removed++;
-          }
-        }
-        rmSync(full, { recursive: true, force: true });
+  const clear = (at: string) => {
+    for (const name of namesIn(at)) {
+      if (name.includes(".running") || name === "rts-claims") continue;
+      const full = path.join(at, name);
+      if (name === "vitest-pkg") {
+        clear(full);
         continue;
       }
-      rmSync(full, { force: true });
-      if (name.endsWith(".verdict")) removed++;
-    } catch {
-      // Ignore concurrent removal.
+      if (name === "rts-verdicts") removed += namesIn(full).filter((entry) => entry.endsWith(".json")).length;
+      else if (name.endsWith(".verdict")) removed++;
+      rmSync(full, { recursive: true, force: true });
     }
-  }
+  };
+  clear(dir);
   return removed;
+}
+
+/** The names in directory `dir`, or none when it is gone. */
+function namesIn(dir: string): string[] {
+  try {
+    return readdirSync(dir);
+  } catch {
+    return [];
+  }
 }
 
 export function pruneLogs(logsDir: string, { maxFiles = 100 }: { maxFiles?: number } = {}): void {

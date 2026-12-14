@@ -29,4 +29,7 @@ export function takeSlot(options?: {
   count?: number | (() => number);
   root?: string;
   priority?: number;
-}): Promise<() => void>;
+}): Promise<SlotRelease>;
+
+/** Lets go of a slot. `adopt(group)` keeps it held while process group `group` runs, after this process ends. */
+export type SlotRelease = (() => void) & { adopt(group: number): void };

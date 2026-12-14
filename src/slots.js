@@ -78,22 +78,24 @@ export function hasQueuedWaiters(root = SLOTS_ROOT) {
  * @returns {number}
  */
 export function countHeldSlots(root = SLOTS_ROOT) {
-  return heldBelow(root, Infinity);
+  return liveLeases(root, (name) => /^slot-\d+$/.test(name)).length;
 }
 
-/** Live held slots among `slot-0` to `slot-<n-1>`. @param {string} root @param {number} n */
-const heldBelow = (root, n) => liveLeases(root, (name) => /^slot-\d+$/.test(name) && Number(name.slice(5)) < n).length;
+/** @typedef {(() => void) & { adopt: (group: number) => void }} SlotRelease */
+/** @type {SlotRelease} */
+const noSlot = Object.assign(() => {}, { adopt: () => {} });
 
 /**
  * Waits for one of `count` slots (default `defaultSlotCount()`; 0 turns the
  * budget off) and returns its release. Pass `priority` (estimated work in ms,
  * lower runs first) for SRPT ordering with anti-starvation aging.
  * @param {{ count?: number | (() => number), root?: string, priority?: number }} [options]
- * @returns {Promise<() => void>}
+ * Every held slot counts against `count`, also one above a cap that has since shrunk.
+ * @returns {Promise<SlotRelease>}
  */
 export async function takeSlot({ count = defaultSlotCount(), root = SLOTS_ROOT, priority = DEFAULT_PRIORITY_MS } = {}) {
   const countNow = typeof count === "function" ? count : () => count;
-  if (countNow() === 0) return () => {};
+  if (countNow() === 0) return noSlot;
   mkdirSync(root, { recursive: true });
   const queueDir = path.join(root, "queue");
   const normalizedPriority = Number.isFinite(priority) && priority > 0 ? priority : DEFAULT_PRIORITY_MS;
@@ -116,7 +118,7 @@ export async function takeSlot({ count = defaultSlotCount(), root = SLOTS_ROOT, 
       const queue = readQueue(queueDir, now);
       const myRank = registered ? queue.findIndex((e) => e.id === id) : -1;
       const myScore = effectivePriority({ priority: normalizedPriority, enqueuedAt }, now);
-      const freeEst = Math.max(0, n - heldBelow(root, n));
+      const freeEst = Math.max(0, n - countHeldSlots(root));
 
       // Only contend for a slot if no strictly higher-priority live waiter is ahead of us
       // (or there are enough free slots for everyone ahead of us too).
@@ -130,16 +132,20 @@ export async function takeSlot({ count = defaultSlotCount(), root = SLOTS_ROOT, 
         canTry = ahead === 0 || ahead < freeEst;
       }
 
-      if (canTry) {
+      if (canTry && freeEst > 0) {
         // Start at a random slot so equal-priority waiters don't all race for slot 0.
         const offset = Math.floor(Math.random() * n);
         for (let i = 0; i < n; i++) {
           const slot = path.join(root, `slot-${(offset + i) % n}`);
           const taken = acquire(slot);
-          if (taken.held) {
-            unregister();
-            return taken.release;
+          if (!taken.held) continue;
+          // Another taker may have filled the cap since it was counted: then let go and wait.
+          if (countHeldSlots(root) > n) {
+            taken.release();
+            break;
           }
+          unregister();
+          return Object.assign(taken.release, { adopt: taken.adopt });
         }
       }
 

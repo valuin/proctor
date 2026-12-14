@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { listWarm, stopWarm } from "../src/warm.ts";
+import { listWarm, stopWarm, useWarm } from "../src/warm.ts";
 
 const cli = path.join(import.meta.dir, "..", "src", "proctor.js");
 
@@ -55,8 +55,8 @@ beforeEach(() => {
   execFileSync("git", ["init", "-q"], { cwd: repo });
 });
 
-afterEach(() => {
-  stopWarm(home, { force: true });
+afterEach(async () => {
+  await stopWarm(home, { force: true });
   rmSync(home, { recursive: true, force: true });
   rmSync(repo, { recursive: true, force: true });
 });
@@ -122,3 +122,14 @@ test("a run that starts while the service stops waits for the stop, and keeps it
   await stop.exited;
   expect(listWarm(home).map((s) => s.name)).toEqual(["db"]);
 }, 30_000);
+
+test("each registration in one process holds the service on its own", () => {
+  const config = JSON.parse(readFileSync(path.join(repo, "package.json"), "utf8")).proctor.warm;
+  const register = () => useWarm({ home, cliFile: cli, repo: "demo", worktree: repo, config, env: { ...process.env, PROCTOR_HOME: home } });
+  const first = register();
+  const second = register();
+  expect(listWarm(home)[0]?.users).toEqual([process.pid, process.pid]);
+  first.release();
+  expect(listWarm(home)[0]?.users).toEqual([process.pid]);
+  second.release();
+});

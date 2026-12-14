@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -18,6 +18,7 @@ import {
   writeVerdict,
 } from "../src/cas.ts";
 import { gitPlace } from "../src/runs.ts";
+import { updateJson } from "../src/store.ts";
 
 const cli = path.join(import.meta.dir, "..", "src", "proctor.js");
 let home: string;
@@ -208,8 +209,28 @@ test("writeVerdict / readVerdict / verdictStats / clearVerdicts round-trip passi
   expect(hit?.ms).toBe(123);
   expect(hit?.stdout.toString("utf8")).toBe("all green\n");
   expect(hit?.stderr.toString("utf8")).toBe("warn\n");
+  expect(readdirSync(dir)).toEqual([`${passKey}.verdict`]);
+
+  // A cut, overlong or misnamed verdict is a miss.
+  const file = path.join(dir, `${passKey}.verdict`);
+  const whole = readFileSync(file);
+  writeFileSync(file, whole.subarray(0, whole.length - 1));
+  expect(readVerdict(dir, passKey)).toBeUndefined();
+  writeFileSync(file, Buffer.concat([whole, Buffer.from("x")]));
+  expect(readVerdict(dir, passKey)).toBeUndefined();
+  const otherKey = v.parse(VerdictKey, "b".repeat(32));
+  writeFileSync(path.join(dir, `${otherKey}.verdict`), whole);
+  expect(readVerdict(dir, otherKey)).toBeUndefined();
+  rmSync(path.join(dir, `${otherKey}.verdict`));
+
+  // Clearing counts a Vitest package's verdict too, and leaves the claims of runs going on now.
+  mkdirSync(path.join(dir, "vitest-pkg"));
+  writeFileSync(path.join(dir, "vitest-pkg", `${otherKey}.verdict`), whole);
+  const claims = [path.join(dir, `${otherKey}.running`), path.join(dir, "rts-claims", `${otherKey}.running`)];
+  for (const claim of claims) mkdirSync(claim, { recursive: true });
   expect(verdictStats(dir).count).toBe(1);
-  expect(clearVerdicts(dir)).toBe(1);
+  expect(clearVerdicts(dir)).toBe(2);
+  for (const claim of claims) expect(existsSync(claim)).toBe(true);
   expect(verdictStats(dir).count).toBe(0);
 });
 
@@ -364,3 +385,73 @@ test("a waiting run executes itself when the run it waited on fails", async () =
   expect(followerExit).toBe(0);
   expect(readFileSync(env.FLAG, "utf8")).toBe("xx");
 }, 30_000);
+
+test("an update of a file it cannot read fails and leaves the file as it was", () => {
+  const file = path.join(home, "state.json");
+  writeFileSync(file, JSON.stringify({ a: 1 }));
+  chmodSync(file, 0o000);
+  try {
+    expect(() => updateJson(file, v.record(v.string(), v.number()), (current) => ({ ...current, b: 2 }))).toThrow();
+  } finally {
+    chmodSync(file, 0o644);
+  }
+  expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ a: 1 });
+});
+
+test("concurrent updates of one file all land", async () => {
+  const file = path.join(home, "timings.json");
+  const store = path.join(import.meta.dir, "..", "src", "store.ts");
+  const writer = `
+    import * as v from "valibot";
+    import { updateJson } from ${JSON.stringify(store)};
+    const id = process.argv.at(-1);
+    for (let i = 0; i < 20; i++) {
+      if (!updateJson(${JSON.stringify(file)}, v.record(v.string(), v.number()), (cur = {}) => ({ ...cur, [id + "-" + i]: i }))) process.exit(3);
+    }`;
+  const codes = await Promise.all(
+    Array.from({ length: 8 }, (_, n) =>
+      new Promise<number | null>((resolve) =>
+        spawn("node", ["--input-type=module", "-e", writer, String(n)], { cwd: path.join(import.meta.dir, ".."), stdio: "inherit" }).on(
+          "exit",
+          resolve,
+        ),
+      ),
+    ),
+  );
+  expect(codes).toEqual(Array(8).fill(0));
+  expect(Object.keys(JSON.parse(readFileSync(file, "utf8"))).length).toBe(160);
+  expect(readdirSync(home)).toEqual(["timings.json"]);
+}, 60_000);
+
+test("writers in threads of one process, which share its pid, never collide on a temporary file", async () => {
+  const file = path.join(home, "shared.json");
+  const script = path.join(home, "writer.ts");
+  writeFileSync(
+    script,
+    `import { writeAtomic } from ${JSON.stringify(path.join(import.meta.dir, "..", "src", "store.ts"))};
+let failed = 0;
+for (let i = 0; i < 200; i++) {
+  try {
+    writeAtomic(${JSON.stringify(file)}, String(i));
+  } catch {
+    failed++;
+  }
+}
+postMessage(failed);`,
+  );
+  const failures = await Promise.all(
+    Array.from(
+      { length: 4 },
+      () =>
+        new Promise<number>((resolve) => {
+          const worker = new Worker(script);
+          worker.onmessage = (event) => {
+            resolve(event.data);
+            worker.terminate();
+          };
+        }),
+    ),
+  );
+  expect(failures).toEqual([0, 0, 0, 0]);
+  expect(readdirSync(home).sort()).toEqual(["shared.json", "writer.ts"]);
+});

@@ -150,7 +150,7 @@ test("last-fail outside a git worktree exits 2, and in one without failures says
 });
 
 test("Ctrl-C while waiting for a slot ends the run before its command starts, and frees its place in line", async () => {
-  const slots = path.join(home, "slots", "heavy");
+  const slots = path.join(home, "lane-slots", "heavy");
   const held = await takeSlot({ root: slots, count: 1 });
   const ran = path.join(repo, "ran");
   const waiter = spawn("node", [cli, "run", "--lane", "heavy", "--", "touch", ran], {

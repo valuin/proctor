@@ -210,12 +210,11 @@ export function expandBunTestCommand({ argv, cwd }: { argv: string[]; cwd: strin
  * (for example a script that starts a test database first).
  */
 function testRunnerOf(pkg: PackageJson, command: string[]): TestRunner | undefined {
-  const declared = pkg?.proctor?.testRunner;
-  if (typeof declared?.command !== "string") return undefined;
+  const declared = pkg.proctor?.testRunner;
+  if (!declared) return undefined;
   const words = tokenizeSimpleCommand(declared.command);
   if (!words || words.some((w, i) => w !== command[i])) return undefined;
-  const inputs = Array.isArray(declared.inputs) ? declared.inputs.filter((i): i is string => typeof i === "string") : [];
-  return { command: words, inputs };
+  return { command: words, inputs: declared.inputs ?? [] };
 }
 
 /**

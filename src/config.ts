@@ -31,19 +31,20 @@ const Tristate = v.pipe(
   v.transform((s): boolean | "auto" => (s === "auto" ? s : toSwitch(s))),
 );
 
-const WholeNumber = v.pipe(v.string(), v.regex(/^\d+$/, "a whole number"), v.transform(Number));
+/** At most 15 digits, so every value is a safe integer. */
+const WholeNumber = v.pipe(v.string(), v.regex(/^\d{1,15}$/, "a whole number"), v.transform(Number));
 
 /** A whole number, or 0 (also `off`) for no limit. */
 const Limit = v.pipe(
   v.string(),
-  v.regex(/^(off|\d+)$/, "off or a whole number"),
+  v.regex(/^(off|\d{1,15})$/, "off or a whole number"),
   v.transform((s) => (s === "off" ? 0 : Number(s))),
 );
 
 /** A cap on jobs at once: 0 (also `off`) for no cap, a whole number, or `auto` for proctor to pick. */
 const Cap = v.pipe(
   v.string(),
-  v.regex(/^(off|auto|\d+)$/, "off, auto or a whole number"),
+  v.regex(/^(off|auto|\d{1,15})$/, "off, auto or a whole number"),
   v.transform((s): number | "auto" => (s === "auto" ? s : s === "off" ? 0 : Number(s))),
 );
 export type Cap = v.InferOutput<typeof Cap>;

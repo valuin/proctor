@@ -1,6 +1,7 @@
 // How proctor keeps state in files: each is written whole or not at all, read back only
 // when it still has the shape its schema says, and changed in place only under its lease
 // so two processes updating it at once do not lose either change.
+import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
@@ -10,14 +11,14 @@ import { acquireWithin } from "./lease.js";
 
 export type Schema = v.GenericSchema;
 
-let written = 0;
-
 /** Writes `file` whole: a reader sees the old contents or the new, never part of either. */
 export function writeAtomic(file: string, data: string | Uint8Array): void {
   mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${++written}.tmp`;
+  // Unique across threads, which share a pid, and created only if absent, so no writer
+  // ever renames a file another writer still has open.
+  const tmp = `${file}.${randomUUID()}.tmp`;
   try {
-    writeFileSync(tmp, data);
+    writeFileSync(tmp, data, { flag: "wx" });
     renameSync(tmp, file);
   } finally {
     rmSync(tmp, { force: true });
