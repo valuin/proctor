@@ -7,7 +7,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import path from "node:path";
 
-import type { Lane } from "./runs.ts";
+import { configOf, type Lane } from "./config.ts";
 import { countHeldSlots, hasQueuedWaiters } from "./slots.js";
 
 /**
@@ -46,13 +46,13 @@ export function remoteReasonOf({
   cap: () => number | undefined;
   env?: NodeJS.ProcessEnv;
 }): RemoteReason | undefined {
-  if (!env.PROCTOR_REMOTE) return undefined;
+  const config = configOf(env);
+  if (!config.PROCTOR_REMOTE) return undefined;
   // PROCTOR_REMOTE_REPOS narrows the lane to those repos; unset, every repo can use it.
-  const repos = env.PROCTOR_REMOTE_REPOS?.split(",").map((r) => r.trim());
-  if (repos && !repos.includes(repo)) return undefined;
+  if (config.PROCTOR_REMOTE_REPOS && !config.PROCTOR_REMOTE_REPOS.includes(repo)) return undefined;
   if (asked) return "asked";
   if (lane !== "heavy") return undefined;
-  if (env.PROCTOR_REMOTE_FORCE === "1") return "forced";
+  if (config.PROCTOR_REMOTE_FORCE) return "forced";
   if (brief) return undefined;
   if (hasQueuedWaiters(heavyRoot)) return "queued";
   const n = cap();

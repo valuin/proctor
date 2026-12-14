@@ -7,7 +7,6 @@ import path from "node:path";
 import {
   armOf,
   commandFor,
-  e2eSlotsOf,
   gitPlace,
   goThreadsFor,
   injectBunParallel,
@@ -18,7 +17,6 @@ import {
   scriptOf,
   slotCountFor,
   slotPolicyForLane,
-  slotPolicyOf,
   typicalMsOf,
 } from "../src/runs.ts";
 
@@ -233,11 +231,11 @@ test("background jobs get a third of the cores for Go threads, unless GOMAXPROCS
 });
 
 test("PROCTOR_SLOTS is off by default, a fixed cap, or auto", () => {
-  expect(slotPolicyOf({})).toBeUndefined();
-  expect(slotPolicyOf({ PROCTOR_SLOTS: "0" })).toBeUndefined();
-  expect(slotPolicyOf({ PROCTOR_SLOTS: "3" })).toEqual({ min: 3, max: 3 });
-  expect(slotPolicyOf({ PROCTOR_SLOTS: "auto" })).toEqual({ min: 2, max: 4 });
-  expect(() => slotPolicyOf({ PROCTOR_SLOTS: "two" })).toThrow("PROCTOR_SLOTS");
+  expect(slotPolicyForLane("heavy", {})).toBeUndefined();
+  expect(slotPolicyForLane("heavy", { PROCTOR_SLOTS: "0" })).toBeUndefined();
+  expect(slotPolicyForLane("heavy", { PROCTOR_SLOTS: "3" })).toEqual({ min: 3, max: 3 });
+  expect(slotPolicyForLane("heavy", { PROCTOR_SLOTS: "auto" })).toEqual({ min: 2, max: 4 });
+  expect(() => slotPolicyForLane("heavy", { PROCTOR_SLOTS: "two" })).toThrow("PROCTOR_SLOTS");
 });
 
 test("auto allows more jobs only while load and memory leave room", () => {
@@ -258,7 +256,7 @@ test("with one slot, a second run waits for the first and logs the wait", async 
   for (let i = 0; i < 200 && !existsSync(heavySlot); i++) await Bun.sleep(25);
   await Promise.all([first, go()]);
   const [a, b] = logged().sort((x, y) => x.waitMs - y.waitMs);
-  expect(a).toMatchObject({ slots: "1", slotCount: 1, exit: 0 });
+  expect(a).toMatchObject({ slots: 1, slotCount: 1, exit: 0 });
   expect(a.waitMs).toBeLessThan(b.waitMs);
   // It queued for most of the first run's second.
   expect(b.waitMs).toBeGreaterThan(500);
@@ -283,13 +281,6 @@ test("isE2eRun names e2e scripts and playwright test, but not a script that only
   ]) {
     expect(isE2eRun(argv)).toBe(false);
   }
-});
-
-test("PROCTOR_E2E_SLOTS is one by default, a whole number, or off", () => {
-  expect(e2eSlotsOf({})).toBe(1);
-  expect(e2eSlotsOf({ PROCTOR_E2E_SLOTS: "2" })).toBe(2);
-  expect(e2eSlotsOf({ PROCTOR_E2E_SLOTS: "off" })).toBe(0);
-  expect(() => e2eSlotsOf({ PROCTOR_E2E_SLOTS: "many" })).toThrow("PROCTOR_E2E_SLOTS");
 });
 
 test("end-to-end runs go one at a time, and other heavy jobs still run beside them", { timeout: 20_000 }, async () => {

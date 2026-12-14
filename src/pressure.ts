@@ -11,6 +11,7 @@ import path from "node:path";
 
 import * as v from "valibot";
 
+import { configOf } from "./config.ts";
 import { updateJson } from "./store.ts";
 
 const VmSample = v.object({ at: v.number(), swapouts: v.number(), compressions: v.number() });
@@ -197,11 +198,9 @@ export function bunParallelFor({
   totalMemBytes?: number;
   env?: NodeJS.ProcessEnv;
 }): number | undefined {
-  if (env.PROCTOR_PARALLEL === "off" || env.PROCTOR_PARALLEL === "0") return undefined;
-  if (env.PROCTOR_PARALLEL) {
-    const fixed = Number(env.PROCTOR_PARALLEL);
-    if (Number.isInteger(fixed) && fixed >= 1) return fixed;
-  }
+  const fixed = configOf(env).PROCTOR_PARALLEL;
+  if (fixed === 0) return undefined;
+  if (fixed !== "auto") return fixed;
   const memBudget =
     typeof totalMemBytes === "number" && Number.isFinite(totalMemBytes) && totalMemBytes > 0
       ? Math.max(2, Math.floor(totalMemBytes / (5 * 1024 ** 3)))
@@ -235,10 +234,8 @@ export function pgliteSnapEnabled({
   tier = "normal",
   env = process.env,
 }: { totalMemBytes?: number; tier?: PressureTier; env?: NodeJS.ProcessEnv } = {}): boolean {
-  const mode = env.PROCTOR_PGLITE_SNAP ?? "auto";
-  if (mode === "off" || mode === "0") return false;
-  if (mode === "on" || mode === "1") return true;
-  if (mode !== "auto") throw new Error(`PROCTOR_PGLITE_SNAP must be auto, on or off, not ${mode}`);
+  const mode = configOf(env).PROCTOR_PGLITE_SNAP;
+  if (mode !== "auto") return mode;
   return totalMemBytes >= PGLITE_SNAP_MIN_BYTES && tier !== "critical";
 }
 

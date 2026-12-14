@@ -6,12 +6,13 @@ import { availableParallelism, constants, loadavg } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import type { CasMode, GateTier } from "./cas.ts";
-import { dropVerdict, pruneLogs, readVerdict, runClaimFile, verifyEveryOf, writeVerdict } from "./cas.ts";
-import { acquire, liveLeases, stillHeld } from "./lease.js";
+import * as v from "valibot";
+
+import { dropVerdict, pruneLogs, readVerdict, runClaimFile, type VerdictKey, writeVerdict } from "./cas.ts";
+import { type CasMode, configOf, GateTier, Lane, Role } from "./config.ts";
+import { acquire, liveLeases, type Lease, stillHeld } from "./lease.js";
 import { goMemLimitFor, sampleMemoryPressure, watchUsage } from "./pressure.ts";
-import type { GitPlace, Lane, Role, SlotPolicy } from "./runs.ts";
-import { armOf, e2eSlotsOf, goThreadsFor, proctorHome, slotCountFor, slotPolicyForLane } from "./runs.ts";
+import { Arm, armOf, type GitPlace, goThreadsFor, proctorHome, slotCountFor, type SlotPolicy, slotPolicyForLane } from "./runs.ts";
 import { countHeldSlots, takeSlot } from "./slots.js";
 import { maybeAutoSweep } from "./sweeper.ts";
 
@@ -21,21 +22,18 @@ export const home = proctorHome();
 const activeDir = path.join(home, "active");
 const logsDir = path.join(home, "logs");
 export const logFile = path.join(home, "runs.jsonl");
-const quiet = () => process.env.PROCTOR_CAS_QUIET === "1";
+/** `PROCTOR_CAS_QUIET=1` silences the cache's notes on stderr. */
+export const quiet = () => configOf().PROCTOR_CAS_QUIET;
 
-/** The jobs other proctor runs have open, with dead holders pruned. */
-type ActiveJob = { pid: number; role: string; lane?: string; arm: string; cmd?: string; at?: string };
+/** What an admitted job's marker lease in `<home>/active` holds, beside its holder. */
+const ActiveJob = v.object({ role: Role, lane: Lane, tier: GateTier, arm: Arm, cmd: v.string(), at: v.string() });
+type ActiveJob = v.InferOutput<typeof ActiveJob>;
 
-export function activeJobs(): ActiveJob[] {
-  return liveLeases(activeDir, (name) => name.endsWith(".json")).map(({ lease }) => ({
-    pid: lease.pid,
-    role: String(lease.role),
-    lane: typeof lease.lane === "string" ? lease.lane : undefined,
-    arm: String(lease.arm),
-    cmd: typeof lease.cmd === "string" ? lease.cmd : undefined,
-    at: typeof lease.at === "string" ? lease.at : undefined,
-  }));
-}
+/** The jobs proctor runs have open, with dead holders pruned. */
+export const activeJobs = (): (Lease & ActiveJob)[] =>
+  liveLeases(activeDir, (name) => name.endsWith(".json"))
+    .map(({ lease }) => lease)
+    .filter((lease) => v.is(ActiveJob, lease));
 let markerSeq = 0;
 
 /** A lane's slot count under this machine's load and memory pressure right now. */
@@ -87,7 +85,7 @@ export async function enterSlot({
   priority?: number;
   e2e?: boolean;
   role: Role;
-  tier: string;
+  tier: GateTier;
   cmd: string;
 }) {
   const admitStart = Date.now();
@@ -95,7 +93,7 @@ export async function enterSlot({
   let leave = () => {};
   let slotCount: number | undefined;
   if (policy) {
-    const leaveE2e = e2e ? await takeSlot({ count: e2eSlotsOf(), root: path.join(home, "slots", "e2e"), priority }) : () => {};
+    const leaveE2e = e2e ? await takeSlot({ count: configOf().PROCTOR_E2E_SLOTS, root: path.join(home, "slots", "e2e"), priority }) : () => {};
     let sampledAt = 0;
     let count = policy.min;
     const countNow = () => {
@@ -116,7 +114,7 @@ export async function enterSlot({
   const arm = armOf(started);
   // One marker per admission: a per-file RTS run is admitted once for every batch.
   const marker = path.join(activeDir, `${process.pid}-${++markerSeq}.json`);
-  const marked = acquire(marker, { role, lane, tier, arm, cmd, at: started.toISOString() });
+  const marked = acquire(marker, { role, lane, tier, arm, cmd, at: started.toISOString() } satisfies ActiveJob);
   const cores = availableParallelism();
   const pressure = sampleMemoryPressure({ home });
   const others = activeJobs().filter((job) => job.pid !== process.pid);
@@ -310,9 +308,10 @@ export const replayTail = (waitMs: number) => ({
  * to, the machine before it started (`before`) and after it ended.
  */
 export function runTail(lane: Lane, before: Record<string, unknown> | undefined) {
+  const config = configOf();
   const end = sampleMemoryPressure({ home });
   return {
-    slots: lane === "fast" ? (process.env.PROCTOR_FAST_SLOTS ?? process.env.PROCTOR_SLOTS) : (process.env.PROCTOR_HEAVY_SLOTS ?? process.env.PROCTOR_SLOTS),
+    slots: (lane === "fast" ? config.PROCTOR_FAST_SLOTS : config.PROCTOR_HEAVY_SLOTS) ?? config.PROCTOR_SLOTS,
     cores: availableParallelism(),
     ...before,
     load1End: loadavg()[0],
@@ -334,7 +333,7 @@ export async function replayOrClaim({
   casMode,
   casDir,
 }: {
-  casKey: string;
+  casKey: VerdictKey;
   casMode: CasMode;
   casDir: string;
 }): Promise<
@@ -342,7 +341,7 @@ export async function replayOrClaim({
 > {
   const none = { verifying: false, release: () => {} };
   if (casMode !== "on" && casMode !== "force") return none;
-  const every = verifyEveryOf();
+  const every = configOf().PROCTOR_CAS_VERIFY;
   const waitStart = Date.now();
   let verifying = false;
   let joined = false;
@@ -399,7 +398,7 @@ export async function settleVerdict({
   rekey,
   verdict,
 }: {
-  casKey: string | undefined;
+  casKey: VerdictKey | undefined;
   casMode: CasMode;
   casDir: string;
   verifying: boolean;

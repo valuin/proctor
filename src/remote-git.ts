@@ -24,7 +24,7 @@
 //   PROCTOR_REMOTE_SSH           SSH command (default: ssh); must take OpenSSH's -o options
 //   PROCTOR_REMOTE_WAKE          command to run once when the host doesn't answer, e.g. to resume a paused VM
 //   PROCTOR_REMOTE_PERSIST       how long the shared connection stays open after its last run (default: 10m)
-//   PROCTOR_REMOTE_SLOTS         jobs the host runs at once: a whole number, off, or auto (default: a quarter of its cores)
+//   PROCTOR_REMOTE_SLOTS         jobs the host runs at once: a whole number, off (or 0), or auto (default: a quarter of its cores)
 //   PROCTOR_REMOTE_FETCH=off     send pushed commits from here too, instead of the remote fetching them
 //   PROCTOR_REMOTE_UPLOAD_LIMIT  seconds the upload may take once the remote reads it (default: 60; 0 for no limit)
 //   PROCTOR_REMOTE_TIMING=1      print how long connecting, the snapshot, the sync and the job took
@@ -38,6 +38,7 @@ import { promisify } from "node:util";
 import * as v from "valibot";
 
 import { copyIndex, ignoredInputs } from "./cas.ts";
+import { type Config, configOf } from "./config.ts";
 import { NOT_STARTED } from "./remote.ts";
 import { readJson, writeAtomic } from "./store.ts";
 
@@ -55,15 +56,15 @@ export const shq = (s: string): string => `'${s.replace(/'/g, "'\\''")}'`;
  * The SSH command with the options that keep one connection per host open between runs
  * (`PROCTOR_REMOTE_SSH`, default `ssh`; `PROCTOR_REMOTE_PERSIST`, default `10m`).
  */
-export function sshArgv(env: NodeJS.ProcessEnv = process.env): string[] {
+export function sshArgv({ PROCTOR_REMOTE_SSH, PROCTOR_REMOTE_PERSIST }: Config): string[] {
   // Under /tmp, not the cache folder: a unix socket path holds about 100 bytes, and ssh adds 17 of its own.
   const muxDir = `/tmp/proctor-${process.getuid?.() ?? "mux"}`;
   mkdirSync(muxDir, { recursive: true, mode: 0o700 });
   return [
-    ...(env.PROCTOR_REMOTE_SSH ?? "ssh").split(/\s+/).filter(Boolean),
+    ...PROCTOR_REMOTE_SSH.split(/\s+/).filter(Boolean),
     "-o", "ControlMaster=auto",
     "-o", `ControlPath=${muxDir}/%C`,
-    "-o", `ControlPersist=${env.PROCTOR_REMOTE_PERSIST ?? "10m"}`,
+    "-o", `ControlPersist=${PROCTOR_REMOTE_PERSIST}`,
     "-o", "ServerAliveInterval=15",
     "-o", "ServerAliveCountMax=2",
   ];
@@ -258,13 +259,13 @@ const master = (ssh: string[], host: string, order: string) => spawnSync(ssh[0] 
 /**
  * Makes sure the shared connection is up, waking the host once when it doesn't answer.
  */
-function connect(ssh: string[], host: string, env: NodeJS.ProcessEnv): boolean {
+function connect(ssh: string[], host: string, wake: string | undefined): boolean {
   if (master(ssh, host, "check")) return true;
   // A connection left from before the host paused refuses new sessions, so it goes first.
   master(ssh, host, "exit");
   if (sshOk(ssh, host, ["-o", "ConnectTimeout=8"])) return true;
-  if (!env.PROCTOR_REMOTE_WAKE) return false;
-  spawnSync("sh", ["-c", env.PROCTOR_REMOTE_WAKE], { stdio: ["ignore", 2, 2] });
+  if (!wake) return false;
+  spawnSync("sh", ["-c", wake], { stdio: ["ignore", 2, 2] });
   return sshOk(ssh, host, ["-o", "ConnectTimeout=20"]);
 }
 
@@ -385,25 +386,25 @@ async function main(raw: string[], env: NodeJS.ProcessEnv): Promise<number> {
     process.stderr.write("usage: remote-git [--runtime] <worktree> -- <command...>\n");
     return 2;
   }
-  const host = env.PROCTOR_REMOTE_HOST;
+  let config: Config;
+  try {
+    config = configOf(env);
+  } catch (error) {
+    process.stderr.write(`proctor remote: ${(error as Error).message}\n`);
+    return 2;
+  }
+  const host = config.PROCTOR_REMOTE_HOST;
   if (!host) {
     process.stderr.write("proctor remote: set PROCTOR_REMOTE_HOST\n");
     return 2;
   }
-  const slots = env.PROCTOR_REMOTE_SLOTS ?? "auto";
-  if (slots !== "auto" && slots !== "off" && !/^[1-9]\d*$/.test(slots)) {
-    process.stderr.write("proctor remote: PROCTOR_REMOTE_SLOTS takes a whole number from 1, off or auto\n");
-    return 2;
-  }
-  const limit = env.PROCTOR_REMOTE_UPLOAD_LIMIT ?? "60";
-  if (!/^\d+$/.test(limit)) {
-    process.stderr.write("proctor remote: PROCTOR_REMOTE_UPLOAD_LIMIT takes whole seconds, 0 for no limit\n");
-    return 2;
-  }
-  const timing = env.PROCTOR_REMOTE_TIMING === "1";
+  // The remote script takes off, auto or a count of at least 1.
+  const slots = config.PROCTOR_REMOTE_SLOTS === 0 ? "off" : String(config.PROCTOR_REMOTE_SLOTS);
+  const limit = config.PROCTOR_REMOTE_UPLOAD_LIMIT;
+  const timing = config.PROCTOR_REMOTE_TIMING;
   const marks = [Date.now()];
-  const ssh = sshArgv(env);
-  if (!connect(ssh, host, env)) {
+  const ssh = sshArgv(config);
+  if (!connect(ssh, host, config.PROCTOR_REMOTE_WAKE)) {
     process.stderr.write(`proctor remote: ${host} does not answer\n`);
     return NOT_STARTED;
   }
@@ -416,7 +417,7 @@ async function main(raw: string[], env: NodeJS.ProcessEnv): Promise<number> {
   const common = await git(worktree, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
   const repo = path.basename(path.dirname(common));
   const name = path.basename(worktree);
-  const stateDir = path.join(env.PROCTOR_REMOTE_CACHE ?? path.join(tmpdir(), "proctor-remote"), repo);
+  const stateDir = path.join(config.PROCTOR_REMOTE_CACHE ?? path.join(tmpdir(), "proctor-remote"), repo);
   mkdirSync(stateDir, { recursive: true });
   const stateFile = path.join(stateDir, `${name}.json`);
 
@@ -424,7 +425,7 @@ async function main(raw: string[], env: NodeJS.ProcessEnv): Promise<number> {
   if (last?.host !== host) last = undefined;
   const fetchFile = path.join(stateDir, "fetch-failed.json");
   const failed = readJson(fetchFile, FetchFailed);
-  let fetching = env.PROCTOR_REMOTE_FETCH !== "off" && !(failed?.host === host && Date.now() - failed.at < FETCH_RETRY_MS);
+  let fetching = config.PROCTOR_REMOTE_FETCH && !(failed?.host === host && Date.now() - failed.at < FETCH_RETRY_MS);
 
   // A signal ends the run: it goes to the children and is raised again here once they are gone,
   // never mistaken for a dropped connection and retried.
@@ -463,7 +464,7 @@ async function main(raw: string[], env: NodeJS.ProcessEnv): Promise<number> {
       mode: plan.mode,
       tails,
       slots,
-      cwd: env.PROCTOR_REMOTE_CWD ?? ".",
+      cwd: config.PROCTOR_REMOTE_CWD,
       fetch: plan.fetch,
       url: plan.fetch ? pushed.url : "",
       argv,
@@ -474,7 +475,7 @@ async function main(raw: string[], env: NodeJS.ProcessEnv): Promise<number> {
       worktree,
       command,
       plan,
-      limitMs: Number(limit) * 1000,
+      limitMs: limit * 1000,
       children,
       onSynced: () => {
         marks.push(Date.now());
@@ -502,7 +503,7 @@ async function main(raw: string[], env: NodeJS.ProcessEnv): Promise<number> {
       } else {
         // `stop`, not `exit`: other runs' jobs on the old connection keep going, new ones get a new one.
         master(ssh, host, "stop");
-        if (!connect(ssh, host, env)) {
+        if (!connect(ssh, host, config.PROCTOR_REMOTE_WAKE)) {
           process.stderr.write(`proctor remote: ${host} does not answer\n`);
           return NOT_STARTED;
         }

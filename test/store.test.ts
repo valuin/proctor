@@ -6,7 +6,7 @@ import path from "node:path";
 
 import * as v from "valibot";
 
-import { readVerdict, writeVerdict } from "../src/cas.ts";
+import { readVerdict, VerdictKey, writeVerdict } from "../src/cas.ts";
 import { updateJson } from "../src/store.ts";
 
 let dir: string;
@@ -28,7 +28,8 @@ const pass = (stdout: string, stderr: string) => ({
 });
 
 test("a saved pass replays both streams whole, and a cut or misnamed one is a miss", () => {
-  const key = "a".repeat(32);
+  const key = v.parse(VerdictKey, "a".repeat(32));
+  const other = v.parse(VerdictKey, "b".repeat(32));
   expect(writeVerdict(dir, key, pass("out\nline two\n", "warn\n"))).toBe(true);
   const hit = readVerdict(dir, key);
   expect(hit?.stdout.toString()).toBe("out\nline two\n");
@@ -42,8 +43,8 @@ test("a saved pass replays both streams whole, and a cut or misnamed one is a mi
   expect(readVerdict(dir, key)).toBeUndefined();
   writeFileSync(file, Buffer.concat([whole, Buffer.from("x")]));
   expect(readVerdict(dir, key)).toBeUndefined();
-  writeFileSync(path.join(dir, `${"b".repeat(32)}.verdict`), whole);
-  expect(readVerdict(dir, "b".repeat(32))).toBeUndefined();
+  writeFileSync(path.join(dir, `${other}.verdict`), whole);
+  expect(readVerdict(dir, other)).toBeUndefined();
   expect(writeVerdict(dir, key, { ...pass("", ""), exit: 1 })).toBe(false);
 });
 

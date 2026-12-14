@@ -14,6 +14,7 @@ import path from "node:path";
 
 import * as v from "valibot";
 
+import { configOf } from "./config.ts";
 import { updateJson } from "./store.ts";
 
 const SweepStamp = v.object({ at: v.number() });
@@ -161,7 +162,7 @@ export function sweepOrphanPostgres({
 }
 
 export function maybeAutoSweep(home: string, cliPath: string, env: NodeJS.ProcessEnv = process.env): boolean {
-  if (env.PROCTOR_SWEEP === "off" || env.PROCTOR_SWEEP === "0") return false;
+  if (!configOf(env).PROCTOR_SWEEP) return false;
   const intervalMs = 30 * 60_000;
   const now = Date.now();
   // Under the stamp's lock, so one of several jobs starting together sweeps.

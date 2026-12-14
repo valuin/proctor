@@ -214,7 +214,7 @@ exec @ARGV;
   });
 
   test("a slot count that is no number is refused before anything is sent", () => {
-    const res = run(["true"], { PROCTOR_REMOTE_SLOTS: "0" });
+    const res = run(["true"], { PROCTOR_REMOTE_SLOTS: "lots" });
     expect(res.status).toBe(2);
     expect(res.stderr).toContain("PROCTOR_REMOTE_SLOTS");
     expect(existsSync(there())).toBe(false);

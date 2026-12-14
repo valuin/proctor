@@ -11,6 +11,8 @@ import { mkdirSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import path from "node:path";
 
+import * as v from "valibot";
+
 import { acquire, liveLeases } from "./lease.js";
 
 /**
@@ -26,6 +28,14 @@ export const defaultSlotCount = () => Math.max(1, Math.min(4, availableParalleli
 const DEFAULT_PRIORITY_MS = 30_000;
 const AGING_HALF_LIFE_SEC = 30;
 let waiterSeq = 0;
+
+/** What a waiter's lease in `<root>/queue` holds: `takeSlot` writes it, `readQueue` reads it. */
+const Waiter = v.object({
+  id: v.string(),
+  /** Estimated work in ms; lower runs first. */
+  priority: v.pipe(v.number(), v.gtValue(0)),
+  enqueuedAt: v.pipe(v.number(), v.finite()),
+});
 
 /**
  * Aged SRPT score (lower runs first). Waiting 30 s halves effective priority,
@@ -45,12 +55,10 @@ export function effectivePriority(entry, now) {
  * @param {number} now
  */
 function readQueue(queueDir, now) {
-  const entries = liveLeases(queueDir, (name) => name.endsWith(".json")).map(({ file, lease }) => {
-    const priority = Number(lease.priority) > 0 ? Number(lease.priority) : DEFAULT_PRIORITY_MS;
-    const enqueuedAt = Number.isFinite(lease.enqueuedAt) ? Number(lease.enqueuedAt) : now;
-    const id = typeof lease.id === "string" ? lease.id : path.basename(file, ".json");
-    return { id, priority, enqueuedAt, score: effectivePriority({ priority, enqueuedAt }, now) };
-  });
+  const entries = liveLeases(queueDir, (name) => name.endsWith(".json"))
+    .map(({ lease }) => lease)
+    .filter((lease) => v.is(Waiter, lease))
+    .map(({ id, priority, enqueuedAt }) => ({ id, priority, enqueuedAt, score: effectivePriority({ priority, enqueuedAt }, now) }));
   entries.sort((a, b) => a.score - b.score || a.enqueuedAt - b.enqueuedAt || a.id.localeCompare(b.id));
   return entries;
 }
@@ -136,7 +144,9 @@ export async function takeSlot({ count = defaultSlotCount(), root = SLOTS_ROOT, 
       }
 
       if (!registered) {
-        const waiter = acquire(waiterFile, { id, priority: normalizedPriority, enqueuedAt });
+        /** @satisfies {v.InferInput<typeof Waiter>} */
+        const data = { id, priority: normalizedPriority, enqueuedAt };
+        const waiter = acquire(waiterFile, data);
         registered = waiter.held ? waiter.release : () => {};
         process.once("exit", onExit);
       }

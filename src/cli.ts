@@ -15,8 +15,8 @@ import * as v from "valibot";
 
 import type { ExpandedBunTest, WorkspaceTestTarget } from "./bun-test.ts";
 import { discoverTestFiles, expandBunTestCommand, expandBunWorkspaceTestCommand } from "./bun-test.ts";
-import type { CasMode, GateTier } from "./cas.ts";
-import { casEligible, casModeOf, clearVerdicts, computeCasKey, tierOf, verdictsDir, verdictStats, verifyEveryOf } from "./cas.ts";
+import { casEligible, clearVerdicts, computeCasKey, tierOf, type VerdictKey, verdictsDir, verdictStats } from "./cas.ts";
+import { type CasMode, configOf, GateTier, Lane, type Role } from "./config.ts";
 import type { Tee } from "./job.ts";
 import {
   activeJobs,
@@ -26,6 +26,7 @@ import {
   exitCodeOf,
   home,
   logFile,
+  quiet,
   replayOrClaim,
   replayTail,
   runHead,
@@ -49,17 +50,16 @@ import {
   readFileTrace,
   readFileVerdict,
   fileClaimFile,
-  rtsModeOf,
+  rtsEnabled,
   rtsStats,
   saveFileTimings,
   traceStableAcrossRun,
   writeFileTrace,
   writeFileVerdict,
 } from "./rts.ts";
-import type { GitPlace, Lane, Role } from "./runs.ts";
+import type { GitPlace } from "./runs.ts";
 import {
   commandFor,
-  e2eSlotsOf,
   gitPlace,
   injectBunParallel,
   isE2eRun,
@@ -79,7 +79,7 @@ import { countHeldSlots, hasQueuedWaiters } from "./slots.js";
 import { readJson } from "./store.ts";
 import { sweepOrphanPostgres } from "./sweeper.ts";
 import { listWarm, reapWarm, stopWarm, useWarm } from "./warm.ts";
-import type { ExpandedVitest, VitestWorkspaceContext, WorkspaceVitestTarget } from "./vitest.ts";
+import type { ExpandedVitest, VitestSelection, VitestWorkspaceContext, WorkspaceVitestTarget } from "./vitest.ts";
 import {
   buildVitestArgv,
   computeVitestPackageKey,
@@ -94,7 +94,6 @@ import {
 } from "./vitest.ts";
 
 const preloadFile = path.join(path.dirname(cliFile), "preload.ts");
-const quiet = () => process.env.PROCTOR_CAS_QUIET === "1";
 
 /** One `proctor run` as every strategy sees it. */
 type Job = {
@@ -120,7 +119,7 @@ type Before = ReturnType<Slot["before"]>;
 type RtsCounts = { total: number; hit: number; ran: number; joined: number; verified: number; mismatches: number; failed?: string[] };
 /** What `runRts` hands a workspace run, with `exitOnDone: false`. */
 type RtsReplaySummary = {
-  handled: true;
+  outcome: "replayed";
   cas: string;
   rts: RtsCounts;
   savedMs: number;
@@ -130,7 +129,7 @@ type RtsReplaySummary = {
   signal: null;
 };
 type RtsRunSummary = {
-  handled: true;
+  outcome: "ran";
   cas: string;
   casVerify: "match" | "mismatch" | undefined;
   logPath: string | undefined;
@@ -148,21 +147,24 @@ type RtsRunSummary = {
   signal: NodeJS.Signals | null;
   firstBefore: Before | undefined;
 };
-type RtsResult = { handled: false } | RtsReplaySummary | RtsRunSummary;
+/** `no-files`: no test file matched, so the run falls through to another strategy. */
+type RtsResult = { outcome: "no-files" } | RtsReplaySummary | RtsRunSummary;
 
 /** What `runVitest` hands a workspace run, with `exitOnDone: false`. */
 type VitestReplaySummary = {
+  outcome: "replayed";
   cas: string;
   savedMs: number;
   waitMs: number;
   ms: number;
   exit: number;
   signal: NodeJS.Signals | null;
-  vitest: { mode: string; reason: string; changedFiles: number };
+  vitest: { mode: "cas-hit"; reason: string; changedFiles: number };
 };
 type VitestRunSummary = {
+  outcome: "ran";
   cas: string;
-  vitest: { mode: string; reason: string; changedFiles: number; maxWorkers?: number; fsCache?: boolean };
+  vitest: { mode: VitestSelection["mode"]; reason: string; changedFiles: number; maxWorkers?: number; fsCache?: boolean };
   savedMs: number;
   arm: Slot["arm"];
   clamped: boolean;
@@ -173,7 +175,8 @@ type VitestRunSummary = {
   signal: NodeJS.Signals | null;
   before: Before;
 };
-type VitestResult = VitestReplaySummary | VitestRunSummary;
+/** `passthrough`: a workspace package that runs something other than Vitest. */
+type VitestResult = VitestReplaySummary | VitestRunSummary | { outcome: "passthrough"; exit: number | null; signal: NodeJS.Signals | null };
 
 /**
  * The environment every job's child gets on top of its own.
@@ -188,7 +191,7 @@ const jobEnv = ({ lane, tier, goThreads, goMemLimit, workers }: { lane: string; 
 });
 
 /** A tee that captures output for a verdict, or undefined so the child keeps the terminal. */
-const teeFor = (hasKey: boolean) => (hasKey || process.env.PROCTOR_TEE === "1" ? startTee({ capture: true }) : undefined);
+const teeFor = (hasKey: boolean) => (hasKey || configOf().PROCTOR_TEE ? startTee({ capture: true }) : undefined);
 
 /**
  * A `bun test` that names one or two test files: seconds of work, which the per-file path
@@ -228,8 +231,8 @@ function parseRunArgs(raw: string[]) {
       i++;
       break;
     }
-    if (a === "--lane" && (next === "fast" || next === "heavy")) (lane = next), i++;
-    else if (a === "--tier" && (next === "inner" || next === "gate")) (tier = next), i++;
+    if (a === "--lane" && v.is(Lane, next)) (lane = next), i++;
+    else if (a === "--tier" && v.is(GateTier, next)) (tier = next), i++;
     else if (a === "--no-cas") noCas = true;
     else if (a === "--remote") remote = true;
     else break;
@@ -263,9 +266,9 @@ async function run(raw: string[]) {
         lanes: repoConfig.lanes,
         typicalMs: place ? typicalMsOf(logFile, { repo: place.repo, cmd }) : undefined,
       }),
-    explicitLane: Boolean(opts.lane || process.env.PROCTOR_LANE),
+    explicitLane: Boolean(opts.lane ?? configOf().PROCTOR_LANE),
     tier,
-    casMode: opts.noCas ? "off" : casModeOf(),
+    casMode: opts.noCas ? "off" : configOf().PROCTOR_CAS,
     casDir: verdictsDir(),
     // Judged on the resolved tier, so `--tier gate` keeps a merge-gate run from replaying a pass.
     eligible: !opts.noCas && casEligible(argv, { ...process.env, PROCTOR_TIER: tier }),
@@ -303,12 +306,12 @@ async function run(raw: string[]) {
   process.on("exit", warm.release);
 
   const wt: WorktreeJob = { ...job, place };
-  if (rtsModeOf() === "on") {
+  if (rtsEnabled()) {
     // Ekstazi per-file RTS for `bun test` and simple `bun run test*` scripts.
     if (job.eligible) {
       const expanded = expandBunTestCommand({ argv, cwd });
       if (expanded) {
-        if ((await runRts(wt, expanded)).handled) return;
+        if ((await runRts(wt, expanded)).outcome !== "no-files") return;
       } else {
         const targets = expandBunWorkspaceTestCommand({ argv, cwd });
         if (targets && (await runWorkspaceRts(wt, targets))) return;
@@ -330,8 +333,10 @@ async function run(raw: string[]) {
  */
 async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
   const { place, casMode, casDir, tier } = job;
-  const program = process.env.PROCTOR_REMOTE as string;
-  const argv = injectBunParallel(remoteArgvOf(job.argv), Number(process.env.PROCTOR_REMOTE_CORES) || undefined);
+  const config = configOf();
+  // remoteReasonOf sent the job here only with PROCTOR_REMOTE set.
+  const program = config.PROCTOR_REMOTE!;
+  const argv = injectBunParallel(remoteArgvOf(job.argv), config.PROCTOR_REMOTE_CORES);
   const head = { ...runHead({ ...job, argv }), remote: reason };
   // A remote pass is keyed on the machine and runtime the program reports, asked again on
   // every run, so it replays only for a remote run that reports the same, and never here.
@@ -466,7 +471,7 @@ const casVerifyOf = (verified: number, mismatches: number): "match" | "mismatch"
 /**
  * Ekstazi-style per-file test selection + machine-wide file single-flight for
  * `bun test` / `bun run test*`. Logs and exits, or with `exitOnDone: false` returns a
- * summary for a workspace run to add up. `handled: false` means no test files matched.
+ * summary for a workspace run to add up.
  */
 async function runRts(
   job: WorktreeJob,
@@ -482,7 +487,7 @@ async function runRts(
     positionals: expanded.positionals,
     ignorePatterns: expanded.ignorePatterns,
   });
-  if (files.length === 0) return { handled: false };
+  if (files.length === 0) return { outcome: "no-files" };
 
   const replaying = casMode === "on" || casMode === "force";
   const repoId = place.repo || path.basename(worktree);
@@ -500,13 +505,13 @@ async function runRts(
   const wholeTreeKeyFor = makeWholeTreeKeyFactory({ argv, cwd: realCwd, place, tier, env: effectiveEnv });
   const timings = { ...readRepoTimings(realCwd, expanded.timingsPath), ...loadFileTimings(home, repoId) };
 
-  type Hit = { file: string; verdictKey: string; verdict: FileVerdict };
-  type Miss = { file: string; verdictKey?: string | undefined; claimKey?: string | undefined };
+  type Hit = { file: string; verdictKey: VerdictKey; verdict: FileVerdict };
+  type Miss = { file: string; verdictKey?: VerdictKey | undefined; claimKey?: VerdictKey | undefined };
 
   /** One file against the current trace and verdict cache. */
   const evalFile = async (file: string, hasher: FileHasher) => {
     const trace = readFileTrace(casDir, repoId, file);
-    let verdictKey: string | undefined;
+    let verdictKey: VerdictKey | undefined;
     if (trace) {
       verdictKey = trace.untraceable ? await wholeTreeKeyFor(file) : computeTraceVerdictKey({ baseContextHash, trace, hasher });
     }
@@ -530,7 +535,7 @@ async function runRts(
   // Sampled verification: one hit in PROCTOR_CAS_VERIFY reruns instead of replaying.
   const verifySet = new Map<string, Hit>();
   if (hits.length > 0 && replaying) {
-    const every = verifyEveryOf();
+    const every = configOf().PROCTOR_CAS_VERIFY;
     if (every === 1) {
       for (const h of hits) verifySet.set(h.file, h);
     } else if (every > 1 && Math.random() * every < 1) {
@@ -556,7 +561,7 @@ async function runRts(
       );
     }
     const summary: RtsReplaySummary = {
-      handled: true,
+      outcome: "replayed",
       cas: allJoined ? "joined" : "hit",
       rts: { total: files.length, hit: initialHitCount, ran: 0, joined, verified: 0, mismatches: 0 },
       savedMs: Math.max(0, savedMs - waitMs),
@@ -575,8 +580,8 @@ async function runRts(
   misses.sort((a, b) => (timings[b.file] ?? 2_000) - (timings[a.file] ?? 2_000));
 
   // Per-file claims this run holds; every exit path releases them.
-  const heldClaims = new Map<string, () => void>();
-  const releaseClaims = (keys: Iterable<string | undefined>) => {
+  const heldClaims = new Map<VerdictKey, () => void>();
+  const releaseClaims = (keys: Iterable<VerdictKey | undefined>) => {
     for (const k of keys) {
       if (k === undefined) continue;
       heldClaims.get(k)?.();
@@ -590,7 +595,7 @@ async function runRts(
 
   let pendingMisses: Miss[] = [...misses];
   let pendingVerify: Hit[] = [...verifySet.values()];
-  let waiting: (Miss & { claimKey: string; holder: Lease })[] = [];
+  let waiting: (Miss & { claimKey: VerdictKey; holder: Lease })[] = [];
 
   const totals = { ran: 0, joined: 0, verified: 0, mismatches: 0, stored: 0, changed: 0, waitMs: 0, execMs: 0 };
   const failedFiles: string[] = [];
@@ -698,7 +703,7 @@ async function runRts(
       const trace = casMode === "off" ? undefined : readJson(emittedPath, FileTrace);
       if (trace?.file !== item.file) continue;
       try {
-        let finalKey: string | undefined;
+        let finalKey: VerdictKey | undefined;
         if (trace.untraceable) {
           const postKey = await postWholeTreeKeyFor(item.file);
           if (postKey && postKey === (await wholeTreeKeyFor(item.file))) finalKey = postKey;
@@ -740,7 +745,7 @@ async function runRts(
 
     if (pendingMisses.length > 0) {
       const activeHeavyNow = Math.max(
-        activeJobs().filter((j) => (j.lane ?? "heavy") === "heavy").length,
+        activeJobs().filter((j) => j.lane === "heavy").length,
         countHeldSlots(path.join(home, "slots", "heavy")),
       );
       const queuedNow = hasQueuedWaiters(path.join(home, "slots", lane));
@@ -830,7 +835,7 @@ async function runRts(
             : "miss";
   const admitted = last?.slot.lane ?? lane;
   const summary: RtsRunSummary = {
-    handled: true,
+    outcome: "ran",
     cas,
     casVerify,
     logPath,
@@ -857,7 +862,7 @@ async function runRts(
     firstBefore,
   };
   if (!exitOnDone) return summary;
-  const { handled: _, firstBefore: __, casVerify: ___, logPath: ____, ...fields } = summary;
+  const { outcome: _, firstBefore: __, casVerify: ___, logPath: ____, ...fields } = summary;
   appendLog({
     ...runHead(job),
     ...(admitted !== lane && { admittedLane: admitted }),
@@ -901,13 +906,13 @@ async function runWorkspaceRts(job: WorktreeJob, targets: WorkspaceTestTarget[])
       target.expanded,
       { preHasher, exitOnDone: false },
     );
-    if (!res.handled) continue;
+    if (res.outcome === "no-files") continue;
     anyHandled = true;
     for (const k of Object.keys(rts) as (keyof typeof rts)[]) rts[k] += res.rts[k];
     sum.savedMs += res.savedMs;
     sum.waitMs += res.waitMs;
     sum.ms += res.ms;
-    if ("firstBefore" in res) {
+    if (res.outcome === "ran") {
       firstBefore ??= res.firstBefore;
       lastFields = { arm: res.arm, clamped: res.clamped, bunParallel: res.bunParallel, slotCount: res.slotCount };
     }
@@ -966,6 +971,7 @@ async function runVitest(
   if (claim?.replay) {
     const { joined, waitMs, savedMs } = claim.replay;
     const summary: VitestReplaySummary = {
+      outcome: "replayed",
       cas: joined ? "joined" : "hit",
       savedMs,
       waitMs,
@@ -1049,7 +1055,7 @@ async function runVitest(
   }
   const clamped = command !== vitestArgv;
   const waitMs = slot.waitMs;
-  if (!exitOnDone) return { cas, vitest, savedMs: 0, arm, clamped, slotCount: slot.slotCount, waitMs, ms, exit: code, signal, before };
+  if (!exitOnDone) return { outcome: "ran", cas, vitest, savedMs: 0, arm, clamped, slotCount: slot.slotCount, waitMs, ms, exit: code, signal, before };
   appendLog({
     ...head,
     ...(admittedLane !== lane && { admittedLane }),
@@ -1104,7 +1110,7 @@ async function runWorkspaceVitest(job: WorktreeJob, targets: WorkspaceVitestTarg
           cwd: target.cwd,
           env: { ...process.env, ...target.scriptEnv, ...jobEnv({ lane, tier, goThreads: slot.goThreads, goMemLimit: slot.goMemLimit }) },
         });
-        return { exit: res.code, signal: res.signal, vitest: undefined };
+        return { outcome: "passthrough" as const, exit: res.code, signal: res.signal };
       } finally {
         slot.release();
       }
@@ -1120,12 +1126,11 @@ async function runWorkspaceVitest(job: WorktreeJob, targets: WorkspaceVitestTarg
   for (const res of results) {
     signal ??= res.signal;
     if (res.exit !== 0 && exit === 0) exit = res.exit;
-    if (!res.vitest) continue;
+    if (res.outcome === "passthrough") continue;
     sum.savedMs += res.savedMs;
     sum.waitMs += res.waitMs;
-    const mode = res.vitest.mode;
-    counts[mode === "cas-hit" ? "hit" : mode === "related" ? "related" : "full"]++;
-    if ("before" in res) {
+    counts[res.outcome === "replayed" ? "hit" : res.vitest.mode]++;
+    if (res.outcome === "ran") {
       firstBefore ??= res.before;
       lastFields = { arm: res.arm, clamped: res.clamped, slotCount: res.slotCount };
     }
@@ -1241,14 +1246,14 @@ function status() {
   console.log(
     `  Heavy lane cap:  ${heavyPolicy ? slotCountFor(heavyPolicy, { cores, load1, pressureTier: pressure.tier }) : "off"}`,
   );
-  console.log(`  E2E at once:     ${heavyPolicy ? e2eSlotsOf() || "no limit" : "off"}`);
+  console.log(`  E2E at once:     ${heavyPolicy ? configOf().PROCTOR_E2E_SLOTS || "no limit" : "off"}`);
   console.log(`  CAS verdicts:    ${stats.count} entries (${(stats.totalBytes / 1024 / 1024).toFixed(2)} MiB) in ${stats.dir}`);
   console.log(
     `  RTS per-file:    ${rts.verdictCount} verdicts, ${rts.traceCount} traces (${(rts.totalBytes / 1024 / 1024).toFixed(2)} MiB)`,
   );
   console.log(`  Active jobs:     ${jobs.length}`);
   for (const j of jobs) {
-    console.log(`    - [${j.lane ?? "heavy"}/${j.role}] pid=${j.pid} ${j.cmd ?? ""}`);
+    console.log(`    - [${j.lane}/${j.role}] pid=${j.pid} ${j.cmd}`);
   }
 }
 
@@ -1259,7 +1264,7 @@ function sweepCmd(argv: string[]) {
   const maxAgeMin =
     ageIdx >= 0
       ? Number(argv[ageIdx + 1])
-      : Number(process.env.PROCTOR_SWEEP_MAX_AGE_MIN ?? 120);
+      : configOf().PROCTOR_SWEEP_MAX_AGE_MIN;
   const res = sweepOrphanPostgres({ dryRun, maxAgeMin: Number.isFinite(maxAgeMin) ? maxAgeMin : 120 });
   if (quiet) return;
   console.log(

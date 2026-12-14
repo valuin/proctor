@@ -23,6 +23,7 @@ import path from "node:path";
 
 import * as v from "valibot";
 
+import { configOf } from "./config.ts";
 import * as leases from "./lease.js";
 import { readJson, writeAtomic } from "./store.ts";
 
@@ -71,7 +72,7 @@ export function useWarm({
   env?: NodeJS.ProcessEnv;
 }): { env: Record<string, string>; release: () => void } {
   const services = Object.entries(config ?? {}).flatMap(([name, s]) => (v.is(WarmService, s) ? [[name, s] as const] : []));
-  if (services.length === 0 || env.PROCTOR_WARM === "off") return { env: {}, release: () => {} };
+  if (services.length === 0 || !configOf(env).PROCTOR_WARM) return { env: {}, release: () => {} };
 
   const serviceEnv: Record<string, string> = {};
   const dirs: string[] = [];

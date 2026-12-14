@@ -14,13 +14,14 @@ import path from "node:path";
 
 import * as v from "valibot";
 
-import { type PackageJson, readPackage } from "./command.ts";
+import { lenient, type PackageJson, readPackage } from "./command.ts";
+import { type Cap, configOf, Lane, Role } from "./config.ts";
 import type { PressureTier } from "./pressure.ts";
 import { jsonLines } from "./store.ts";
 
-export type Role = "fg" | "bg";
-export type Arm = "clamp" | "none";
-export type Lane = "fast" | "heavy";
+/** Whether a background job runs under `taskpolicy -c utility`. */
+export const Arm = v.picklist(["clamp", "none"]);
+export type Arm = v.InferOutput<typeof Arm>;
 
 export interface GitPlace {
   /** The checkout's top folder. */
@@ -35,7 +36,7 @@ export type RepoConfig = NonNullable<PackageJson["proctor"]>;
 
 /** What the lane decision knows beyond the command: the repository's declarations and how long the command usually runs. */
 export interface LaneHints {
-  lanes?: Record<string, unknown> | undefined;
+  lanes?: RepoConfig["lanes"];
   /** The middle run time of the command's recent runs in this repository, in ms. */
   typicalMs?: number | undefined;
 }
@@ -53,9 +54,9 @@ export const RunRow = v.looseObject({
   exit: v.optional(v.nullable(v.number())),
   signal: v.optional(v.nullable(v.string())),
   ms: count,
-  role: text,
-  lane: text,
-  arm: text,
+  role: lenient(Role),
+  lane: lenient(Lane),
+  arm: lenient(Arm),
   cas: text,
   casVerify: text,
   activeBg: count,
@@ -86,7 +87,8 @@ const HEAVY_BINARIES = new Set(["playwright", "vitest", "jest"]);
 
 /** Where the run log and the registry of running jobs live: `PROCTOR_HOME`, else a fixed per-user cache folder. */
 export function proctorHome(env: NodeJS.ProcessEnv = process.env): string {
-  if (env.PROCTOR_HOME) return env.PROCTOR_HOME;
+  const set = configOf(env).PROCTOR_HOME;
+  if (set) return set;
   // A fixed per-user path, never os.tmpdir(): agent sessions can set their own
   // TMPDIR, which would split them into separate logs and registries.
   if (process.platform === "darwin") return path.join(homedir(), "Library", "Caches", "proctor");
@@ -111,8 +113,7 @@ export function gitPlace(cwd: string): GitPlace | undefined {
 
 /** `PROCTOR_ROLE` when set; otherwise a linked worktree is background and anything else foreground. */
 export function roleOf(place: GitPlace | undefined, env: NodeJS.ProcessEnv = process.env): Role {
-  if (env.PROCTOR_ROLE === "fg" || env.PROCTOR_ROLE === "bg") return env.PROCTOR_ROLE;
-  return place?.linked ? "bg" : "fg";
+  return configOf(env).PROCTOR_ROLE ?? (place?.linked ? "bg" : "fg");
 }
 
 /** The package script `bun|npm|pnpm|yarn run [--filter x] <script>` runs, or undefined. */
@@ -194,10 +195,11 @@ function laneByName(argv: string[]): Lane {
  * except a diff-scoped `*:affected` script.
  */
 export function laneOf(argv: string[], env: NodeJS.ProcessEnv = process.env, hints: LaneHints = {}): Lane {
-  if (env.PROCTOR_LANE === "fast" || env.PROCTOR_LANE === "heavy") return env.PROCTOR_LANE;
+  const set = configOf(env).PROCTOR_LANE;
+  if (set) return set;
   const script = scriptOf(argv);
   const declared = script === undefined ? undefined : hints.lanes?.[script];
-  if (declared === "fast" || declared === "heavy") return declared;
+  if (declared) return declared;
   const byName = laneByName(argv);
   // A diff-scoped `*:affected` script is the fast path by design, however long a
   // large diff once made it run; anything else a fast name hides is heavy once its
@@ -275,11 +277,8 @@ function* newestRows(logFile: string, tailBytes: number, keep: (line: string) =>
  */
 export function armOf(date: Date, env: NodeJS.ProcessEnv = process.env): Arm {
   // Off by default: `taskpolicy -c utility` starved active verification runs.
-  // `PROCTOR_CLAMP=on|hourly` opts in.
-  const mode = env.PROCTOR_CLAMP ?? "off";
-  if (mode === "on") return "clamp";
-  if (mode === "off") return "none";
-  if (mode !== "hourly") throw new Error(`PROCTOR_CLAMP must be on, off or hourly, not ${mode}`);
+  const mode = configOf(env).PROCTOR_CLAMP;
+  if (mode !== "hourly") return mode === "on" ? "clamp" : "none";
   const hour = `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}T${date.getHours()}`;
   const byte = createHash("sha256").update(`proctor:${hour}`).digest()[0] ?? 0;
   return byte & 1 ? "clamp" : "none";
@@ -307,48 +306,20 @@ export function commandFor(argv: string[], role: Role, arm: Arm, platform: NodeJ
   return argv;
 }
 
-function parseSlotValue(value: string, name: string, autoBounds: SlotPolicy): SlotPolicy | undefined {
-  if (value === "off" || value === "0") return undefined;
-  if (value === "auto") return { ...autoBounds };
-  const n = Number(value);
-  if (!Number.isInteger(n) || n < 1) throw new Error(`${name} must be off, auto or a whole number, not ${value}`);
-  return { min: n, max: n };
-}
+/** The bounds a cap gives: none for 0, `auto`'s range, or exactly n. */
+const policyOf = (cap: Cap, auto: SlotPolicy): SlotPolicy | undefined =>
+  cap === "auto" ? { ...auto } : cap === 0 ? undefined : { min: cap, max: cap };
 
 /**
- * `PROCTOR_SLOTS`: off (the default, or 0) runs every job at once; a number
- * caps jobs across the machine at that many; `auto` allows 2, or up to 4 while
- * the machine has room.
+ * The slot policy for a lane. `PROCTOR_SLOTS`: off (the default, or 0) runs every job at
+ * once; a number caps jobs across the machine at that many; `auto` allows 2, or up to 4
+ * while the machine has room. `PROCTOR_HEAVY_SLOTS` overrides it for heavy jobs. Fast
+ * checks have their own pool, `PROCTOR_FAST_SLOTS`, which is auto 2..6 when slots are on.
  */
-export function slotPolicyOf(env: NodeJS.ProcessEnv = process.env): SlotPolicy | undefined {
-  return parseSlotValue(env.PROCTOR_SLOTS ?? "off", "PROCTOR_SLOTS", { min: 2, max: 4 });
-}
-
-/** Lane-aware slot policy: fast checks use `PROCTOR_FAST_SLOTS` (auto 2..6 when slots are on) in their own pool. */
 export function slotPolicyForLane(lane: Lane, env: NodeJS.ProcessEnv = process.env): SlotPolicy | undefined {
-  if (lane === "fast") {
-    if (env.PROCTOR_FAST_SLOTS !== undefined) {
-      return parseSlotValue(env.PROCTOR_FAST_SLOTS, "PROCTOR_FAST_SLOTS", { min: 2, max: 6 });
-    }
-    // When global PROCTOR_SLOTS is enabled (e.g. PROCTOR_SLOTS=2 in ~/.zshrc),
-    // give the fast lane its own generous auto pool so `check`/`oxlint`/`tsrs`
-    // never queue behind heavy `bun test` runs.
-    const base = slotPolicyOf(env);
-    if (!base) return undefined;
-    return { min: 2, max: 6 };
-  }
-  const raw = env.PROCTOR_HEAVY_SLOTS ?? env.PROCTOR_SLOTS ?? "off";
-  const name = env.PROCTOR_HEAVY_SLOTS !== undefined ? "PROCTOR_HEAVY_SLOTS" : "PROCTOR_SLOTS";
-  return parseSlotValue(raw, name, { min: 2, max: 4 });
-}
-
-/**
- * How many end-to-end runs may go at once, inside the heavy lane's own cap
- * (`PROCTOR_E2E_SLOTS`: a whole number, default 1; `off` or `0` for no limit of their own).
- * Each run starts its own servers and browsers, and two side by side take about twice as long.
- */
-export function e2eSlotsOf(env: NodeJS.ProcessEnv = process.env): number {
-  return parseSlotValue(env.PROCTOR_E2E_SLOTS ?? "1", "PROCTOR_E2E_SLOTS", { min: 1, max: 1 })?.max ?? 0;
+  const config = configOf(env);
+  if (lane === "heavy") return policyOf(config.PROCTOR_HEAVY_SLOTS ?? config.PROCTOR_SLOTS, { min: 2, max: 4 });
+  return policyOf(config.PROCTOR_FAST_SLOTS ?? (config.PROCTOR_SLOTS === 0 ? 0 : "auto"), { min: 2, max: 6 });
 }
 
 /** The cap right now, driven by real XNU `pressureTier` and load average. */

@@ -4,6 +4,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+import * as v from "valibot";
+
 import {
   casEligible,
   clearVerdicts,
@@ -11,8 +13,8 @@ import {
   envForKey,
   readVerdict,
   tierOf,
+  VerdictKey,
   verdictStats,
-  verifyEveryOf,
   writeVerdict,
 } from "../src/cas.ts";
 import { gitPlace } from "../src/runs.ts";
@@ -174,16 +176,12 @@ test("computeCasKey follows the checked-out commit, so same-commit worktrees sti
   expect(await keyIn(wt)).not.toBe(shared);
 });
 
-test("verifyEveryOf defaults to 1 in 10 and rejects nonsense", () => {
-  expect(verifyEveryOf({})).toBe(10);
-  expect(verifyEveryOf({ PROCTOR_CAS_VERIFY: "0" })).toBe(0);
-  expect(() => verifyEveryOf({ PROCTOR_CAS_VERIFY: "often" })).toThrow();
-});
-
 test("writeVerdict / readVerdict / verdictStats / clearVerdicts round-trip passing runs only", () => {
   const dir = path.join(home, "verdicts");
+  const failKey = v.parse(VerdictKey, "f".repeat(32));
+  const passKey = v.parse(VerdictKey, "a".repeat(32));
   expect(
-    writeVerdict(dir, "failkey", {
+    writeVerdict(dir, failKey, {
       cmd: "bun test",
       repo: "demo",
       tier: "inner",
@@ -193,10 +191,10 @@ test("writeVerdict / readVerdict / verdictStats / clearVerdicts round-trip passi
       stderr: Buffer.alloc(0),
     }),
   ).toBe(false);
-  expect(readVerdict(dir, "failkey")).toBeUndefined();
+  expect(readVerdict(dir, failKey)).toBeUndefined();
 
   expect(
-    writeVerdict(dir, "passkey", {
+    writeVerdict(dir, passKey, {
       cmd: "bun test",
       repo: "demo",
       tier: "inner",
@@ -206,7 +204,7 @@ test("writeVerdict / readVerdict / verdictStats / clearVerdicts round-trip passi
       stderr: Buffer.from("warn\n"),
     }),
   ).toBe(true);
-  const hit = readVerdict(dir, "passkey");
+  const hit = readVerdict(dir, passKey);
   expect(hit?.ms).toBe(123);
   expect(hit?.stdout.toString("utf8")).toBe("all green\n");
   expect(hit?.stderr.toString("utf8")).toBe("warn\n");

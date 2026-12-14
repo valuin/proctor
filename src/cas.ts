@@ -2,7 +2,7 @@
 // working tree, with a sampled rerun of hits to measure how often a replay is wrong.
 //
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, type Hash } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
@@ -19,24 +19,17 @@ import { promisify } from "node:util";
 
 import * as v from "valibot";
 
+import { type CasMode, configOf, GateTier } from "./config.ts";
 import { decode, writeAtomic } from "./store.ts";
 import type { GitPlace } from "./runs.ts";
 
-export type CasMode = "on" | "off" | "shadow" | "force";
-export type GateTier = "inner" | "gate";
-
-export interface CasVerdict {
-  v?: number;
-  key?: string;
-  cmd: string;
-  repo: string | undefined;
-  tier: GateTier;
-  exit: number;
-  ms: number;
-  at?: string;
-  stdout: Buffer;
-  stderr: Buffer;
-}
+/**
+ * A verdict's name: 32 hex digits of a SHA-256 over everything that decides a pass. Only
+ * `verdictKeyOf` makes one, so a key read from anywhere else is parsed before it names a file.
+ */
+export const VerdictKey = v.pipe(v.string(), v.regex(/^[0-9a-f]{32}$/), v.brand("VerdictKey"));
+export type VerdictKey = v.InferOutput<typeof VerdictKey>;
+export const verdictKeyOf = (hash: Hash): VerdictKey => v.parse(VerdictKey, hash.digest("hex").slice(0, 32));
 
 const execFileAsync = promisify(execFile);
 
@@ -63,20 +56,16 @@ const CAS_ELIGIBLE_SCRIPTS = new Set(["check", "lint", "typecheck", "format", "t
 const versionCache = new Map<string, string>();
 
 export function verdictsDir(env: NodeJS.ProcessEnv = process.env): string {
-  if (env.PROCTOR_CAS_DIR) return env.PROCTOR_CAS_DIR;
+  const { PROCTOR_CAS_DIR, PROCTOR_HOME } = configOf(env);
+  if (PROCTOR_CAS_DIR) return PROCTOR_CAS_DIR;
   // Isolate tests and custom PROCTOR_HOME setups from the user's global cache.
-  if (env.PROCTOR_HOME) return path.join(env.PROCTOR_HOME, "verdicts");
+  if (PROCTOR_HOME) return path.join(PROCTOR_HOME, "verdicts");
   return path.join(env.XDG_CACHE_HOME || path.join(homedir(), ".cache"), "proctor", "verdicts");
 }
 
-export function casModeOf(env: NodeJS.ProcessEnv = process.env): CasMode {
-  const mode = env.PROCTOR_CAS ?? "on";
-  if (mode === "on" || mode === "off" || mode === "shadow" || mode === "force") return mode;
-  throw new Error(`PROCTOR_CAS must be on, off, shadow or force, not ${mode}`);
-}
-
 export function tierOf(argv: string[], env: NodeJS.ProcessEnv = process.env): GateTier {
-  if (env.PROCTOR_TIER === "inner" || env.PROCTOR_TIER === "gate") return env.PROCTOR_TIER;
+  const set = configOf(env).PROCTOR_TIER;
+  if (set) return set;
   const bin = path.basename(argv[0] ?? "");
   const sub = argv[1] ?? "";
   const arg2 = argv[2] ?? "";
@@ -116,7 +105,7 @@ function isEligiblePackageScript(scriptArg: string, mode: CasMode): boolean {
 }
 
 export function casEligible(argv: string[], env: NodeJS.ProcessEnv = process.env): boolean {
-  const mode = casModeOf(env);
+  const mode = configOf(env).PROCTOR_CAS;
   if (mode === "off") return false;
   if (argv.some((a) => a === "--watch" || a === "--hot" || a === "--help" || a === "-h" || a === "--version")) {
     return false;
@@ -366,7 +355,7 @@ export async function computeCasKey({
   env?: NodeJS.ProcessEnv;
   /** For a remote run, the line its program printed for `--runtime`, keyed in place of this machine's runtime. */
   remote?: string;
-}): Promise<string | undefined> {
+}): Promise<VerdictKey | undefined> {
   if (!place?.worktree) return undefined;
   // Real paths, so a cwd reached through a symlink (macOS /var -> /private/var)
   // gives the same relative cwd as git's own toplevel.
@@ -406,20 +395,7 @@ export async function computeCasKey({
   h.update(`head:${head}\n`);
   h.update(`ignored:${ignoredHash}\n`);
   h.update(`env:${createHash("sha256").update(envForKey(env)).digest("hex")}\n`);
-  return h.digest("hex").slice(0, 32);
-}
-
-/**
- * Rerun one cache hit in every N instead of replaying it, and log whether the
- * real run agreed (`PROCTOR_CAS_VERIFY`, default 10; 0 never reruns).
- */
-export function verifyEveryOf(env: NodeJS.ProcessEnv = process.env): number {
-  const raw = env.PROCTOR_CAS_VERIFY ?? "10";
-  const every = Number(raw);
-  if (!Number.isInteger(every) || every < 0) {
-    throw new Error(`PROCTOR_CAS_VERIFY must be a whole number (0 turns sampling off), not ${raw}`);
-  }
-  return every;
+  return verdictKeyOf(h);
 }
 
 /**
@@ -429,27 +405,32 @@ export function verifyEveryOf(env: NodeJS.ProcessEnv = process.env): number {
  */
 const VerdictHeader = v.object({
   v: v.literal(2),
-  key: v.string(),
+  key: VerdictKey,
   cmd: v.string(),
   repo: v.optional(v.string()),
-  tier: v.picklist(["inner", "gate"]),
+  tier: GateTier,
   exit: v.literal(0),
   ms: v.number(),
   at: v.string(),
   stdoutBytes: v.pipe(v.number(), v.safeInteger(), v.minValue(0)),
   stderrBytes: v.pipe(v.number(), v.safeInteger(), v.minValue(0)),
 });
-const verdictFile = (dir: string, key: string) => path.join(dir, `${key}.verdict`);
+type VerdictHeader = v.InferOutput<typeof VerdictHeader>;
+
+/** A saved pass as it replays: its header's facts and the bytes the run printed. */
+export type CasVerdict = Omit<VerdictHeader, "stdoutBytes" | "stderrBytes"> & { stdout: Buffer; stderr: Buffer };
+
+const verdictFile = (dir: string, key: VerdictKey) => path.join(dir, `${key}.verdict`);
 
 /** Removes a saved verdict, after a rerun showed its key no longer means a pass. */
-export function dropVerdict(dir: string, key: string): void {
+export function dropVerdict(dir: string, key: VerdictKey): void {
   rmSync(verdictFile(dir, key), { force: true });
 }
 
 /** The lease (lease.js) on running a missed key, so identical concurrent runs execute once. */
-export const runClaimFile = (dir: string, key: string): string => path.join(dir, `${key}.running`);
+export const runClaimFile = (dir: string, key: VerdictKey): string => path.join(dir, `${key}.running`);
 
-export function readVerdict(dir: string, key: string): CasVerdict | undefined {
+export function readVerdict(dir: string, key: VerdictKey): CasVerdict | undefined {
   let bytes: Buffer;
   try {
     bytes = readFileSync(verdictFile(dir, key));
@@ -459,16 +440,20 @@ export function readVerdict(dir: string, key: string): CasVerdict | undefined {
   const end = bytes.indexOf(10);
   const header = end < 0 ? undefined : decode(VerdictHeader, bytes.subarray(0, end).toString("utf8"));
   if (!header || header.key !== key || end + 1 + header.stdoutBytes + header.stderrBytes !== bytes.length) return undefined;
-  const stdout = bytes.subarray(end + 1, end + 1 + header.stdoutBytes);
-  return { ...header, repo: header.repo, stdout, stderr: bytes.subarray(end + 1 + header.stdoutBytes) };
+  const { stdoutBytes, stderrBytes: _, ...facts } = header;
+  return { ...facts, stdout: bytes.subarray(end + 1, end + 1 + stdoutBytes), stderr: bytes.subarray(end + 1 + stdoutBytes) };
 }
 
-export function writeVerdict(dir: string, key: string, verdict: CasVerdict): boolean {
+export function writeVerdict(
+  dir: string,
+  key: VerdictKey,
+  verdict: Pick<CasVerdict, "cmd" | "repo" | "tier" | "ms" | "stdout" | "stderr"> & { exit: number; at?: string },
+): boolean {
   if (verdict.exit !== 0) return false;
   if (verdict.stdout.length > MAX_VERDICT_STREAM_BYTES || verdict.stderr.length > MAX_VERDICT_STREAM_BYTES) {
     return false;
   }
-  const header: v.InferOutput<typeof VerdictHeader> = {
+  const header: VerdictHeader = {
     v: 2,
     key,
     cmd: verdict.cmd,

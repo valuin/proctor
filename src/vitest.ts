@@ -13,10 +13,10 @@ import { promisify } from "node:util";
 import * as v from "valibot";
 
 import { forwardedAfter, readPackage, testScriptOf, toPosix, type WorkspacePackageInfo, workspacePackages, workspaceScriptOf } from "./command.ts";
-import { envForKey, ignoredInputsHash } from "./cas.ts";
+import { envForKey, ignoredInputsHash, type VerdictKey, verdictKeyOf } from "./cas.ts";
 import { readJson, writeAtomic } from "./store.ts";
 
-import type { GateTier } from "./cas.ts";
+import type { GateTier } from "./config.ts";
 
 export type ExpandedVitest = {
   binPrefix: string[];
@@ -599,7 +599,7 @@ export async function computeVitestPackageKey({
   env: NodeJS.ProcessEnv;
   vitestVersion: string;
   workspaceCtx?: VitestWorkspaceContext;
-}): Promise<string | undefined> {
+}): Promise<VerdictKey | undefined> {
   const realWorktree = realpathSync(worktree);
   const realCwd = realpathSync(cwd);
   const relCwd = toPosix(path.relative(realWorktree, realCwd)) || ".";
@@ -711,7 +711,7 @@ export async function computeVitestPackageKey({
     return undefined;
   }
 
-  return h.digest("hex").slice(0, 32);
+  return verdictKeyOf(h);
 }
 
 export async function computeVitestSelection({

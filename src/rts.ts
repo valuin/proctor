@@ -23,7 +23,8 @@ import { promisify } from "node:util";
 import * as v from "valibot";
 
 import type { TestRunner } from "./bun-test.ts";
-import { casModeOf, computeCasKey, envForKey, type GateTier } from "./cas.ts";
+import { computeCasKey, envForKey, VerdictKey, verdictKeyOf } from "./cas.ts";
+import { configOf, type GateTier } from "./config.ts";
 import type { GitPlace } from "./runs.ts";
 import { readJson, updateJson, writeAtomic } from "./store.ts";
 
@@ -40,7 +41,7 @@ export type FileTrace = v.InferOutput<typeof FileTrace>;
 
 const FileVerdict = v.object({
   v: v.literal(1),
-  key: v.string(),
+  key: VerdictKey,
   file: v.string(),
   repo: v.optional(v.string()),
   exit: v.literal(0),
@@ -69,11 +70,10 @@ const versionCache = new Map<string, string>();
 
 const shortHash = (s: string): string => createHash("sha256").update(s).digest("hex").slice(0, 24);
 
-export function rtsModeOf(env: NodeJS.ProcessEnv = process.env): "on" | "off" {
-  if (env.PROCTOR_RTS === "off" || env.PROCTOR_RTS === "0") return "off";
-  const casMode = casModeOf(env);
-  if (casMode === "off") return "off";
-  return "on";
+/** Per-file test selection runs unless `PROCTOR_RTS` or the pass cache is off. */
+export function rtsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const config = configOf(env);
+  return config.PROCTOR_RTS && config.PROCTOR_CAS !== "off";
 }
 
 /**
@@ -287,7 +287,7 @@ export function computeTraceVerdictKey({
   baseContextHash: string;
   trace: FileTrace;
   hasher: FileHasher;
-}): string | undefined {
+}): VerdictKey | undefined {
   if (trace.untraceable) return undefined;
   const h = createHash("sha256");
   h.update("proctor-rts-verdict:v1\n");
@@ -307,19 +307,19 @@ export function computeTraceVerdictKey({
     if (!digest) return undefined;
     h.update(`d:${rel}:${digest}\n`);
   }
-  return h.digest("hex").slice(0, 32);
+  return verdictKeyOf(h);
 }
 
 function tracePath(casDir: string, repoId: string, relFile: string): string {
   return path.join(casDir, "rts-traces", shortHash(repoId), `${shortHash(relFile)}.json`);
 }
 
-function verdictPath(casDir: string, verdictKey: string): string {
+function verdictPath(casDir: string, verdictKey: VerdictKey): string {
   return path.join(casDir, "rts-verdicts", `${verdictKey}.json`);
 }
 
 /** The lease (lease.js) on running one test file, so worktrees share the work of a missed file. */
-export function fileClaimFile(casDir: string, verdictKey: string): string {
+export function fileClaimFile(casDir: string, verdictKey: VerdictKey): string {
   return path.join(casDir, "rts-claims", `${verdictKey}.running`);
 }
 
@@ -337,13 +337,13 @@ export function writeFileTrace(casDir: string, repoId: string, trace: FileTrace)
   }
 }
 
-export function readFileVerdict(casDir: string, verdictKey: string): FileVerdict | undefined {
+export function readFileVerdict(casDir: string, verdictKey: VerdictKey): FileVerdict | undefined {
   return readJson(verdictPath(casDir, verdictKey), FileVerdict);
 }
 
 export function writeFileVerdict(
   casDir: string,
-  verdictKey: string,
+  verdictKey: VerdictKey,
   verdict: Omit<FileVerdict, "v" | "key" | "at"> & { at?: string },
 ): boolean {
   if (verdict.exit !== 0) return false;
@@ -355,7 +355,7 @@ export function writeFileVerdict(
   }
 }
 
-export function dropFileVerdict(casDir: string, verdictKey: string): void {
+export function dropFileVerdict(casDir: string, verdictKey: VerdictKey): void {
   rmSync(verdictPath(casDir, verdictKey), { force: true });
 }
 
@@ -443,13 +443,13 @@ export function makeWholeTreeKeyFactory({
   place: GitPlace;
   tier: GateTier;
   env: NodeJS.ProcessEnv;
-}): (relFile: string) => Promise<string | undefined> {
-  let pending: Promise<string | undefined> | undefined;
+}): (relFile: string) => Promise<VerdictKey | undefined> {
+  let pending: Promise<VerdictKey | undefined> | undefined;
   return async (relFile) => {
     if (!pending) pending = computeCasKey({ argv, cwd, place, tier, env });
     const base = await pending;
     if (!base) return undefined;
-    return createHash("sha256").update(`proctor-rts-untraceable:v1\n${base}\n${relFile}`).digest("hex").slice(0, 32);
+    return verdictKeyOf(createHash("sha256").update(`proctor-rts-untraceable:v1\n${base}\n${relFile}`));
   };
 }
 

@@ -6,10 +6,11 @@ import path from "node:path";
 
 import * as v from "valibot";
 
+import { Lane } from "./config.ts";
 import { readJson } from "./store.ts";
 
 /** A field of the wrong shape reads as absent, as package managers treat it. */
-const lenient = <T extends v.GenericSchema>(schema: T) => v.fallback(v.optional(schema), undefined);
+export const lenient = <T extends v.GenericSchema>(schema: T) => v.fallback(v.optional(schema), undefined);
 const PackageJson = v.looseObject({
   name: v.optional(v.unknown()),
   scripts: lenient(v.record(v.string(), v.unknown())),
@@ -23,7 +24,7 @@ const PackageJson = v.looseObject({
     v.looseObject({
       testRunner: lenient(v.looseObject({ command: v.optional(v.unknown()), inputs: v.optional(v.unknown()) })),
       /** A lane per script name, which wins over the name and the run history. */
-      lanes: lenient(v.record(v.string(), v.unknown())),
+      lanes: lenient(v.record(v.string(), lenient(Lane))),
       /** Services kept running between runs and stopped once idle (see warm.ts). */
       warm: lenient(v.record(v.string(), v.unknown())),
     }),
