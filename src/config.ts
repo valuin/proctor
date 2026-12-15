@@ -97,6 +97,8 @@ const Env = v.object({
   /** Narrows the remote lane to these repositories; unset, every repository can use it. */
   PROCTOR_REMOTE_REPOS: v.optional(CommaList),
   PROCTOR_REMOTE_FORCE: v.optional(Switch, "off"),
+  PROCTOR_REMOTE_E2E: v.optional(CommaList),
+  PROCTOR_REMOTE_IDLE: v.optional(v.string()),
   PROCTOR_REMOTE_CORES: v.optional(WholeNumber),
   PROCTOR_REMOTE_HOST: v.optional(v.string()),
   PROCTOR_REMOTE_SSH: v.optional(v.string(), "ssh"),

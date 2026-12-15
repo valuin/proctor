@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { remoteReasonOf } from "../src/remote.ts";
+import { remoteIsIdle, remoteReasonOf } from "../src/remote.ts";
 
 const cli = path.join(import.meta.dir, "..", "src", "proctor.js");
 
@@ -80,6 +80,46 @@ describe("remoteReasonOf", () => {
     expect(asked(on, "other")).toBeUndefined();
     expect(asked({ PROCTOR_REMOTE_REPOS: "api" })).toBeUndefined();
     expect(remoteReasonOf({ repo: "api", lane: "fast", heavyRoot: heavyRoot(), cap: () => 4, env: { ...on, PROCTOR_REMOTE_FORCE: "1" } })).toBeUndefined();
+  });
+
+  test("PROCTOR_REMOTE_E2E sends e2e runs of the repos it names, in any lane and with slots free", () => {
+    const e2e = (env: NodeJS.ProcessEnv, repo = "api", lane: "fast" | "heavy" = "fast") =>
+      remoteReasonOf({ repo, lane, e2e: true, heavyRoot: heavyRoot(), cap: () => 4, env });
+    expect(e2e(on)).toBeUndefined();
+    expect(e2e({ ...on, PROCTOR_REMOTE_E2E: "api" })).toBe("e2e");
+    expect(e2e({ ...on, PROCTOR_REMOTE_E2E: "web" })).toBeUndefined();
+    expect(e2e({ ...on, PROCTOR_REMOTE_E2E: "all" }, "web", "heavy")).toBe("e2e");
+    // PROCTOR_REMOTE_REPOS still bounds it.
+    expect(e2e({ ...on, PROCTOR_REMOTE_E2E: "all" }, "other")).toBeUndefined();
+    // A run that isn't e2e is untouched.
+    expect(remoteReasonOf({ repo: "api", lane: "heavy", heavyRoot: heavyRoot(), cap: () => 4, env: { ...on, PROCTOR_REMOTE_E2E: "api" } })).toBeUndefined();
+  });
+
+  test("an idle host takes a heavy job that would run here, but not an e2e run it isn't named for", () => {
+    const idle = (opts: { e2e?: boolean; brief?: boolean; lane?: "fast" | "heavy"; env?: NodeJS.ProcessEnv }, isIdle = true) =>
+      remoteReasonOf({ repo: "api", lane: opts.lane ?? "heavy", e2e: opts.e2e, brief: opts.brief, heavyRoot: heavyRoot(), cap: () => 4, idle: () => isIdle, env: opts.env ?? on });
+    expect(idle({})).toBe("idle");
+    expect(idle({}, false)).toBeUndefined();
+    expect(idle({ lane: "fast" })).toBeUndefined();
+    expect(idle({ brief: true })).toBeUndefined();
+    expect(idle({ e2e: true })).toBeUndefined();
+    expect(idle({ e2e: true, env: { ...on, PROCTOR_REMOTE_E2E: "api" } })).toBe("e2e");
+  });
+
+  test("asks the idle check only when nothing else decided", () => {
+    holdSlot();
+    let asked = 0;
+    const r = remoteReasonOf({ repo: "api", lane: "heavy", heavyRoot: heavyRoot(), cap: () => 1, idle: () => (asked++, true), env: on });
+    expect(r).toBe("full");
+    expect(asked).toBe(0);
+  });
+});
+
+describe("remoteIsIdle", () => {
+  test("is the command's exit status, and false when unset", () => {
+    expect(remoteIsIdle(undefined)).toBe(false);
+    expect(remoteIsIdle("true")).toBe(true);
+    expect(remoteIsIdle("exit 1")).toBe(false);
   });
 });
 
