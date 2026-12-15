@@ -15,8 +15,11 @@
 // so a run costs one round trip on top of the job. One job at a time runs in each remote worktree,
 // and only so many at once on the host: a job past that waits there for a slot.
 //
-// The job reads no input: its stdin carries the objects. Exits with the command's exit code, or 75
-// when the job never started there: the host did not answer, or the upload took too long.
+// The job reads no input: its stdin carries the objects, then a line every few seconds while this
+// end is alive. When that input ends, or goes quiet for 30s, the remote stops the job and
+// everything it started, so a dropped connection leaves nothing running there to hold the worktree.
+// Exits with the command's exit code, or 75 when the job never started there: the host did not
+// answer, or the upload took too long.
 // With --runtime it syncs nothing and prints one line naming the host, its OS and <bin>'s
 // version there, which proctor keys the run's cached pass on.
 //
@@ -45,6 +48,9 @@ import { readJson, writeAtomic } from "./store.ts";
 const execFileAsync = promisify(execFile);
 const HISTORY_DEPTH = 30;
 const HEADER = "PROCTOR-LINK ";
+/** Once the job runs, this end writes a line this often; the remote stops a job whose lines stop for QUIET_S. */
+const BEAT_MS = 5000;
+const QUIET_S = 30;
 
 /** What the remote confirmed it holds after the last run. */
 export type Synced = { tree: string; sha: string };
@@ -134,7 +140,9 @@ export async function pushedBase(worktree: string): Promise<{ sha: string; url: 
  * It reads the pack from stdin, checks `tree` out, moves HEAD to `sha`, runs `bun install` when
  * bun.lock or a package.json changed, prints `PROCTOR-LINK ok` and runs `argv` from `cwd`. With
  * `slots` a number or `auto` (a quarter of the host's cores), it first waits for one of that many
- * host-wide slots, printing `PROCTOR-LINK wait` each second.
+ * host-wide slots, printing `PROCTOR-LINK wait` each second. While another job holds this
+ * worktree it prints `PROCTOR-LINK held` each second. The job runs in the background, watched: the
+ * end of stdin, or no line on it for QUIET_S seconds, stops the job and every process under it.
  * It prints `PROCTOR-LINK resync` and exits 96 when it lacks the tree `base` the pack builds on.
  * With `fetch`, it first fetches that commit from `url` (history cut at 30 commits) unless it has
  * it, and prints `PROCTOR-LINK nofetch` and exits 95 when that fails. It prints `PROCTOR-LINK recv`
@@ -167,6 +175,8 @@ export function remoteCommand({
 }): string {
   const script = `
 base=$1 tree=$2 sha=$3 mode=$4 shallow=$5 slots=$6 cwd=$7 fetch=$8 url=$9; shift 9
+exec 9>.proctor-lock
+until flock -n 9; do echo "${HEADER}held" || exit 98; sleep 1; done
 [ -d .git ] || { git init -q . && echo ".proctor-*" >>.git/info/exclude; } || exit 97
 if [ "$base" != - ] && ! git cat-file -e "$base^{tree}" 2>/dev/null; then echo "${HEADER}resync"; exit 96; fi
 # Pushed history comes from origin on this machine's own link; stdin stays for the pack.
@@ -210,10 +220,28 @@ if [ "$slots" != off ]; then
   do echo "${HEADER}wait" || exit 98; sleep 1; done
 fi
 echo "${HEADER}ok"
-cd "$cwd" && exec "$@" </dev/null
+beat=$PWD/.git/proctor-beat
+cd "$cwd" || exit 1
+# Nothing on the host ends a job whose connection dropped, so stdin is watched instead. The job
+# and the watchers don't hold the worktree lock or the slot: what they leave behind can't block the next job.
+exec 3<&0
+"$@" </dev/null 3<&- 8>&- 9>&- & job=$!
+stop() {
+  pids=$(ps -A -o pid= -o ppid= | awk -v root=$job '{ up[$1] = $2 } END { for (p in up) { q = p; while (q in up && q != root) q = up[q]; if (q == root) print p } }')
+  kill -TERM $pids 2>/dev/null
+  (sleep 5; kill -KILL $pids 2>/dev/null) &
+}
+echo 0 >"$beat"
+{ n=0; while read -r _; do n=$((n + 1)); echo $n >"$beat"; done; stop; } <&3 3<&- >/dev/null 2>&1 8>&- 9>&- &
+reader=$!
+{ last=; while sleep ${QUIET_S}; now=$(cat "$beat"); [ "$now" != "$last" ]; do last=$now; done; stop; } </dev/null 3<&- >/dev/null 2>&1 8>&- 9>&- &
+quiet=$!
+wait $job; code=$?
+kill $reader $quiet 2>/dev/null
+exit $code
 `;
   const args = [base ?? "-", tree, sha || "-", mode, tails.join(" ") || "-", slots, cwd || ".", fetch || "-", url || "-", ...argv];
-  return `mkdir -p ${shq(dir)} && cd ${shq(dir)} && exec flock .proctor-lock sh -c ${shq(script)} proctor-link ${args.map(shq).join(" ")}`;
+  return `mkdir -p ${shq(dir)} && cd ${shq(dir)} && exec sh -c ${shq(script)} proctor-link ${args.map(shq).join(" ")}`;
 }
 
 const runtimeCommand = (label: string, bin: string) =>
@@ -305,17 +333,18 @@ function runOnce({
   children.add(child);
   child.stdin.on("error", () => {});
   let pack: ChildProcess | undefined;
+  // stdin stays open until ssh exits: once the job runs, its end tells the remote this side is gone.
   let sent = plan.mode === "none";
-  if (sent) {
-    child.stdin.end();
-  } else {
+  if (!sent) {
     pack = spawn("git", ["pack-objects", "--revs", "--thin", "--stdout", "-q"], { cwd: worktree, stdio: ["pipe", "pipe", "inherit"] });
     children.add(pack);
     pack.stdin?.end(plan.revs);
     pack.stdout?.on("end", () => (sent = true));
-    pack.stdout?.pipe(child.stdin);
+    pack.stdout?.pipe(child.stdin, { end: false });
     pack.on("close", () => children.delete(pack!));
   }
+  let started: number | undefined;
+  let beat: ReturnType<typeof setInterval> | undefined;
 
   let again: "resync" | "nofetch" | "slow" | undefined;
   let waiting = false;
@@ -343,8 +372,11 @@ function runOnce({
         head = head.subarray(end + 1);
         continue;
       }
-      if (line === `${HEADER}wait`) {
-        if (!waiting) process.stderr.write(`[proctor remote] waiting for a slot on ${host}\n`);
+      if (line === `${HEADER}wait` || line === `${HEADER}held`) {
+        if (!waiting) {
+          const what = line === `${HEADER}wait` ? "a slot" : "the job before this one in the same worktree";
+          process.stderr.write(`[proctor remote] waiting for ${what} on ${host}\n`);
+        }
         waiting = true;
         head = head.subarray(end + 1);
         continue;
@@ -353,7 +385,11 @@ function runOnce({
       head = undefined;
       if (line === `${HEADER}resync`) again = "resync";
       else if (line === `${HEADER}nofetch`) again = "nofetch";
-      else if (line === `${HEADER}ok`) onSynced();
+      else if (line === `${HEADER}ok`) {
+        started = Date.now();
+        beat = setInterval(() => child.stdin.write("\n"), BEAT_MS);
+        onSynced();
+      }
       if (rest.length > 0) process.stdout.write(rest);
       return;
     }
@@ -361,17 +397,28 @@ function runOnce({
   return new Promise<Awaited<ReturnType<typeof runOnce>>>((resolve) => {
     child.on("error", (error) => {
       clearTimeout(deadline);
+      clearInterval(beat);
       process.stderr.write(`proctor remote: ${ssh[0]}: ${error.message}\n`);
       resolve({ again: undefined, code: 255, signal: null });
     });
     child.on("close", (code, signal) => {
       clearTimeout(deadline);
+      clearInterval(beat);
+      child.stdin.destroy();
       children.delete(child);
       if (head?.length) process.stdout.write(head);
       if (again) resolve({ again });
       // ssh itself exits 255, and nothing came back: the connection is gone, not the job.
       else if (code === 255 && head !== undefined && !waiting) resolve({ again: "lost" });
-      else resolve({ again: undefined, code: code ?? 1, signal });
+      else {
+        if (code === 255 && started !== undefined) {
+          const s = Math.round((Date.now() - started) / 1000);
+          process.stderr.write(
+            `proctor remote: ssh exited 255 ${s}s into the job: the connection to ${host} dropped (${host} stops the job within ${QUIET_S}s), or the job itself exited 255\n`,
+          );
+        }
+        resolve({ again: undefined, code: code ?? 1, signal });
+      }
     });
   });
 }
