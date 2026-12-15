@@ -32,7 +32,8 @@ export type WorkspaceTestTarget = {
   expanded: ExpandedBunTest;
 };
 
-const TEST_FILE_RE = /(^|\/)(?:[^/]+\.(?:test|spec)|[^/]+_(?:test|spec)|(?:test|spec))\.(?:[cm]?[jt]sx?)$/;
+// bun test's own rule: a bare test.ts or spec.ts is not a test file.
+const TEST_FILE_RE = /[^/]+[._](?:test|spec)\.(?:[cm]?[jt]sx?)$/;
 const SKIP_DIRS = new Set([
   ".git",
   "node_modules",

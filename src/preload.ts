@@ -73,7 +73,10 @@ if (traceDir && worktreeEnv) {
     path.join(home, "Library", "Caches"),
     ...(proctorHome ? [proctorHome] : []),
     safeRealpath(traceDir),
-  ].map((p) => (p.endsWith(path.sep) ? p : `${p}${path.sep}`));
+  ]
+    // Reads are classified by real path, so /etc must also match as /private/etc on macOS.
+    .flatMap((p) => [p, safeRealpath(p)])
+    .map((p) => (p.endsWith(path.sep) ? p : `${p}${path.sep}`));
 
   function safeRealpath(p: string): string {
     try {
@@ -153,10 +156,22 @@ if (traceDir && worktreeEnv) {
   const files = new Set<string>();
   const missing = new Set<string>();
   const dirs = new Set<string>();
+  const absent = new Set<string>();
   let untraceable: string | null = null;
 
   function markUntraceable(reason: string) {
     if (!untraceable) untraceable = reason;
+  }
+
+  /**
+   * A path outside the worktree that does not exist, such as a walk up from a temp dir looking
+   * for `.git` or a made-up fixture path, keys on staying absent. One that exists out there
+   * can change without the worktree changing, so it makes the file untraceable.
+   */
+  function recordOutside(abs: string, reason: string) {
+    if (isAllowedExternal(abs) || absent.has(abs)) return;
+    if (origStatSync(abs, { throwIfNoEntry: false })) markUntraceable(`${reason}:${abs}`);
+    else absent.add(abs);
   }
 
   function recordRead(p: unknown) {
@@ -169,7 +184,7 @@ if (traceDir && worktreeEnv) {
       return;
     }
     if (c.kind === "out") {
-      if (!isAllowedExternal(c.abs)) markUntraceable(`external-read:${c.abs}`);
+      recordOutside(c.abs, "external-read");
       seenReads.add(abs);
       return;
     }
@@ -197,7 +212,7 @@ if (traceDir && worktreeEnv) {
     const c = classify(abs);
     if (c.kind === "nm") return;
     if (c.kind === "out") {
-      if (!isAllowedExternal(c.abs)) markUntraceable(`external-dir:${c.abs}`);
+      recordOutside(c.abs, "external-dir");
       return;
     }
     dirs.add(c.rel);
@@ -216,14 +231,20 @@ if (traceDir && worktreeEnv) {
   }
 
   type Hook = (arg: unknown) => void;
-  /** `fn` with `hooks[i]` called on its i-th argument before each call. */
-  const wrap = <F extends Function>(fn: F, hooks: Hook[]): F =>
-    typeof fn === "function"
-      ? (function (this: unknown, ...args: unknown[]) {
-          for (let i = 0; i < hooks.length; i++) hooks[i]!(args[i]);
-          return fn.apply(this, args);
-        } as unknown as F)
-      : fn;
+  /**
+   * `fn` with `hooks[i]` called on its i-th argument before each call. It keeps `fn`'s own
+   * properties, such as `realpathSync.native`, and hooks `.native` the same way.
+   */
+  const wrap = <F extends Function>(fn: F, hooks: Hook[]): F => {
+    if (typeof fn !== "function") return fn;
+    const wrapped = Object.assign(function (this: unknown, ...args: unknown[]) {
+      for (let i = 0; i < hooks.length; i++) hooks[i]!(args[i]);
+      return fn.apply(this, args);
+    }, fn);
+    const native = (fn as { native?: unknown }).native;
+    if (typeof native === "function") Object.assign(wrapped, { native: wrap(native, hooks) });
+    return wrapped as unknown as F;
+  };
   const wrapAll = <M extends object>(mod: M, table: Record<string, Hook[]>): M & { default?: unknown } => {
     const out = { ...mod } as Record<string, unknown>;
     for (const [name, hooks] of Object.entries(table)) out[name] = wrap(out[name] as Function, hooks);
@@ -359,6 +380,7 @@ if (traceDir && worktreeEnv) {
       file: mainClass.rel,
       files: [...files].sort(),
       missing: [...missing].sort(),
+      absent: [...absent].sort(),
       dirs: [...dirs].sort(),
       untraceable,
     };

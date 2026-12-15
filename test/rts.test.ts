@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 
 import {
@@ -211,6 +211,36 @@ test("Ekstazi RTS caches per-file read sets, catches Bun.file/readdir/negative-l
   expect(res.status).toBe(0);
   logs = readLogs();
   expect(logs.at(-1).rts.hit).toBeGreaterThanOrEqual(2);
+}, 30_000);
+
+test("a lookup of an absent path outside the worktree stays cacheable and reruns once the path appears", () => {
+  // Outside the worktree and outside the temp and system dirs the tracer allows.
+  const probe = path.join(homedir(), `.proctor-absent-probe-${process.pid}-${Date.now()}`);
+  writeFileSync(
+    path.join(repo, "src", "d.test.ts"),
+    `import { expect, test } from "bun:test";
+import { existsSync, realpathSync } from "node:fs";
+test("probe stays absent", () => { expect(existsSync(${JSON.stringify(probe)})).toBe(false); });
+// The tracer's fs wrapper keeps realpathSync.native.
+test("realpathSync.native works", () => { expect(realpathSync.native(import.meta.dir)).toBeTruthy(); });
+`,
+  );
+  git(repo, "add", ".");
+  git(repo, "commit", "-q", "-m", "probe");
+  try {
+    expect(proctor(repo, ["run", "test"]).status).toBe(0);
+
+    // An unrelated edit: d stays cached, where a whole-tree fallback would rerun it.
+    writeFileSync(path.join(repo, "docs.md"), "# edited\n");
+    expect(proctor(repo, ["run", "test"]).status).toBe(0);
+    expect(readLogs().at(-1).rts).toMatchObject({ total: 4, hit: 3, ran: 1 });
+
+    // The path appears: d reruns and fails.
+    writeFileSync(probe, "1\n");
+    expect(proctor(repo, ["run", "test"]).status).not.toBe(0);
+  } finally {
+    rmSync(probe, { force: true });
+  }
 }, 30_000);
 
 test("partial-pass preservation caches passing files even when another file fails", () => {

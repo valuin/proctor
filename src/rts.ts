@@ -34,6 +34,8 @@ export const FileTrace = v.object({
   file: v.string(),
   files: v.array(v.string()),
   missing: v.array(v.string()),
+  /** Absolute paths outside the worktree that the file looked up and found absent. */
+  absent: v.array(v.string()),
   dirs: v.array(v.string()),
   untraceable: v.nullable(v.string()),
 });
@@ -301,6 +303,10 @@ export function computeTraceVerdictKey({
   for (const rel of trace.missing) {
     if (hasher.exists(rel)) return undefined;
     h.update(`m:${rel}\n`);
+  }
+  for (const abs of trace.absent) {
+    if (existsSync(abs)) return undefined;
+    h.update(`x:${abs}\n`);
   }
   for (const rel of trace.dirs) {
     const digest = hasher.hashDir(rel);
