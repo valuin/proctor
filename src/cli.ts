@@ -75,7 +75,7 @@ import {
 } from "./runs.ts";
 import type { RemoteReason } from "./remote.ts";
 import { acquire, type Lease, stillHeld } from "./lease.js";
-import { NOT_STARTED, remoteArgvOf, remoteReasonOf, remoteRuntime, runRemote } from "./remote.ts";
+import { NOT_STARTED, remoteArgvOf, remoteIsIdle, remoteReasonOf, remoteRuntime, runRemote } from "./remote.ts";
 import { countHeldSlots, hasQueuedWaiters } from "./slots.js";
 import { readJson } from "./store.ts";
 import { sweepOrphanPostgres } from "./sweeper.ts";
@@ -276,18 +276,21 @@ async function run(raw: string[]) {
   };
 
   if (place?.worktree) {
-    // Remote lane: a job asked for with --remote, or a heavy job that would wait here, runs on
+    // Remote lane: a job asked for with --remote, an e2e run of a listed repo, or a heavy job that
+    // would wait here (or that an idle host can take), runs on
     // PROCTOR_REMOTE instead, before any local warm service, RTS, CAS or slot is taken for it.
     const reason = remoteReasonOf({
       repo: place.repo,
       lane: job.lane,
       asked: opts.remote,
       brief: namesFewTestFiles(argv),
+      e2e: isE2eRun(argv),
       heavyRoot: slotsRoot("heavy"),
       cap: () => {
         const policy = slotPolicyForLane("heavy");
         return policy ? slotCountNow(policy) : undefined;
       },
+      idle: () => remoteIsIdle(configOf().PROCTOR_REMOTE_IDLE),
     });
     if (reason) await runOnRemote({ ...job, place }, reason);
   }
@@ -328,6 +331,16 @@ async function run(raw: string[]) {
   return runWhole(job);
 }
 
+/** What proctor prints for why a job left. */
+const WHY_REMOTE: Record<RemoteReason, string> = {
+  asked: "--remote",
+  e2e: "e2e run",
+  forced: "heavy lane forced",
+  queued: "heavy lane queued",
+  full: "heavy lane full",
+  idle: "host is idle",
+};
+
 /**
  * Runs the job on PROCTOR_REMOTE and exits, unless proctor sent it there on its own and it
  * never started, in which case it returns so the job runs here.
@@ -350,7 +363,7 @@ async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
   const claim = casKey ? await replayOrClaim({ casKey, casMode, casDir }) : undefined;
   if (claim?.replay) exitReplayed({ ...head, cas: claim.replay.joined ? "joined" : "hit", casKey }, claim.replay);
 
-  const why = reason === "asked" ? "--remote" : `heavy lane ${reason}`;
+  const why = WHY_REMOTE[reason];
   process.stderr.write(`[proctor] ${why}: running on ${path.basename(program)}\n`);
   const tee = teeFor(Boolean(casKey));
   const { child, done } = runRemote({ program, worktree: place.worktree, cwd: job.cwd, argv, cacheDir: path.join(home, "remote"), piped: Boolean(tee) });

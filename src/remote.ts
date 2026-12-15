@@ -4,7 +4,7 @@
 // `<program> --runtime <worktree> -- <bin>` asks it to name that machine and `<bin>`'s version there,
 // which is what a remote verdict is keyed on.
 
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import path from "node:path";
 
 import { configOf, type Lane } from "./config.ts";
@@ -17,10 +17,11 @@ import { countHeldSlots, hasQueuedWaiters } from "./slots.js";
 export const NOT_STARTED = 75;
 
 /**
- * Why a job runs remotely: `proctor run --remote` (any lane), or for a heavy job,
- * `PROCTOR_REMOTE_FORCE=1`, others already queued, or every slot held.
+ * Why a job runs remotely: `proctor run --remote` (any lane), an e2e run of a repo in
+ * `PROCTOR_REMOTE_E2E`, or for a heavy job, `PROCTOR_REMOTE_FORCE=1`, others already queued,
+ * every slot held, or a host that `PROCTOR_REMOTE_IDLE` says is up and idle.
  */
-export type RemoteReason = "asked" | "forced" | "queued" | "full";
+export type RemoteReason = "asked" | "e2e" | "forced" | "queued" | "full" | "idle";
 
 /**
  * Whether a job in `repo` should run on the remote program instead of here.
@@ -28,22 +29,28 @@ export type RemoteReason = "asked" | "forced" | "queued" | "full";
  * `cap` returns the heavy lane's current slot count, or undefined when slots are off.
  * A `brief` job (seconds of work: a `bun test` that names one or two test files) leaves only when
  * asked or forced: here the per-file cache may answer it, and short tests take the fast lane.
+ * An `e2e` run of a repo `PROCTOR_REMOTE_E2E` names (or every repo, with `all`) leaves in any lane.
+ * `idle` is asked last, only for a heavy job that would otherwise run here and is not an e2e run.
  */
 export function remoteReasonOf({
   repo,
   lane,
   asked = false,
   brief = false,
+  e2e = false,
   heavyRoot,
   cap,
+  idle,
   env = process.env,
 }: {
   repo: string;
   lane: Lane;
   asked?: boolean;
   brief?: boolean;
+  e2e?: boolean;
   heavyRoot: string;
   cap: () => number | undefined;
+  idle?: () => boolean;
   env?: NodeJS.ProcessEnv;
 }): RemoteReason | undefined {
   const config = configOf(env);
@@ -51,12 +58,27 @@ export function remoteReasonOf({
   // PROCTOR_REMOTE_REPOS narrows the lane to those repos; unset, every repo can use it.
   if (config.PROCTOR_REMOTE_REPOS && !config.PROCTOR_REMOTE_REPOS.includes(repo)) return undefined;
   if (asked) return "asked";
+  const e2eRepos = config.PROCTOR_REMOTE_E2E;
+  if (e2e && (e2eRepos?.includes("all") || e2eRepos?.includes(repo))) return "e2e";
   if (lane !== "heavy") return undefined;
   if (config.PROCTOR_REMOTE_FORCE) return "forced";
   if (brief) return undefined;
   if (hasQueuedWaiters(heavyRoot)) return "queued";
   const n = cap();
-  return n !== undefined && countHeldSlots(heavyRoot) >= n ? "full" : undefined;
+  if (n !== undefined && countHeldSlots(heavyRoot) >= n) return "full";
+  // A host that is up and idle with paid time left takes heavy work for free. An e2e run the host
+  // isn't named for stays here: it may need a browser only this machine has.
+  if (e2e) return undefined;
+  return idle?.() ? "idle" : undefined;
+}
+
+/**
+ * Runs `command` (`PROCTOR_REMOTE_IDLE`) and says whether it exited 0 within 3 s: the host is up and
+ * idle with paid time left, so a heavy job sent there costs nothing more. False when unset.
+ */
+export function remoteIsIdle(command: string | undefined): boolean {
+  if (!command) return false;
+  return spawnSync("/bin/sh", ["-c", command], { stdio: "ignore", timeout: 3000 }).status === 0;
 }
 
 /**
