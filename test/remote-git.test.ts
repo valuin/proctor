@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { planSync, shallowTails, shq, snapshotTree } from "../src/remote-git.js";
+import { planSync, shallowTails, shq, snapshotTree } from "../src/remote-git.ts";
 
 const program = path.join(import.meta.dir, "..", "scripts", "remote-git");
 
@@ -67,6 +67,7 @@ describe("remote-git", () => {
     // (macOS has none) and a bun that records each install. Files in `home` switch on how a
     // real link can behave: `sent` counts the bytes sent, `stall` never reads them, and
     // `like-ssh` exits 255 on a signal, as ssh does. With `count-sent`, what was sent lands in sent.bin.
+    // `cut` drops the link a second into the run and exits 255, leaving the remote side running.
     ssh = path.join(bin, "ssh");
     writeFileSync(
       ssh,
@@ -78,7 +79,16 @@ if [ "$1" != true ] && [ -f "${home}/drop-once" ]; then mv "${home}/drop-once" "
 cd "${remoteHome}" || exit 1
 export HOME="${remoteHome}" PATH="${bin}:$PATH"
 if [ "$1" != true ] && [ -f "${home}/stall" ]; then sleep 6 | sh -c "$1"; exit $?; fi
-if [ "$1" != true ] && [ -f "${home}/count-sent" ]; then tee "${home}/sent.bin" | sh -c "$1"; exit $?; fi
+if [ "$1" != true ] && [ -f "${home}/count-sent" ]; then
+  # Through a fifo, not a pipe: ssh doesn't wait for its stdin to end, and a pipeline would.
+  rm -f "${home}/sent.fifo"; mkfifo "${home}/sent.fifo"; exec 3<&0
+  tee "${home}/sent.bin" <&3 >"${home}/sent.fifo" & sh -c "$1" <"${home}/sent.fifo" 3<&-; exit $?
+fi
+if [ "$1" != true ] && [ -f "${home}/cut" ]; then
+  exec 3<&0
+  sh -c "$1" <&3 3<&- | { while IFS= read -r line; do echo "$line"; case $line in *ok) break ;; esac; done; } &
+  sleep 1; exit 255
+fi
 if [ -f "${home}/like-ssh" ]; then
   # A background job reads /dev/null under dash unless stdin is passed on through another fd.
   exec 3<&0
@@ -214,7 +224,7 @@ exec @ARGV;
   });
 
   test("a slot count that is no number is refused before anything is sent", () => {
-    const res = run(["true"], { PROCTOR_REMOTE_SLOTS: "0" });
+    const res = run(["true"], { PROCTOR_REMOTE_SLOTS: "lots" });
     expect(res.status).toBe(2);
     expect(res.stderr).toContain("PROCTOR_REMOTE_SLOTS");
     expect(existsSync(there())).toBe(false);
@@ -344,6 +354,16 @@ exec @ARGV;
     expect(res.stdout).not.toContain("ran");
     expect(res.stderr).toContain("took over 2s");
     expect(Date.now() - started).toBeLessThan(15_000);
+  });
+
+  test("a job whose connection dropped is reported and stopped on the remote", { timeout: 30_000 }, async () => {
+    writeFileSync(path.join(home, "cut"), "");
+    const log = path.join(home, "log");
+    const res = run(["sh", "-c", `echo start >>${log}; sleep 3; echo end >>${log}`]);
+    expect(res.status).toBe(255);
+    expect(res.stderr).toMatch(/ssh exited 255 \d+s into the job: the connection to box dropped/);
+    await Bun.sleep(3500);
+    expect(readFileSync(log, "utf8")).toBe("start\n");
   });
 
   test("a signal ends the run and is not mistaken for a dropped connection", { timeout: 30_000 }, async () => {

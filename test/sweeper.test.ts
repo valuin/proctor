@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { isOrphanTestPostgres, parseDockerTimestamp, sweepOrphanPostgres } from "../src/sweeper.js";
+import { isOrphanTestPostgres, parseDockerTimestamp, sweepOrphanPostgres } from "../src/sweeper.ts";
 
 const NOW = Date.parse("2026-11-29T17:30:00+07:00");
 

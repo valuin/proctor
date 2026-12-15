@@ -4,10 +4,10 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileS
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+import { configOf } from "../src/config.ts";
 import {
   armOf,
   commandFor,
-  e2eSlotsOf,
   gitPlace,
   goThreadsFor,
   injectBunParallel,
@@ -18,11 +18,10 @@ import {
   scriptOf,
   slotCountFor,
   slotPolicyForLane,
-  slotPolicyOf,
   typicalMsOf,
-} from "../src/runs.js";
+} from "../src/runs.ts";
 
-const cli = path.join(import.meta.dir, "..", "src", "cli.js");
+const cli = path.join(import.meta.dir, "..", "src", "proctor.js");
 let home: string;
 let repo: string;
 beforeEach(() => {
@@ -163,7 +162,7 @@ test("injectBunParallel adds --parallel=N only to bun test without existing --pa
 
 test("fast lane job does not wait behind a saturated heavy lane", async () => {
   const env = { ...process.env, PROCTOR_HOME: home, PROCTOR_SLOTS: "1", PROCTOR_SWEEP: "off" };
-  const heavySlot = path.join(home, "slots", "heavy", "slot-0");
+  const heavySlot = path.join(home, "lane-slots", "heavy", "slot-0");
   const heavy = new Promise((resolve) =>
     spawn("node", [cli, "run", "--lane", "heavy", "--no-cas", "--", "sleep", "1.5"], { cwd: repo, env }).on("exit", resolve),
   );
@@ -233,11 +232,11 @@ test("background jobs get a third of the cores for Go threads, unless GOMAXPROCS
 });
 
 test("PROCTOR_SLOTS is off by default, a fixed cap, or auto", () => {
-  expect(slotPolicyOf({})).toBeUndefined();
-  expect(slotPolicyOf({ PROCTOR_SLOTS: "0" })).toBeUndefined();
-  expect(slotPolicyOf({ PROCTOR_SLOTS: "3" })).toEqual({ min: 3, max: 3 });
-  expect(slotPolicyOf({ PROCTOR_SLOTS: "auto" })).toEqual({ min: 2, max: 4 });
-  expect(() => slotPolicyOf({ PROCTOR_SLOTS: "two" })).toThrow("PROCTOR_SLOTS");
+  expect(slotPolicyForLane("heavy", {})).toBeUndefined();
+  expect(slotPolicyForLane("heavy", { PROCTOR_SLOTS: "0" })).toBeUndefined();
+  expect(slotPolicyForLane("heavy", { PROCTOR_SLOTS: "3" })).toEqual({ min: 3, max: 3 });
+  expect(slotPolicyForLane("heavy", { PROCTOR_SLOTS: "auto" })).toEqual({ min: 2, max: 4 });
+  expect(() => slotPolicyForLane("heavy", { PROCTOR_SLOTS: "two" })).toThrow("PROCTOR_SLOTS");
 });
 
 test("auto allows more jobs only while load and memory leave room", () => {
@@ -250,7 +249,7 @@ test("auto allows more jobs only while load and memory leave room", () => {
 
 test("with one slot, a second run waits for the first and logs the wait", async () => {
   const env = { ...process.env, PROCTOR_HOME: home, PROCTOR_SLOTS: "1", PROCTOR_SWEEP: "off" };
-  const heavySlot = path.join(home, "slots", "heavy", "slot-0");
+  const heavySlot = path.join(home, "lane-slots", "heavy", "slot-0");
   const go = () =>
     new Promise((resolve) => spawn("node", [cli, "run", "--", "sleep", "1"], { cwd: repo, env }).on("exit", resolve));
   const first = go();
@@ -258,7 +257,7 @@ test("with one slot, a second run waits for the first and logs the wait", async 
   for (let i = 0; i < 200 && !existsSync(heavySlot); i++) await Bun.sleep(25);
   await Promise.all([first, go()]);
   const [a, b] = logged().sort((x, y) => x.waitMs - y.waitMs);
-  expect(a).toMatchObject({ slots: "1", slotCount: 1, exit: 0 });
+  expect(a).toMatchObject({ slots: 1, slotCount: 1, exit: 0 });
   expect(a.waitMs).toBeLessThan(b.waitMs);
   // It queued for most of the first run's second.
   expect(b.waitMs).toBeGreaterThan(500);
@@ -283,13 +282,6 @@ test("isE2eRun names e2e scripts and playwright test, but not a script that only
   ]) {
     expect(isE2eRun(argv)).toBe(false);
   }
-});
-
-test("PROCTOR_E2E_SLOTS is one by default, a whole number, or off", () => {
-  expect(e2eSlotsOf({})).toBe(1);
-  expect(e2eSlotsOf({ PROCTOR_E2E_SLOTS: "2" })).toBe(2);
-  expect(e2eSlotsOf({ PROCTOR_E2E_SLOTS: "off" })).toBe(0);
-  expect(() => e2eSlotsOf({ PROCTOR_E2E_SLOTS: "many" })).toThrow("PROCTOR_E2E_SLOTS");
 });
 
 test("end-to-end runs go one at a time, and other heavy jobs still run beside them", { timeout: 20_000 }, async () => {
@@ -352,4 +344,68 @@ test("last-fail prints the newest failed run here, its failure lines and the exa
   out = proctor(["last-fail"]).stdout;
   expect(out).toContain("exit 3");
   expect(out).toContain("It has passed since.");
+}, 30_000);
+
+test("report skips a torn run-log line instead of losing every row", () => {
+  const row = (ms: number) =>
+    JSON.stringify({ at: new Date().toISOString(), repo: "r", lane: "fast", role: "bg", arm: "none", cmd: "bun test", ms, exit: 0 });
+  writeFileSync(path.join(home, "runs.jsonl"), `${row(1000)}\n{"at":"2026-01-01","cm\n${row(3000)}\n`);
+  const out = spawnSync("node", [cli, "report"], { encoding: "utf8", env: { ...process.env, PROCTOR_HOME: home } });
+  expect(out.stdout).toContain("r  fast  bg  bun test | 2 ");
+});
+
+test("unset and empty settings take their defaults", () => {
+  for (const env of [{}, { PROCTOR_CAS: "", PROCTOR_SLOTS: "", PROCTOR_CAS_VERIFY: "" }]) {
+    expect(configOf(env)).toMatchObject({
+      PROCTOR_CAS: "on",
+      PROCTOR_CAS_VERIFY: 10,
+      PROCTOR_SLOTS: 0,
+      PROCTOR_E2E_SLOTS: 1,
+      PROCTOR_PARALLEL: "auto",
+      PROCTOR_PGLITE_SNAP: "auto",
+      PROCTOR_RTS: true,
+      PROCTOR_TEE: false,
+      PROCTOR_REMOTE_SSH: "ssh",
+      PROCTOR_REMOTE_UPLOAD_LIMIT: 60,
+    });
+  }
+});
+
+test("settings parse to the values their readers use", () => {
+  expect(
+    configOf({
+      PROCTOR_SLOTS: "auto",
+      PROCTOR_HEAVY_SLOTS: "off",
+      PROCTOR_FAST_SLOTS: "3",
+      PROCTOR_E2E_SLOTS: "off",
+      PROCTOR_CAS_VERIFY: "0",
+      PROCTOR_RTS: "0",
+      PROCTOR_TEE: "1",
+      PROCTOR_PGLITE_SNAP: "on",
+      PROCTOR_REMOTE_REPOS: "a, b",
+    }),
+  ).toMatchObject({
+    PROCTOR_SLOTS: "auto",
+    PROCTOR_HEAVY_SLOTS: 0,
+    PROCTOR_FAST_SLOTS: 3,
+    PROCTOR_E2E_SLOTS: 0,
+    PROCTOR_CAS_VERIFY: 0,
+    PROCTOR_RTS: false,
+    PROCTOR_TEE: true,
+    PROCTOR_PGLITE_SNAP: true,
+    PROCTOR_REMOTE_REPOS: ["a", "b"],
+  });
+});
+
+test("a value a setting does not take throws, naming every such setting", () => {
+  expect(() => configOf({ PROCTOR_LANE: "medium", PROCTOR_E2E_SLOTS: "many", PROCTOR_CAS_VERIFY: "often" })).toThrow(
+    [
+      'PROCTOR_LANE must be fast or heavy, not "medium"',
+      'PROCTOR_E2E_SLOTS must be off or a whole number, not "many"',
+      'PROCTOR_CAS_VERIFY must be a whole number, not "often"',
+    ].join("\n"),
+  );
+  // Past 15 digits a number is no longer exact, so it is refused rather than rounded.
+  expect(configOf({ PROCTOR_SLOTS: "9".repeat(15) }).PROCTOR_SLOTS).toBe(999_999_999_999_999);
+  expect(() => configOf({ PROCTOR_SLOTS: "9".repeat(16) })).toThrow("PROCTOR_SLOTS must be off, auto or a whole number");
 });

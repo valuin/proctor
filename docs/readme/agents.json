@@ -1,0 +1,53 @@
+{
+  "system": "proctor",
+  "layout": "columns",
+  "title": "Six agents testing one repo at once",
+  "labels": {
+    "before": "plain vitest",
+    "after": "proctor"
+  },
+  "metrics": [
+    {
+      "label": "Time until all six finish",
+      "context": "one batch of edits",
+      "before": 794,
+      "after": 394,
+      "unit": "s",
+      "before_text": "794 s",
+      "after_text": "394 s",
+      "verb": "faster"
+    },
+    {
+      "label": "CPU spent",
+      "context": "summed over the six",
+      "before": 4282,
+      "after": 1714,
+      "unit": "s",
+      "before_text": "4,282 s",
+      "after_text": "1,714 s",
+      "verb": "less"
+    },
+    {
+      "label": "Peak memory",
+      "context": "all six process trees",
+      "before": 22.2,
+      "after": 5.4,
+      "unit": "GB",
+      "before_text": "22.2 GB",
+      "after_text": "5.4 GB",
+      "verb": "less"
+    },
+    {
+      "label": "tsc while they run",
+      "context": "a seventh agent, 5 s in",
+      "before": 779,
+      "after": 22,
+      "unit": "s",
+      "before_text": "779 s",
+      "after_text": "22 s",
+      "verb": "faster"
+    }
+  ],
+  "no_cost_reason": "Time, CPU and memory all went down; agent failures went from 18 to 0 (footer).",
+  "footer": "excalidraw @ f50332d (vitest 3.0.6, 167 files) · docs, clean, leaf, wide, targeted and same-leaf edits · medians of 3 interleaved rounds · proctor cache primed by one pass of unedited HEAD · plain: every agent failed every round (timeouts at load ~80), proctor: none · tsc range 52–818 s plain, 9–35 s proctor · Mac shared with other work · lab, this branch's build, Dec 2026"
+}

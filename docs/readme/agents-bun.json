@@ -1,0 +1,43 @@
+{
+  "system": "proctor",
+  "layout": "columns",
+  "title": "Six agents testing one bun repo at once",
+  "labels": {
+    "before": "plain bun test",
+    "after": "proctor"
+  },
+  "metrics": [
+    {
+      "label": "Time until all six finish",
+      "context": "one batch of edits",
+      "before": 59,
+      "after": 14,
+      "unit": "s",
+      "before_text": "59 s",
+      "after_text": "14 s",
+      "verb": "faster"
+    },
+    {
+      "label": "CPU spent",
+      "context": "summed over the six",
+      "before": 220,
+      "after": 50,
+      "unit": "s",
+      "before_text": "220 s",
+      "after_text": "50 s",
+      "verb": "less"
+    },
+    {
+      "label": "Peak memory",
+      "context": "all six process trees",
+      "before": 5.4,
+      "after": 2.6,
+      "unit": "GB",
+      "before_text": "5.4 GB",
+      "after_text": "2.6 GB",
+      "verb": "less"
+    }
+  ],
+  "no_cost_reason": "Time, CPU and memory all went down.",
+  "footer": "codebuff common @ fcbcccf (bun 1.4.4, 379 files) · docs, clean, leaf, wide, targeted and same-leaf edits · medians of 3 interleaved rounds (plain 57–132 s, proctor 13–26 s) · proctor cache primed by one pass of unedited HEAD · plain bun test runs files one at a time, so part of the gain is proctor's parallel run · 9 files fail at HEAD and rerun in both arms · lab, this branch's build, Dec 2026"
+}

@@ -1,0 +1,14 @@
+/* Summon dark theme: chroma-0 neutrals from oklch 0.145 (canvas) up, one accent, Summon blue. */
+:root {
+  --canvas: #0a0a0a;
+  --surface: #111111;
+  --card: #111111;
+  --ink: #ebebeb;
+  --ink-soft: #c4c4c4;
+  --ink-muted: #a1a1a1;
+  --line: #262626;
+  --line-strong: #525252;
+  --accent: #3e6beb;
+  --accent-strong: #84a8fd;
+  --mono: "Geist Mono", "SF Mono", ui-monospace, Menlo, monospace;
+}

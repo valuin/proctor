@@ -13,9 +13,31 @@ import * as realFsPromises from "node:fs/promises";
 import { homedir, tmpdir, totalmem } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 const traceDir = process.env.PROCTOR_TRACE_DIR;
 const worktreeEnv = process.env.PROCTOR_WORKTREE;
+
+type PgliteOptions = {
+  dataDir?: string;
+  loadDataDir?: Blob;
+  fs?: unknown;
+  extensions?: unknown;
+  username?: unknown;
+  database?: unknown;
+  initialMemory?: unknown;
+};
+type PgliteArg = string | PgliteOptions | undefined;
+type PgliteInner = {
+  closed?: boolean;
+  waitReady?: unknown;
+  close(...args: unknown[]): Promise<unknown>;
+  clone(...args: unknown[]): Promise<PgliteInner>;
+};
+type PgliteCtor = {
+  new (...args: unknown[]): PgliteInner;
+  create(...args: unknown[]): Promise<PgliteInner>;
+};
 
 if (traceDir && worktreeEnv) {
   // Snapshot all built-in module exports BEFORE mock.module mutates live bindings.
@@ -51,10 +73,12 @@ if (traceDir && worktreeEnv) {
     path.join(home, "Library", "Caches"),
     ...(proctorHome ? [proctorHome] : []),
     safeRealpath(traceDir),
-  ].map((p) => (p.endsWith(path.sep) ? p : `${p}${path.sep}`));
+  ]
+    // Reads are classified by real path, so /etc must also match as /private/etc on macOS.
+    .flatMap((p) => [p, safeRealpath(p)])
+    .map((p) => (p.endsWith(path.sep) ? p : `${p}${path.sep}`));
 
-  /** @param {string} p */
-  function safeRealpath(p) {
+  function safeRealpath(p: string): string {
     try {
       return origRealpathSync(p);
     } catch {
@@ -70,8 +94,7 @@ if (traceDir && worktreeEnv) {
     }
   }
 
-  /** @param {unknown} p @returns {string | undefined} */
-  function pathLikeToAbs(p) {
+  function pathLikeToAbs(p: unknown): string | undefined {
     if (typeof p === "string") {
       if (p.startsWith("file://")) {
         try {
@@ -94,8 +117,7 @@ if (traceDir && worktreeEnv) {
     return undefined;
   }
 
-  /** @param {string} abs */
-  function isAllowedExternal(abs) {
+  function isAllowedExternal(abs: string): boolean {
     if (abs.includes(`${path.sep}node_modules${path.sep}`)) return true;
     const withSep = abs.endsWith(path.sep) ? abs : `${abs}${path.sep}`;
     return allowedExternalPrefixes.some((prefix) => withSep.startsWith(prefix));
@@ -103,19 +125,15 @@ if (traceDir && worktreeEnv) {
 
   const NM_SEG = `${path.sep}node_modules${path.sep}`;
   const BUN_NM_SEG = `${NM_SEG}.bun${path.sep}`;
-  /** @type {Map<string, { kind: "in", rel: string } | { kind: "nm" } | { kind: "out", abs: string }>} */
-  const classifyCache = new Map();
-  /** @type {Set<string>} */
-  const seenReads = new Set();
-  /** @type {Set<string>} */
-  const seenDirs = new Set();
+  type Classified = { kind: "in"; rel: string } | { kind: "nm" } | { kind: "out"; abs: string };
+  const classifyCache = new Map<string, Classified>();
+  const seenReads = new Set<string>();
+  const seenDirs = new Set<string>();
 
-  /** @param {string} abs @returns {{ kind: "in", rel: string } | { kind: "nm" } | { kind: "out", abs: string }} */
-  function classify(abs) {
+  function classify(abs: string): Classified {
     const cached = classifyCache.get(abs);
     if (cached) return cached;
-    /** @type {{ kind: "in", rel: string } | { kind: "nm" } | { kind: "out", abs: string }} */
-    let result;
+    let result: Classified;
     if (abs.includes(BUN_NM_SEG)) {
       result = { kind: "nm" };
     } else {
@@ -135,22 +153,28 @@ if (traceDir && worktreeEnv) {
     return result;
   }
 
-  /** @type {Set<string>} */
-  const files = new Set();
-  /** @type {Set<string>} */
-  const missing = new Set();
-  /** @type {Set<string>} */
-  const dirs = new Set();
-  /** @type {string | null} */
-  let untraceable = null;
+  const files = new Set<string>();
+  const missing = new Set<string>();
+  const dirs = new Set<string>();
+  const absent = new Set<string>();
+  let untraceable: string | null = null;
 
-  /** @param {string} reason */
-  function markUntraceable(reason) {
+  function markUntraceable(reason: string) {
     if (!untraceable) untraceable = reason;
   }
 
-  /** @param {unknown} p */
-  function recordRead(p) {
+  /**
+   * A path outside the worktree that does not exist, such as a walk up from a temp dir looking
+   * for `.git` or a made-up fixture path, keys on staying absent. One that exists out there
+   * can change without the worktree changing, so it makes the file untraceable.
+   */
+  function recordOutside(abs: string, reason: string) {
+    if (isAllowedExternal(abs) || absent.has(abs)) return;
+    if (origStatSync(abs, { throwIfNoEntry: false })) markUntraceable(`${reason}:${abs}`);
+    else absent.add(abs);
+  }
+
+  function recordRead(p: unknown) {
     if (typeof p === "string" && p.charCodeAt(0) === 47 && seenReads.has(p)) return;
     const abs = pathLikeToAbs(p);
     if (!abs || seenReads.has(abs)) return;
@@ -160,7 +184,7 @@ if (traceDir && worktreeEnv) {
       return;
     }
     if (c.kind === "out") {
-      if (!isAllowedExternal(c.abs)) markUntraceable(`external-read:${c.abs}`);
+      recordOutside(c.abs, "external-read");
       seenReads.add(abs);
       return;
     }
@@ -180,8 +204,7 @@ if (traceDir && worktreeEnv) {
     }
   }
 
-  /** @param {unknown} p */
-  function recordDir(p) {
+  function recordDir(p: unknown) {
     if (typeof p === "string" && p.charCodeAt(0) === 47 && seenDirs.has(p)) return;
     const abs = pathLikeToAbs(p);
     if (!abs || seenDirs.has(abs)) return;
@@ -189,14 +212,13 @@ if (traceDir && worktreeEnv) {
     const c = classify(abs);
     if (c.kind === "nm") return;
     if (c.kind === "out") {
-      if (!isAllowedExternal(c.abs)) markUntraceable(`external-dir:${c.abs}`);
+      recordOutside(c.abs, "external-dir");
       return;
     }
     dirs.add(c.rel);
   }
 
-  /** @param {unknown} p */
-  function recordWrite(p) {
+  function recordWrite(p: unknown) {
     const abs = pathLikeToAbs(p);
     if (!abs) return;
     // Invalidate classify cache for written path in case a missing file was created.
@@ -208,92 +230,44 @@ if (traceDir && worktreeEnv) {
     }
   }
 
+  type Hook = (arg: unknown) => void;
   /**
-   * @template {Function} F
-   * @param {F} fn
-   * @param {(arg0: unknown, arg1?: unknown) => void} hook
-   * @returns {F}
+   * `fn` with `hooks[i]` called on its i-th argument before each call. It keeps `fn`'s own
+   * properties, such as `realpathSync.native`, and hooks `.native` the same way.
    */
-  const wrap1 = (fn, hook) =>
-    typeof fn === "function"
-      ? /** @type {any} */ (
-          function (p) {
-            hook(p);
-            return fn.apply(this, arguments);
-          }
-        )
-      : fn;
-
-  const wrap2 = (fn, hook0, hook1) =>
-    typeof fn === "function"
-      ? /** @type {any} */ (
-          function (a, b) {
-            hook0(a);
-            hook1(b);
-            return fn.apply(this, arguments);
-          }
-        )
-      : fn;
-
-  const wrappedFsPromises = {
-    ...fspSnap,
-    readFile: wrap1(fspSnap.readFile, recordRead),
-    stat: wrap1(fspSnap.stat, recordRead),
-    lstat: wrap1(fspSnap.lstat, recordRead),
-    access: wrap1(fspSnap.access, recordRead),
-    open: wrap1(fspSnap.open, recordRead),
-    realpath: wrap1(fspSnap.realpath, recordRead),
-    readlink: wrap1(fspSnap.readlink, recordRead),
-    readdir: wrap1(fspSnap.readdir, recordDir),
-    opendir: wrap1(fspSnap.opendir, recordDir),
-    writeFile: wrap1(fspSnap.writeFile, recordWrite),
-    appendFile: wrap1(fspSnap.appendFile, recordWrite),
-    unlink: wrap1(fspSnap.unlink, recordWrite),
-    rm: wrap1(fspSnap.rm, recordWrite),
-    mkdir: wrap1(fspSnap.mkdir, recordWrite),
-    rename: wrap2(fspSnap.rename, recordWrite, recordWrite),
-    copyFile: wrap2(fspSnap.copyFile, recordRead, recordWrite),
+  const wrap = <F extends Function>(fn: F, hooks: Hook[]): F => {
+    if (typeof fn !== "function") return fn;
+    const wrapped = Object.assign(function (this: unknown, ...args: unknown[]) {
+      for (let i = 0; i < hooks.length; i++) hooks[i]!(args[i]);
+      return fn.apply(this, args);
+    }, fn);
+    const native = (fn as { native?: unknown }).native;
+    if (typeof native === "function") Object.assign(wrapped, { native: wrap(native, hooks) });
+    return wrapped as unknown as F;
   };
-  wrappedFsPromises.default = wrappedFsPromises;
+  const wrapAll = <M extends object>(mod: M, table: Record<string, Hook[]>): M & { default?: unknown } => {
+    const out = { ...mod } as Record<string, unknown>;
+    for (const [name, hooks] of Object.entries(table)) out[name] = wrap(out[name] as Function, hooks);
+    return out as M & { default?: unknown };
+  };
 
+  // What each fs/promises method touches; fs has it twice, as a callback and as `<name>Sync`.
+  const touches: Record<string, Hook[]> = { rename: [recordWrite, recordWrite], copyFile: [recordRead, recordWrite] };
+  for (const name of ["readFile", "stat", "lstat", "access", "open", "realpath", "readlink"]) touches[name] = [recordRead];
+  for (const name of ["readdir", "opendir"]) touches[name] = [recordDir];
+  for (const name of ["writeFile", "appendFile", "unlink", "rm", "mkdir"]) touches[name] = [recordWrite];
+
+  const wrappedFsPromises = wrapAll(fspSnap, touches);
+  wrappedFsPromises.default = wrappedFsPromises;
   const wrappedFs = {
-    ...fsSnap,
+    ...wrapAll(fsSnap, {
+      ...touches,
+      ...Object.fromEntries(Object.entries(touches).map(([name, hooks]) => [`${name}Sync`, hooks])),
+      existsSync: [recordRead],
+      createReadStream: [recordRead],
+      createWriteStream: [recordWrite],
+    }),
     promises: wrappedFsPromises,
-    readFileSync: wrap1(fsSnap.readFileSync, recordRead),
-    readFile: wrap1(fsSnap.readFile, recordRead),
-    statSync: wrap1(fsSnap.statSync, recordRead),
-    stat: wrap1(fsSnap.stat, recordRead),
-    lstatSync: wrap1(fsSnap.lstatSync, recordRead),
-    lstat: wrap1(fsSnap.lstat, recordRead),
-    existsSync: wrap1(fsSnap.existsSync, recordRead),
-    accessSync: wrap1(fsSnap.accessSync, recordRead),
-    access: wrap1(fsSnap.access, recordRead),
-    openSync: wrap1(fsSnap.openSync, recordRead),
-    open: wrap1(fsSnap.open, recordRead),
-    createReadStream: wrap1(fsSnap.createReadStream, recordRead),
-    realpathSync: wrap1(fsSnap.realpathSync, recordRead),
-    realpath: wrap1(fsSnap.realpath, recordRead),
-    readlinkSync: wrap1(fsSnap.readlinkSync, recordRead),
-    readlink: wrap1(fsSnap.readlink, recordRead),
-    readdirSync: wrap1(fsSnap.readdirSync, recordDir),
-    readdir: wrap1(fsSnap.readdir, recordDir),
-    opendirSync: wrap1(fsSnap.opendirSync, recordDir),
-    opendir: wrap1(fsSnap.opendir, recordDir),
-    writeFileSync: wrap1(fsSnap.writeFileSync, recordWrite),
-    writeFile: wrap1(fsSnap.writeFile, recordWrite),
-    appendFileSync: wrap1(fsSnap.appendFileSync, recordWrite),
-    appendFile: wrap1(fsSnap.appendFile, recordWrite),
-    unlinkSync: wrap1(fsSnap.unlinkSync, recordWrite),
-    unlink: wrap1(fsSnap.unlink, recordWrite),
-    rmSync: wrap1(fsSnap.rmSync, recordWrite),
-    rm: wrap1(fsSnap.rm, recordWrite),
-    mkdirSync: wrap1(fsSnap.mkdirSync, recordWrite),
-    mkdir: wrap1(fsSnap.mkdir, recordWrite),
-    createWriteStream: wrap1(fsSnap.createWriteStream, recordWrite),
-    renameSync: wrap2(fsSnap.renameSync, recordWrite, recordWrite),
-    rename: wrap2(fsSnap.rename, recordWrite, recordWrite),
-    copyFileSync: wrap2(fsSnap.copyFileSync, recordRead, recordWrite),
-    copyFile: wrap2(fsSnap.copyFile, recordRead, recordWrite),
   };
   wrappedFs.default = wrappedFs;
 
@@ -303,26 +277,27 @@ if (traceDir && worktreeEnv) {
   mock.module("fs/promises", () => wrappedFsPromises);
 
   // Any subprocess execution can read arbitrary untraced files or git state.
-  const wrapCp = (fn, name) =>
-    typeof fn === "function"
-      ? /** @type {any} */ (
-          function (...args) {
-            markUntraceable(`subprocess:${name}`);
-            return fn.apply(this, args);
-          }
-        )
-      : fn;
-
-  const wrappedCp = {
-    ...cpSnap,
-    spawn: wrapCp(cpSnap.spawn, "spawn"),
-    spawnSync: wrapCp(cpSnap.spawnSync, "spawnSync"),
-    exec: wrapCp(cpSnap.exec, "exec"),
-    execSync: wrapCp(cpSnap.execSync, "execSync"),
-    execFile: wrapCp(cpSnap.execFile, "execFile"),
-    execFileSync: wrapCp(cpSnap.execFileSync, "execFileSync"),
-    fork: wrapCp(cpSnap.fork, "fork"),
+  const untraced = (fn: Function, name: string) =>
+    function (this: unknown, ...args: unknown[]) {
+      markUntraceable(`subprocess:${name}`);
+      return fn.apply(this, args);
+    };
+  const wrapCp = <F extends Function>(fn: F, name: string): F => {
+    if (typeof fn !== "function") return fn;
+    const wrapped = untraced(fn, name);
+    // exec and execFile carry their own promise form, which `promisify` uses to resolve
+    // { stdout, stderr }; without it a test's `promisify(execFile)` resolves to stdout alone.
+    const custom: unknown = (fn as { [promisify.custom]?: unknown })[promisify.custom];
+    if (typeof custom === "function") {
+      Object.defineProperty(wrapped, promisify.custom, { value: untraced(custom, name) });
+    }
+    return wrapped as unknown as F;
   };
+
+  const wrappedCp: typeof cpSnap & { default?: unknown } = { ...cpSnap };
+  for (const name of ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"] as const) {
+    Object.assign(wrappedCp, { [name]: wrapCp(cpSnap[name], name) });
+  }
   wrappedCp.default = wrappedCp;
   mock.module("node:child_process", () => wrappedCp);
   mock.module("child_process", () => wrappedCp);
@@ -331,54 +306,53 @@ if (traceDir && worktreeEnv) {
   const origBunSpawn = typeof Bun !== "undefined" ? Bun.spawn : undefined;
   if (typeof Bun !== "undefined") {
     const origBunFile = Bun.file;
-    Bun.file = function (p, opts) {
+    Bun.file = function (this: unknown, p: unknown, opts?: unknown) {
       recordRead(p);
-      return origBunFile.call(this, p, opts);
+      return Reflect.apply(origBunFile, this, [p, opts]);
     };
     const origBunWrite = Bun.write;
-    Bun.write = function (dest, ...rest) {
+    Bun.write = function (this: unknown, dest: unknown, ...rest: unknown[]) {
       if (dest && typeof dest === "object" && "name" in dest && typeof dest.name === "string") {
         recordWrite(dest.name);
       } else {
         recordWrite(dest);
       }
-      return origBunWrite.call(this, dest, ...rest);
+      return Reflect.apply(origBunWrite, this, [dest, ...rest]);
     };
-    Bun.spawn = function (...args) {
+    Bun.spawn = function (this: unknown, ...args: unknown[]) {
       markUntraceable("subprocess:Bun.spawn");
-      return origBunSpawn.apply(this, args);
+      return Reflect.apply(origBunSpawn!, this, args);
     };
     const origBunSpawnSync = Bun.spawnSync;
-    Bun.spawnSync = function (...args) {
+    Bun.spawnSync = function (this: unknown, ...args: unknown[]) {
       markUntraceable("subprocess:Bun.spawnSync");
-      return origBunSpawnSync.apply(this, args);
+      return Reflect.apply(origBunSpawnSync, this, args);
     };
     if (Bun.Glob?.prototype) {
       const origScan = Bun.Glob.prototype.scan;
-      Bun.Glob.prototype.scan = function (opts) {
+      Bun.Glob.prototype.scan = function (this: unknown, opts?: string | { cwd?: string }) {
         const cwd = typeof opts === "string" ? opts : opts?.cwd ?? process.cwd();
         markUntraceable(`glob:${cwd}`);
-        return origScan.call(this, opts);
+        return Reflect.apply(origScan, this, [opts]);
       };
       const origScanSync = Bun.Glob.prototype.scanSync;
-      Bun.Glob.prototype.scanSync = function (opts) {
+      Bun.Glob.prototype.scanSync = function (this: unknown, opts?: string | { cwd?: string }) {
         const cwd = typeof opts === "string" ? opts : opts?.cwd ?? process.cwd();
         markUntraceable(`glob:${cwd}`);
-        return origScanSync.call(this, opts);
+        return Reflect.apply(origScanSync, this, [opts]);
       };
     }
   }
 
   if (typeof globalThis.fetch === "function") {
     const origFetch = globalThis.fetch;
-    globalThis.fetch = function (...args) {
+    globalThis.fetch = function (this: unknown, ...args: unknown[]) {
       markUntraceable("network:fetch");
-      return origFetch.apply(this, args);
-    };
+      return Reflect.apply(origFetch, this, args);
+    } as typeof fetch;
   }
 
-  /** @type {{ afterTest: () => Promise<void> | undefined, afterFile: () => Promise<void> } | null} */
-  let pgliteCleanup = null;
+  let pgliteCleanup: { afterTest: () => Promise<void> | undefined; afterFile: () => Promise<void> } | null = null;
 
   afterAll(() => {
     const main = typeof Bun !== "undefined" ? Bun.main : process.argv[1];
@@ -406,6 +380,7 @@ if (traceDir && worktreeEnv) {
       file: mainClass.rel,
       files: [...files].sort(),
       missing: [...missing].sort(),
+      absent: [...absent].sort(),
       dirs: [...dirs].sort(),
       untraceable,
     };
@@ -438,8 +413,7 @@ if (traceDir && worktreeEnv) {
     const origReadFileSync = fsSnap.readFileSync;
     const origRmSync = fsSnap.rmSync;
 
-    /** @param {string} entryPath */
-    const findPgliteVersion = (entryPath) => {
+    const findPgliteVersion = (entryPath: string) => {
       let cur = path.dirname(entryPath);
       for (let i = 0; i < 6; i++) {
         const pkgPath = path.join(cur, "package.json");
@@ -456,8 +430,7 @@ if (traceDir && worktreeEnv) {
       return "unknown";
     };
 
-    /** @param {string} snapPath @param {string} realPath */
-    const maybeWarmSnapDetached = (snapPath, realPath) => {
+    const maybeWarmSnapDetached = (snapPath: string, realPath: string) => {
       const lockPath = `${snapPath}.building`;
       try {
         origMkdirSync(snapRoot, { recursive: true });
@@ -492,7 +465,7 @@ if (traceDir && worktreeEnv) {
       ].join("\n");
       try {
         // Call saved unwrapped Bun.spawn directly so warming the snapshot never marks this test untraceable.
-        const builder = origBunSpawn([process.execPath, "-e", script], {
+        const builder = origBunSpawn!([process.execPath, "-e", script], {
           stdin: "ignore",
           stdout: "ignore",
           stderr: "ignore",
@@ -511,13 +484,12 @@ if (traceDir && worktreeEnv) {
     mock.module("@electric-sql/pglite", () => {
       const fromDir = path.dirname(Bun.main || process.cwd());
       const realPath = Bun.resolveSync("@electric-sql/pglite", fromDir);
-      const real = require(realPath);
+      const real: { PGlite: PgliteCtor } = require(realPath);
       const RealPGlite = real.PGlite;
       const version = findPgliteVersion(realPath);
       const snapPath = path.join(snapRoot, `empty-${version.replace(/[^a-zA-Z0-9._-]/g, "_")}.tar`);
 
-      /** @type {Blob | undefined} */
-      let cachedBlob;
+      let cachedBlob: Blob | undefined;
       let warmAttempted = false;
 
       const getEmptySnap = () => {
@@ -538,7 +510,7 @@ if (traceDir && worktreeEnv) {
         return cachedBlob;
       };
 
-      const canInject = (a, b) => {
+      const canInject = (a: PgliteArg, b: PgliteOptions | undefined) => {
         if (a === undefined) return true;
         if (typeof a === "string") {
           if (a !== "" && a !== "memory://") return false;
@@ -552,7 +524,7 @@ if (traceDir && worktreeEnv) {
         return false;
       };
 
-      const withSnap = (a, b) => {
+      const withSnap = (a: PgliteArg, b: PgliteOptions | undefined): unknown[] => {
         const snap = getEmptySnap();
         if (!snap || !canInject(a, b)) {
           return b !== undefined ? [a, b] : a !== undefined ? [a] : [];
@@ -562,18 +534,15 @@ if (traceDir && worktreeEnv) {
         return [{ ...a, loadDataDir: snap }];
       };
 
-      /** @type {Set<any>} */
-      const openInners = new Set();
-      /** @type {Set<Promise<void>>} */
-      const pendingCloses = new Set();
+      const openInners = new Set<PgliteInner>();
+      const pendingCloses = new Set<Promise<unknown>>();
       let allocsSinceReclaim = 0;
       let closesSinceGc = 0;
       const RSS_GC_THRESHOLD_MB = 512;
 
       const rssMB = () => process.memoryUsage.rss() / 1048576;
 
-      /** @param {any} inner */
-      const closeInner = (inner) => {
+      const closeInner = (inner: PgliteInner) => {
         if (!openInners.delete(inner)) return;
         if (inner.closed) return;
         const p = Promise.resolve(inner.waitReady)
@@ -590,7 +559,7 @@ if (traceDir && worktreeEnv) {
         pendingCloses.add(p);
       };
 
-      const finalizer = pgliteGcActive ? new FinalizationRegistry((inner) => closeInner(inner)) : null;
+      const finalizer = pgliteGcActive ? new FinalizationRegistry((inner: PgliteInner) => closeInner(inner)) : null;
 
       const drainAndGc = async () => {
         // Yield first so the just-finished test's async frame unwinds off the JS stack
@@ -607,15 +576,14 @@ if (traceDir && worktreeEnv) {
         closesSinceGc = 0;
       };
 
-      /** @param {any} inner */
-      const wrapInstance = (inner) => {
+      const wrapInstance = (inner: PgliteInner): PgliteInner => {
         if (!pgliteGcActive || !inner || typeof inner !== "object") return inner;
         openInners.add(inner);
         allocsSinceReclaim++;
-        const handle = new Proxy(inner, {
+        const handle: PgliteInner = new Proxy(inner, {
           get(target, prop) {
             if (prop === "close") {
-              return async (...args) => {
+              return async (...args: unknown[]) => {
                 openInners.delete(target);
                 finalizer?.unregister(handle);
                 try {
@@ -633,7 +601,7 @@ if (traceDir && worktreeEnv) {
               return () => handle.close();
             }
             if (prop === "clone") {
-              return async (...args) => {
+              return async (...args: unknown[]) => {
                 if (allocsSinceReclaim >= 2 && rssMB() >= RSS_GC_THRESHOLD_MB) await drainAndGc();
                 return wrapInstance(await target.clone(...args));
               };
@@ -670,12 +638,12 @@ if (traceDir && worktreeEnv) {
         afterEach(() => pgliteCleanup?.afterTest());
       }
 
-      const forwardArgs = (a, b) =>
+      const forwardArgs = (a: PgliteArg, b: PgliteOptions | undefined) =>
         pgliteSnapActive ? withSnap(a, b) : b !== undefined ? [a, b] : a !== undefined ? [a] : [];
 
       // Transparent Proxy keeps RealPGlite.prototype as PGlite.prototype, so instances
       // returned by new PGlite(), PGlite.create(), and db.clone() all pass `instanceof PGlite`.
-      const ProxiedPGlite = new Proxy(RealPGlite, {
+      const ProxiedPGlite: PgliteCtor = new Proxy(RealPGlite, {
         construct(target, args, newTarget) {
           if (pgliteGcActive && allocsSinceReclaim >= 2 && rssMB() >= RSS_GC_THRESHOLD_MB) {
             Bun.gc(true);
@@ -685,7 +653,7 @@ if (traceDir && worktreeEnv) {
         },
         get(target, prop) {
           if (prop === "create") {
-            return async (a, b) => {
+            return async (a: PgliteArg, b: PgliteOptions | undefined) => {
               if (pgliteGcActive && allocsSinceReclaim >= 2 && rssMB() >= RSS_GC_THRESHOLD_MB) {
                 await drainAndGc();
               }

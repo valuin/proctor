@@ -6,28 +6,97 @@
 // - No `taskpolicy -c utility` slowdown by default (opt-in via `PROCTOR_CLAMP=on`).
 // - Real XNU memory pressure (`pressureTier`) drives dynamic slot scaling.
 //
-// Plain JS for the same reason as slots.js; the types are in runs.d.ts.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
+import * as v from "valibot";
+
+import { lenient, type PackageJson, readPackage } from "./command.ts";
+import { type Cap, configOf, Lane, Role } from "./config.ts";
+import type { PressureTier } from "./pressure.ts";
+import { jsonLines } from "./store.ts";
+
+/** Whether a background job runs under `taskpolicy -c utility`. */
+export const Arm = v.picklist(["clamp", "none"]);
+export type Arm = v.InferOutput<typeof Arm>;
+
+export interface GitPlace {
+  /** The checkout's top folder. */
+  worktree: string;
+  /** The repository's folder name, shared by all its worktrees. */
+  repo: string;
+  /** True in a linked worktree (`git worktree add`), false in the main checkout. */
+  linked: boolean;
+}
+
+export type RepoConfig = NonNullable<PackageJson["proctor"]>;
+
+/** What the lane decision knows beyond the command: the repository's declarations and how long the command usually runs. */
+export interface LaneHints {
+  lanes?: RepoConfig["lanes"];
+  /** The middle run time of the command's recent runs in this repository, in ms. */
+  typicalMs?: number | undefined;
+}
+
+const text = v.optional(v.string());
+const count = v.optional(v.number());
+/** One line of the run log, as its readers use it; other fields pass through. */
+export const RunRow = v.looseObject({
+  at: text,
+  repo: text,
+  worktree: text,
+  cwd: text,
+  cmd: text,
+  argv: v.optional(v.array(v.string())),
+  exit: v.optional(v.nullable(v.number())),
+  signal: v.optional(v.nullable(v.string())),
+  ms: count,
+  role: lenient(Role),
+  lane: lenient(Lane),
+  arm: lenient(Arm),
+  cas: text,
+  casVerify: text,
+  activeBg: count,
+  savedMs: count,
+  logPath: text,
+  rts: v.optional(v.looseObject({ failed: v.optional(v.array(v.string())) })),
+});
+export type RunRow = v.InferOutput<typeof RunRow>;
+
+/** The run log's rows, oldest first; a line torn by a concurrent append is skipped. */
+export function runRows(logFile: string): RunRow[] | undefined {
+  try {
+    return jsonLines(readFileSync(logFile, "utf8"), RunRow);
+  } catch {
+    return undefined;
+  }
+}
+
+/** How many verification jobs may run at once: the most when the machine is busy (`min`) and when it has room (`max`). */
+export interface SlotPolicy {
+  min: number;
+  max: number;
+}
+
 const FAST_BINARIES = new Set(["oxlint", "tsrs", "tsgo", "tsc", "eslint", "biome", "prettier", "knip"]);
 const FAST_SCRIPTS = new Set(["check", "lint", "typecheck", "format", "oxlint", "tsrs", "tsgo", "tsc", "knip"]);
 const HEAVY_BINARIES = new Set(["playwright", "vitest", "jest"]);
 
-/** @type {import("./runs.d.ts").proctorHome} */
-export function proctorHome(env = process.env) {
-  if (env.PROCTOR_HOME) return env.PROCTOR_HOME;
+/** Where the run log and the registry of running jobs live: `PROCTOR_HOME`, else a fixed per-user cache folder. */
+export function proctorHome(env: NodeJS.ProcessEnv = process.env): string {
+  const set = configOf(env).PROCTOR_HOME;
+  if (set) return set;
   // A fixed per-user path, never os.tmpdir(): agent sessions can set their own
   // TMPDIR, which would split them into separate logs and registries.
   if (process.platform === "darwin") return path.join(homedir(), "Library", "Caches", "proctor");
   return path.join(env.XDG_CACHE_HOME || path.join(homedir(), ".cache"), "proctor");
 }
 
-/** @type {import("./runs.d.ts").gitPlace} */
-export function gitPlace(cwd) {
+/** The git checkout `cwd` is in, or undefined outside git. */
+export function gitPlace(cwd: string): GitPlace | undefined {
   try {
     const [top, gitDir, commonDir] = execFileSync(
       "git",
@@ -36,20 +105,19 @@ export function gitPlace(cwd) {
     )
       .trim()
       .split("\n");
-    return { worktree: top, repo: path.basename(path.dirname(commonDir)), linked: gitDir !== commonDir };
+    return { worktree: top!, repo: path.basename(path.dirname(commonDir!)), linked: gitDir !== commonDir };
   } catch {
     return undefined;
   }
 }
 
-/** @type {import("./runs.d.ts").roleOf} */
-export function roleOf(place, env = process.env) {
-  if (env.PROCTOR_ROLE === "fg" || env.PROCTOR_ROLE === "bg") return env.PROCTOR_ROLE;
-  return place?.linked ? "bg" : "fg";
+/** `PROCTOR_ROLE` when set; otherwise a linked worktree is background and anything else foreground. */
+export function roleOf(place: GitPlace | undefined, env: NodeJS.ProcessEnv = process.env): Role {
+  return configOf(env).PROCTOR_ROLE ?? (place?.linked ? "bg" : "fg");
 }
 
-/** @type {import("./runs.d.ts").scriptOf} */
-export function scriptOf(argv) {
+/** The package script `bun|npm|pnpm|yarn run [--filter x] <script>` runs, or undefined. */
+export function scriptOf(argv: string[]): string | undefined {
   const bin = path.basename(argv[0] ?? "");
   const sub = argv[1] ?? "";
   if (!(bin === "bun" || bin === "npm" || bin === "pnpm" || bin === "yarn")) return undefined;
@@ -70,8 +138,11 @@ export function scriptOf(argv) {
   return undefined;
 }
 
-/** @type {import("./runs.d.ts").isE2eRun} */
-export function isE2eRun(argv) {
+/**
+ * Whether the command runs an end-to-end suite: an `e2e` or `e2e:*` package script, or
+ * `playwright test`. An `e2e:serve` script only starts the servers, so it is not one.
+ */
+export function isE2eRun(argv: string[]): boolean {
   const script = scriptOf(argv);
   if (script !== undefined) return (script === "e2e" || script.startsWith("e2e:")) && !script.endsWith(":serve");
   const [bin, ...rest] = argv.map((word) => path.basename(word)).filter((word) => !word.startsWith("-"));
@@ -82,8 +153,8 @@ export function isE2eRun(argv) {
 /** A run whose recent middle time is past this is heavy whatever its name says. */
 const HEAVY_AFTER_MS = 60_000;
 
-/** The lane a command's name implies. @param {string[]} argv @returns {import("./runs.d.ts").Lane} */
-function laneByName(argv) {
+/** The lane a command's name implies. */
+function laneByName(argv: string[]): Lane {
   const bin = path.basename(argv[0] ?? "");
   const sub = argv[1] ?? "";
   const arg2 = argv[2] ?? "";
@@ -116,12 +187,19 @@ function laneByName(argv) {
   return "heavy";
 }
 
-/** @type {import("./runs.d.ts").laneOf} */
-export function laneOf(argv, env = process.env, hints = {}) {
-  if (env.PROCTOR_LANE === "fast" || env.PROCTOR_LANE === "heavy") return env.PROCTOR_LANE;
+/**
+ * Classifies a verification command into `"fast"` (`check`, `lint`, `typecheck`,
+ * `oxlint`, `tsrs`, `tsgo`) or `"heavy"` (`test`, `e2e`, `playwright`).
+ * `PROCTOR_LANE=fast|heavy` overrides it, then a lane the repository declares for
+ * the script. A fast-named command whose recent runs took over a minute is heavy,
+ * except a diff-scoped `*:affected` script.
+ */
+export function laneOf(argv: string[], env: NodeJS.ProcessEnv = process.env, hints: LaneHints = {}): Lane {
+  const set = configOf(env).PROCTOR_LANE;
+  if (set) return set;
   const script = scriptOf(argv);
   const declared = script === undefined ? undefined : hints.lanes?.[script];
-  if (declared === "fast" || declared === "heavy") return declared;
+  if (declared) return declared;
   const byName = laneByName(argv);
   // A diff-scoped `*:affected` script is the fast path by design, however long a
   // large diff once made it run; anything else a fast name hides is heavy once its
@@ -131,21 +209,15 @@ export function laneOf(argv, env = process.env, hints = {}) {
   return byName;
 }
 
-/** @type {import("./runs.d.ts").repoConfigOf} */
-export function repoConfigOf(dir) {
-  try {
-    const pkg = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8"));
-    const config = pkg?.proctor;
-    return config && typeof config === "object" ? config : {};
-  } catch {
-    return {};
-  }
-}
+/** The `proctor` field of the package.json in `dir`, or an empty config. */
+export const repoConfigOf = (dir: string): RepoConfig => readPackage(dir)?.proctor ?? {};
 
-/** @type {import("./runs.d.ts").typicalMsOf} */
-export function typicalMsOf(logFile, { repo, cmd, limit = 20, tailBytes = 4 * 1024 * 1024 }) {
-  /** @type {number[]} */
-  const ms = [];
+/** The middle `ms` of the newest `limit` runs of `cmd` in `repo` that ran (not replayed), from the run log's tail; undefined under 3 runs. */
+export function typicalMsOf(
+  logFile: string,
+  { repo, cmd, limit = 20, tailBytes = 4 * 1024 * 1024 }: { repo: string; cmd: string; limit?: number; tailBytes?: number },
+): number | undefined {
+  const ms: number[] = [];
   // The newest runs count; a replayed or joined pass ran nothing, so it says nothing about cost.
   for (const row of newestRows(logFile, tailBytes, (line) => line.includes(cmd))) {
     if (ms.length >= limit) break;
@@ -158,13 +230,14 @@ export function typicalMsOf(logFile, { repo, cmd, limit = 20, tailBytes = 4 * 10
 }
 
 /**
- * The newest failed run in `worktree`, and whether the same command in the same
- * folder has passed since.
- * @type {import("./runs.d.ts").lastFailOf}
+ * The newest failed run in `worktree` from the run log's tail, and whether the
+ * same command in the same folder has passed since.
  */
-export function lastFailOf(logFile, { worktree, tailBytes = 8 * 1024 * 1024 }) {
-  /** @type {Set<string>} */
-  const passedSince = new Set();
+export function lastFailOf(
+  logFile: string,
+  { worktree, tailBytes = 8 * 1024 * 1024 }: { worktree: string; tailBytes?: number },
+): { row: RunRow; passedSince: boolean } | undefined {
+  const passedSince = new Set<string>();
   for (const row of newestRows(logFile, tailBytes, (line) => line.includes(worktree))) {
     if (row.worktree !== worktree) continue;
     const at = `${row.cwd}\0${row.cmd}`;
@@ -177,12 +250,9 @@ export function lastFailOf(logFile, { worktree, tailBytes = 8 * 1024 * 1024 }) {
 /**
  * Run-log rows from newest to oldest, read from the last `tailBytes` of the file.
  * `keep` skips lines before they are parsed.
- * @param {string} logFile
- * @param {number} tailBytes
- * @param {(line: string) => boolean} keep
  */
-function* newestRows(logFile, tailBytes, keep) {
-  let text;
+function* newestRows(logFile: string, tailBytes: number, keep: (line: string) => boolean): Generator<RunRow> {
+  let text: string;
   try {
     const size = statSync(logFile).size;
     const fd = openSync(logFile, "r");
@@ -197,33 +267,28 @@ function* newestRows(logFile, tailBytes, keep) {
   } catch {
     return;
   }
-  const lines = text.split("\n");
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i];
-    if (!line || !keep(line)) continue;
-    try {
-      yield JSON.parse(line);
-    } catch {
-      // The first line of the tail is usually cut.
-    }
-  }
+  // The first line of the tail is usually cut, and is skipped with any other torn line.
+  yield* jsonLines(text, RunRow, keep).reverse();
 }
 
-/** @type {import("./runs.d.ts").armOf} */
-export function armOf(date, env = process.env) {
+/**
+ * Whether background jobs started at `date` are clamped. Defaults to `"off"`
+ * (no `taskpolicy -c utility` slowdown). `PROCTOR_CLAMP=on|hourly` opts in.
+ */
+export function armOf(date: Date, env: NodeJS.ProcessEnv = process.env): Arm {
   // Off by default: `taskpolicy -c utility` starved active verification runs.
-  // `PROCTOR_CLAMP=on|hourly` opts in.
-  const mode = env.PROCTOR_CLAMP ?? "off";
-  if (mode === "on") return "clamp";
-  if (mode === "off") return "none";
-  if (mode !== "hourly") throw new Error(`PROCTOR_CLAMP must be on, off or hourly, not ${mode}`);
+  const mode = configOf(env).PROCTOR_CLAMP;
+  if (mode !== "hourly") return mode === "on" ? "clamp" : "none";
   const hour = `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}T${date.getHours()}`;
   const byte = createHash("sha256").update(`proctor:${hour}`).digest()[0] ?? 0;
   return byte & 1 ? "clamp" : "none";
 }
 
-/** @type {import("./runs.d.ts").goThreadsFor} */
-export function goThreadsFor(role, cores, env = process.env) {
+/**
+ * The GOMAXPROCS to give a job: a third of the cores (at least 4) for a
+ * background job, or undefined to leave it alone (foreground, or already set).
+ */
+export function goThreadsFor(role: Role, cores: number, env: NodeJS.ProcessEnv = process.env): number | undefined {
   // Go checkers (tsc 7, tsgolint, effect-tsgo) each start one thread per core,
   // so `bun run --filter '*' typecheck` runs 4 x 18 threads at once. A third of
   // the cores keeps a background job from crowding out everything else.
@@ -231,8 +296,8 @@ export function goThreadsFor(role, cores, env = process.env) {
   return Math.max(4, Math.floor(cores / 3));
 }
 
-/** @type {import("./runs.d.ts").commandFor} */
-export function commandFor(argv, role, arm, platform = process.platform) {
+/** The command to spawn: only an explicitly clamped background job on macOS runs under `taskpolicy -c utility`. */
+export function commandFor(argv: string[], role: Role, arm: Arm, platform: NodeJS.Platform = process.platform): string[] {
   // Foreground jobs are never clamped. Background jobs only clamp when explicitly
   // opted into `arm === "clamp"` on macOS.
   if (role === "bg" && arm === "clamp" && platform === "darwin") {
@@ -241,45 +306,27 @@ export function commandFor(argv, role, arm, platform = process.platform) {
   return argv;
 }
 
-/** @param {string} value @param {string} name @param {{ min: number, max: number }} autoBounds */
-function parseSlotValue(value, name, autoBounds) {
-  if (value === "off" || value === "0") return undefined;
-  if (value === "auto") return { ...autoBounds };
-  const n = Number(value);
-  if (!Number.isInteger(n) || n < 1) throw new Error(`${name} must be off, auto or a whole number, not ${value}`);
-  return { min: n, max: n };
+/** The bounds a cap gives: none for 0, `auto`'s range, or exactly n. */
+const policyOf = (cap: Cap, auto: SlotPolicy): SlotPolicy | undefined =>
+  cap === "auto" ? { ...auto } : cap === 0 ? undefined : { min: cap, max: cap };
+
+/**
+ * The slot policy for a lane. `PROCTOR_SLOTS`: off (the default, or 0) runs every job at
+ * once; a number caps jobs across the machine at that many; `auto` allows 2, or up to 4
+ * while the machine has room. `PROCTOR_HEAVY_SLOTS` overrides it for heavy jobs. Fast
+ * checks have their own pool, `PROCTOR_FAST_SLOTS`, which is auto 2..6 when slots are on.
+ */
+export function slotPolicyForLane(lane: Lane, env: NodeJS.ProcessEnv = process.env): SlotPolicy | undefined {
+  const config = configOf(env);
+  if (lane === "heavy") return policyOf(config.PROCTOR_HEAVY_SLOTS ?? config.PROCTOR_SLOTS, { min: 2, max: 4 });
+  return policyOf(config.PROCTOR_FAST_SLOTS ?? (config.PROCTOR_SLOTS === 0 ? 0 : "auto"), { min: 2, max: 6 });
 }
 
-/** @type {import("./runs.d.ts").slotPolicyOf} */
-export function slotPolicyOf(env = process.env) {
-  return parseSlotValue(env.PROCTOR_SLOTS ?? "off", "PROCTOR_SLOTS", { min: 2, max: 4 });
-}
-
-/** @type {import("./runs.d.ts").slotPolicyForLane} */
-export function slotPolicyForLane(lane, env = process.env) {
-  if (lane === "fast") {
-    if (env.PROCTOR_FAST_SLOTS !== undefined) {
-      return parseSlotValue(env.PROCTOR_FAST_SLOTS, "PROCTOR_FAST_SLOTS", { min: 2, max: 6 });
-    }
-    // When global PROCTOR_SLOTS is enabled (e.g. PROCTOR_SLOTS=2 in ~/.zshrc),
-    // give the fast lane its own generous auto pool so `check`/`oxlint`/`tsrs`
-    // never queue behind heavy `bun test` runs.
-    const base = slotPolicyOf(env);
-    if (!base) return undefined;
-    return { min: 2, max: 6 };
-  }
-  const raw = env.PROCTOR_HEAVY_SLOTS ?? env.PROCTOR_SLOTS ?? "off";
-  const name = env.PROCTOR_HEAVY_SLOTS !== undefined ? "PROCTOR_HEAVY_SLOTS" : "PROCTOR_SLOTS";
-  return parseSlotValue(raw, name, { min: 2, max: 4 });
-}
-
-/** @type {import("./runs.d.ts").e2eSlotsOf} */
-export function e2eSlotsOf(env = process.env) {
-  return parseSlotValue(env.PROCTOR_E2E_SLOTS ?? "1", "PROCTOR_E2E_SLOTS", { min: 1, max: 1 })?.max ?? 0;
-}
-
-/** @type {import("./runs.d.ts").slotCountFor} */
-export function slotCountFor(policy, machine) {
+/** The cap right now, driven by real XNU `pressureTier` and load average. */
+export function slotCountFor(
+  policy: SlotPolicy,
+  machine: { cores: number; load1: number; memFree?: number | undefined; pressureTier?: PressureTier },
+): number {
   if (policy.min === policy.max) return policy.min;
   const tier = machine.pressureTier;
   if (tier) {
@@ -297,8 +344,8 @@ export function slotCountFor(policy, machine) {
   return room ? policy.max : policy.min;
 }
 
-/** @type {import("./runs.d.ts").injectBunParallel} */
-export function injectBunParallel(argv, parallel) {
+/** Injects `--parallel=<N>` into a `bun test` invocation unless already specified or `--help` is passed. */
+export function injectBunParallel(argv: string[], parallel: number | undefined): string[] {
   if (!parallel || parallel < 1) return argv;
   if (path.basename(argv[0] ?? "") !== "bun" || argv[1] !== "test") return argv;
   for (let i = 2; i < argv.length; i++) {
@@ -307,5 +354,5 @@ export function injectBunParallel(argv, parallel) {
       return argv;
     }
   }
-  return [argv[0], argv[1], `--parallel=${parallel}`, ...argv.slice(2)];
+  return [argv[0]!, argv[1]!, `--parallel=${parallel}`, ...argv.slice(2)];
 }

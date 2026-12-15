@@ -1,19 +1,18 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 
 import {
   discoverTestFiles,
   expandBunTestCommand,
   expandBunWorkspaceTestCommand,
-  globToRegExp,
-  tokenizeSimpleCommand,
-} from "../src/bun-test.js";
-import { parseJunitReport } from "../src/rts.js";
+} from "../src/bun-test.ts";
+import { globToRegExp, tokenizeSimpleCommand } from "../src/command.ts";
+import { parseJunitReport } from "../src/rts.ts";
 
-const cli = path.join(import.meta.dir, "..", "src", "cli.js");
+const cli = path.join(import.meta.dir, "..", "src", "proctor.js");
 const bunBin = process.execPath;
 
 let home: string;
@@ -212,7 +211,37 @@ test("Ekstazi RTS caches per-file read sets, catches Bun.file/readdir/negative-l
   expect(res.status).toBe(0);
   logs = readLogs();
   expect(logs.at(-1).rts.hit).toBeGreaterThanOrEqual(2);
-});
+}, 30_000);
+
+test("a lookup of an absent path outside the worktree stays cacheable and reruns once the path appears", () => {
+  // Outside the worktree and outside the temp and system dirs the tracer allows.
+  const probe = path.join(homedir(), `.proctor-absent-probe-${process.pid}-${Date.now()}`);
+  writeFileSync(
+    path.join(repo, "src", "d.test.ts"),
+    `import { expect, test } from "bun:test";
+import { existsSync, realpathSync } from "node:fs";
+test("probe stays absent", () => { expect(existsSync(${JSON.stringify(probe)})).toBe(false); });
+// The tracer's fs wrapper keeps realpathSync.native.
+test("realpathSync.native works", () => { expect(realpathSync.native(import.meta.dir)).toBeTruthy(); });
+`,
+  );
+  git(repo, "add", ".");
+  git(repo, "commit", "-q", "-m", "probe");
+  try {
+    expect(proctor(repo, ["run", "test"]).status).toBe(0);
+
+    // An unrelated edit: d stays cached, where a whole-tree fallback would rerun it.
+    writeFileSync(path.join(repo, "docs.md"), "# edited\n");
+    expect(proctor(repo, ["run", "test"]).status).toBe(0);
+    expect(readLogs().at(-1).rts).toMatchObject({ total: 4, hit: 3, ran: 1 });
+
+    // The path appears: d reruns and fails.
+    writeFileSync(probe, "1\n");
+    expect(proctor(repo, ["run", "test"]).status).not.toBe(0);
+  } finally {
+    rmSync(probe, { force: true });
+  }
+}, 30_000);
 
 test("partial-pass preservation caches passing files even when another file fails", () => {
   // Cold pass to establish traces.
@@ -474,6 +503,24 @@ test("new, create, and clone preserve PGlite instanceof identity and snapshot in
   );
 
   const res = proctor(repo, ["test", "src/pglite-identity.test.ts"], { PROCTOR_PGLITE_SNAP: "on" });
+  expect(res.status).toBe(0);
+});
+
+test("the RTS preload keeps promisify(execFile) and promisify(exec) resolving to { stdout, stderr }", () => {
+  writeFileSync(
+    path.join(repo, "src", "promisify.test.ts"),
+    `import { expect, test } from "bun:test";
+import { exec, execFile } from "node:child_process";
+import { promisify } from "node:util";
+
+test("promise forms", async () => {
+  expect(await promisify(execFile)("echo", ["hi"])).toEqual({ stdout: "hi\\n", stderr: "" });
+  expect(await promisify(exec)("echo there")).toEqual({ stdout: "there\\n", stderr: "" });
+});
+`,
+  );
+  const res = proctor(repo, ["test", "src/promisify.test.ts"]);
+  expect(res.stderr + res.stdout).toContain("1 pass");
   expect(res.status).toBe(0);
 });
 

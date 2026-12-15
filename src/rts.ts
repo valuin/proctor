@@ -6,48 +6,76 @@
 // plus base config/lockfile/node_modules/env/runtime context. Untraceable files
 // (subprocess, fetch, in-worktree writes, external reads) automatically fall
 // back to the full git working-tree hash so soundness is never compromised.
-//
-// Plain JS (Node + Bun compatible); types live in rts.d.ts.
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
   globSync,
-  mkdirSync,
   readdirSync,
   readFileSync,
   realpathSync,
-  renameSync,
   rmSync,
   statSync,
-  writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 
-import { casModeOf, computeCasKey, envForKey, runIsLive } from "./cas.js";
+import * as v from "valibot";
+
+import type { TestRunner } from "./bun-test.ts";
+import { computeCasKey, envForKey, VerdictKey, verdictKeyOf } from "./cas.ts";
+import { configOf, type GateTier } from "./config.ts";
+import type { GitPlace } from "./runs.ts";
+import { readJson, updateJson, writeAtomic } from "./store.ts";
+
+/** What one test file read in a traced run: the read-set its verdict is keyed on. */
+export const FileTrace = v.object({
+  v: v.literal(1),
+  file: v.string(),
+  files: v.array(v.string()),
+  missing: v.array(v.string()),
+  /** Absolute paths outside the worktree that the file looked up and found absent. */
+  absent: v.array(v.string()),
+  dirs: v.array(v.string()),
+  untraceable: v.nullable(v.string()),
+});
+export type FileTrace = v.InferOutput<typeof FileTrace>;
+
+const FileVerdict = v.object({
+  v: v.literal(1),
+  key: VerdictKey,
+  file: v.string(),
+  repo: v.optional(v.string()),
+  exit: v.literal(0),
+  ms: v.number(),
+  tests: v.number(),
+  assertions: v.number(),
+  skipped: v.number(),
+  at: v.string(),
+});
+export type FileVerdict = v.InferOutput<typeof FileVerdict>;
+
+export type JunitFileResult = {
+  file: string;
+  tests: number;
+  assertions: number;
+  failures: number;
+  errors: number;
+  skipped: number;
+  ms: number;
+  passed: boolean;
+};
 
 const execFileAsync = promisify(execFile);
 
-/** @type {Map<string, string>} */
-const versionCache = new Map();
+const versionCache = new Map<string, string>();
 
-/** @param {string} target @param {string | Buffer} data */
-function atomicWrite(target, data) {
-  const tmp = `${target}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 8)}`;
-  writeFileSync(tmp, data);
-  renameSync(tmp, target);
-}
+const shortHash = (s: string): string => createHash("sha256").update(s).digest("hex").slice(0, 24);
 
-/** @param {string} s */
-const shortHash = (s) => createHash("sha256").update(s).digest("hex").slice(0, 24);
-
-/** @type {import("./rts.d.ts").rtsModeOf} */
-export function rtsModeOf(env = process.env) {
-  if (env.PROCTOR_RTS === "off" || env.PROCTOR_RTS === "0") return "off";
-  const casMode = casModeOf(env);
-  if (casMode === "off") return "off";
-  return "on";
+/** Per-file test selection runs unless `PROCTOR_RTS` or the pass cache is off. */
+export function rtsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const config = configOf(env);
+  return config.PROCTOR_RTS && config.PROCTOR_CAS !== "off";
 }
 
 /**
@@ -55,19 +83,16 @@ export function rtsModeOf(env = process.env) {
  * (e.g. schema.ts, money.ts) are read and hashed at most once across 60+ files.
  */
 export class FileHasher {
-  /** @param {string} worktree */
-  constructor(worktree) {
+  worktree: string;
+  fileHashes = new Map<string, string | null>();
+  fileMtimes = new Map<string, number | null>();
+  dirHashes = new Map<string, string | null>();
+
+  constructor(worktree: string) {
     this.worktree = realpathSync(worktree);
-    /** @type {Map<string, string | null>} */
-    this.fileHashes = new Map();
-    /** @type {Map<string, number | null>} */
-    this.fileMtimes = new Map();
-    /** @type {Map<string, string | null>} */
-    this.dirHashes = new Map();
   }
 
-  /** @param {string} rel @returns {string | null} */
-  hashFile(rel) {
+  hashFile(rel: string): string | null {
     if (this.fileHashes.has(rel)) return this.fileHashes.get(rel) ?? null;
     const full = path.join(this.worktree, rel);
     try {
@@ -88,14 +113,12 @@ export class FileHasher {
     }
   }
 
-  /** @param {string} rel @returns {boolean} */
-  exists(rel) {
+  exists(rel: string): boolean {
     const full = path.join(this.worktree, rel);
     return statSync(full, { throwIfNoEntry: false }) !== undefined;
   }
 
-  /** @param {string} rel @returns {number | null} */
-  mtimeMs(rel) {
+  mtimeMs(rel: string): number | null {
     if (this.fileMtimes.has(rel)) return this.fileMtimes.get(rel) ?? null;
     const st = statSync(path.join(this.worktree, rel), { throwIfNoEntry: false });
     const ms = st ? st.mtimeMs : null;
@@ -103,8 +126,7 @@ export class FileHasher {
     return ms;
   }
 
-  /** @param {string} rel @returns {string | null} */
-  hashDir(rel) {
+  hashDir(rel: string): string | null {
     if (this.dirHashes.has(rel)) return this.dirHashes.get(rel) ?? null;
     const full = rel === "." ? this.worktree : path.join(this.worktree, rel);
     try {
@@ -119,8 +141,7 @@ export class FileHasher {
   }
 }
 
-/** @param {string} bin */
-async function runtimeVersion(bin) {
+async function runtimeVersion(bin: string): Promise<string> {
   const base = path.basename(bin);
   const cached = versionCache.get(base);
   if (cached !== undefined) return cached;
@@ -134,8 +155,7 @@ async function runtimeVersion(bin) {
   return ver;
 }
 
-/** @param {string} full */
-const statStamp = (full) => {
+const statStamp = (full: string): string => {
   try {
     const st = statSync(full, { bigint: true });
     return `${st.size}:${st.mtimeNs}`;
@@ -147,12 +167,9 @@ const statStamp = (full) => {
 /**
  * Fingerprints root/workspace config files (package.json, tsconfig.json, bunfig.toml,
  * bun.lock) and node_modules install markers that affect module resolution globally.
- * @param {string} worktree
- * @param {FileHasher} hasher
  */
-function configAndDepsFingerprint(worktree, hasher) {
-  /** @type {string[]} */
-  const parts = [];
+function configAndDepsFingerprint(worktree: string, hasher: FileHasher): string {
+  const parts: string[] = [];
   const lockfiles = ["bun.lock", "bun.lockb", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"];
   let hasLockfile = false;
   for (const rel of lockfiles) {
@@ -181,7 +198,7 @@ function configAndDepsFingerprint(worktree, hasher) {
   // Also cover immediate workspace package configs (`apps/*/package.json`, `packages/*/tsconfig.json`, etc.).
   for (const parent of ["apps", "packages"]) {
     const dir = path.join(worktree, parent);
-    let children;
+    let children: import("node:fs").Dirent[];
     try {
       children = readdirSync(dir, { withFileTypes: true });
     } catch {
@@ -205,8 +222,23 @@ function configAndDepsFingerprint(worktree, hasher) {
   return createHash("sha256").update(parts.sort().join("\n")).digest("hex");
 }
 
-/** @type {import("./rts.d.ts").computeBaseContextHash} */
-export async function computeBaseContextHash({ worktree, cwd, bunBin, keyFlags, runner, env = process.env, hasher }) {
+export async function computeBaseContextHash({
+  worktree,
+  cwd,
+  bunBin,
+  keyFlags,
+  runner,
+  env = process.env,
+  hasher,
+}: {
+  worktree: string;
+  cwd: string;
+  bunBin: string;
+  keyFlags: string[];
+  runner?: TestRunner;
+  env?: NodeJS.ProcessEnv;
+  hasher: FileHasher;
+}): Promise<string> {
   const realWorktree = realpathSync(worktree);
   const realCwd = realpathSync(cwd);
   const relCwd = path.relative(realWorktree, realCwd).split(path.sep).join("/") || ".";
@@ -227,15 +259,11 @@ export async function computeBaseContextHash({ worktree, cwd, bunBin, keyFlags, 
  * Hashes a repo test runner's words and the files its `inputs` globs match. No trace sees
  * what the runner reads before `bun test` starts (a migrated test database, say), so a
  * change to any input re-runs every test that goes through the runner.
- * @param {import("./bun-test.d.ts").TestRunner} runner
- * @param {string} worktree
- * @param {string} cwd
- * @param {FileHasher} hasher
  */
-function runnerFingerprint(runner, worktree, cwd, hasher) {
+function runnerFingerprint(runner: TestRunner, worktree: string, cwd: string, hasher: FileHasher): string {
   const h = createHash("sha256");
   h.update(`cmd:${JSON.stringify(runner.command)}\n`);
-  const files = new Set();
+  const files = new Set<string>();
   for (const pattern of runner.inputs) {
     for (const match of globSync(pattern, { cwd, exclude: (name) => name === "node_modules" })) {
       files.add(path.relative(worktree, path.join(cwd, match)).split(path.sep).join("/"));
@@ -252,13 +280,16 @@ function runnerFingerprint(runner, worktree, cwd, hasher) {
  * Computes a sound per-file verdict key from a trace manifest and current working tree.
  * Returns undefined if a previously read file is now missing or a previously missing file
  * now exists (signaling the trace must be re-executed to discover its new read-set).
- * @param {{
- *   baseContextHash: string,
- *   trace: import("./rts.d.ts").FileTrace,
- *   hasher: FileHasher,
- * }} args
  */
-export function computeTraceVerdictKey({ baseContextHash, trace, hasher }) {
+export function computeTraceVerdictKey({
+  baseContextHash,
+  trace,
+  hasher,
+}: {
+  baseContextHash: string;
+  trace: FileTrace;
+  hasher: FileHasher;
+}): VerdictKey | undefined {
   if (trace.untraceable) return undefined;
   const h = createHash("sha256");
   h.update("proctor-rts-verdict:v1\n");
@@ -273,126 +304,77 @@ export function computeTraceVerdictKey({ baseContextHash, trace, hasher }) {
     if (hasher.exists(rel)) return undefined;
     h.update(`m:${rel}\n`);
   }
+  for (const abs of trace.absent) {
+    if (existsSync(abs)) return undefined;
+    h.update(`x:${abs}\n`);
+  }
   for (const rel of trace.dirs) {
     const digest = hasher.hashDir(rel);
     if (!digest) return undefined;
     h.update(`d:${rel}:${digest}\n`);
   }
-  return h.digest("hex").slice(0, 32);
+  return verdictKeyOf(h);
 }
 
-/**
- * @param {string} casDir
- * @param {string} repoId
- * @param {string} relFile
- */
-function tracePath(casDir, repoId, relFile) {
+function tracePath(casDir: string, repoId: string, relFile: string): string {
   return path.join(casDir, "rts-traces", shortHash(repoId), `${shortHash(relFile)}.json`);
 }
 
-/** @param {string} casDir @param {string} verdictKey */
-function verdictPath(casDir, verdictKey) {
+function verdictPath(casDir: string, verdictKey: VerdictKey): string {
   return path.join(casDir, "rts-verdicts", `${verdictKey}.json`);
 }
 
-/** @param {string} casDir @param {string} verdictKey */
-function claimPath(casDir, verdictKey) {
+/** The lease (lease.js) on running one test file, so worktrees share the work of a missed file. */
+export function fileClaimFile(casDir: string, verdictKey: VerdictKey): string {
   return path.join(casDir, "rts-claims", `${verdictKey}.running`);
 }
 
-/** @type {import("./rts.d.ts").readFileTrace} */
-export function readFileTrace(casDir, repoId, relFile) {
-  try {
-    const raw = JSON.parse(readFileSync(tracePath(casDir, repoId, relFile), "utf8"));
-    if (raw?.v !== 1 || raw.file !== relFile) return undefined;
-    return raw;
-  } catch {
-    return undefined;
-  }
+export function readFileTrace(casDir: string, repoId: string, relFile: string): FileTrace | undefined {
+  const trace = readJson(tracePath(casDir, repoId, relFile), FileTrace);
+  return trace?.file === relFile ? trace : undefined;
 }
 
-/** @type {import("./rts.d.ts").writeFileTrace} */
-export function writeFileTrace(casDir, repoId, trace) {
+export function writeFileTrace(casDir: string, repoId: string, trace: FileTrace): boolean {
   try {
-    const target = tracePath(casDir, repoId, trace.file);
-    mkdirSync(path.dirname(target), { recursive: true });
-    atomicWrite(target, JSON.stringify(trace));
+    writeAtomic(tracePath(casDir, repoId, trace.file), JSON.stringify(trace));
     return true;
   } catch {
     return false;
   }
 }
 
-/** @type {import("./rts.d.ts").readFileVerdict} */
-export function readFileVerdict(casDir, verdictKey) {
-  try {
-    const raw = JSON.parse(readFileSync(verdictPath(casDir, verdictKey), "utf8"));
-    if (raw?.v !== 1 || raw.exit !== 0) return undefined;
-    return raw;
-  } catch {
-    return undefined;
-  }
+export function readFileVerdict(casDir: string, verdictKey: VerdictKey): FileVerdict | undefined {
+  return readJson(verdictPath(casDir, verdictKey), FileVerdict);
 }
 
-/** @type {import("./rts.d.ts").writeFileVerdict} */
-export function writeFileVerdict(casDir, verdictKey, verdict) {
+export function writeFileVerdict(
+  casDir: string,
+  verdictKey: VerdictKey,
+  verdict: Omit<FileVerdict, "v" | "key" | "at"> & { at?: string },
+): boolean {
   if (verdict.exit !== 0) return false;
   try {
-    const target = verdictPath(casDir, verdictKey);
-    mkdirSync(path.dirname(target), { recursive: true });
-    atomicWrite(target, JSON.stringify({ v: 1, key: verdictKey, ...verdict, at: verdict.at ?? new Date().toISOString() }));
+    writeAtomic(verdictPath(casDir, verdictKey), JSON.stringify({ v: 1, key: verdictKey, ...verdict, at: verdict.at ?? new Date().toISOString() }));
     return true;
   } catch {
     return false;
   }
 }
 
-/** @type {import("./rts.d.ts").dropFileVerdict} */
-export function dropFileVerdict(casDir, verdictKey) {
+export function dropFileVerdict(casDir: string, verdictKey: VerdictKey): void {
   rmSync(verdictPath(casDir, verdictKey), { force: true });
-}
-
-/** @type {import("./rts.d.ts").claimFileKey} */
-export function claimFileKey(casDir, verdictKey) {
-  const file = claimPath(casDir, verdictKey);
-  mkdirSync(path.dirname(file), { recursive: true });
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      writeFileSync(file, String(process.pid), { flag: "wx" });
-      return { leader: true };
-    } catch {
-      let holder = 0;
-      try {
-        holder = Number(readFileSync(file, "utf8"));
-      } catch {
-        continue;
-      }
-      if (runIsLive(holder)) return { leader: false, holder };
-      rmSync(file, { force: true });
-    }
-  }
-  return { leader: false, holder: 0 };
-}
-
-/** @type {import("./rts.d.ts").releaseFileKey} */
-export function releaseFileKey(casDir, verdictKey) {
-  const file = claimPath(casDir, verdictKey);
-  try {
-    if (Number(readFileSync(file, "utf8")) === process.pid) rmSync(file, { force: true });
-  } catch {
-    // Already released.
-  }
 }
 
 /**
  * Checks whether any file in `trace.files` was modified during or right around the test run,
  * preventing a mid-run edit from poisoning the verdict cache.
- * @param {import("./rts.d.ts").FileTrace} trace
- * @param {FileHasher} preHasher
- * @param {FileHasher} postHasher
- * @param {number} runStartedMs
  */
-export function traceStableAcrossRun(trace, preHasher, postHasher, runStartedMs) {
+export function traceStableAcrossRun(
+  trace: FileTrace,
+  preHasher: FileHasher,
+  postHasher: FileHasher,
+  runStartedMs: number,
+): boolean {
   for (const rel of trace.files) {
     const postHash = postHasher.hashFile(rel);
     if (!postHash) return false;
@@ -414,20 +396,17 @@ export function traceStableAcrossRun(trace, preHasher, postHasher, runStartedMs)
 /**
  * Parses Bun's `--reporter=junit` XML output to extract exact per-file pass/fail counts
  * and durations (zero dependencies).
- * @param {string} xmlText
- * @returns {Map<string, import("./rts.d.ts").JunitFileResult>}
  */
-export function parseJunitReport(xmlText) {
-  /** @type {Map<string, import("./rts.d.ts").JunitFileResult>} */
-  const results = new Map();
+export function parseJunitReport(xmlText: string): Map<string, JunitFileResult> {
+  const results = new Map<string, JunitFileResult>();
   // Match top-level file testsuites (they have `file="..."` and NO `line="..."` attribute,
   // whereas nested describe blocks include `line="..."`).
   const re = /<testsuite\s+([^>]+)>/g;
-  let match;
+  let match: RegExpExecArray | null;
   while ((match = re.exec(xmlText)) !== null) {
     const attrs = match[1] ?? "";
     if (/\bline="/.test(attrs)) continue;
-    const attr = (name) => {
+    const attr = (name: string): string | undefined => {
       const m = attrs.match(new RegExp(`\\b${name}="([^"]*)"`));
       return m ? m[1] : undefined;
     };
@@ -457,63 +436,62 @@ export function parseJunitReport(xmlText) {
 /**
  * Lazily computes a whole-tree fallback verdict key for untraceable files (e.g. tests
  * that spawn subprocesses or call fetch), reusing proctor's v3 git working-tree key.
- * @param {{ argv: string[], cwd: string, place: import("./runs.d.ts").GitPlace, tier: import("./cas.d.ts").GateTier, env: NodeJS.ProcessEnv }} args
  */
-export function makeWholeTreeKeyFactory({ argv, cwd, place, tier, env }) {
-  /** @type {Promise<string | undefined> | undefined} */
-  let pending;
-  return async (/** @type {string} */ relFile) => {
+export function makeWholeTreeKeyFactory({
+  argv,
+  cwd,
+  place,
+  tier,
+  env,
+}: {
+  argv: string[];
+  cwd: string;
+  place: GitPlace;
+  tier: GateTier;
+  env: NodeJS.ProcessEnv;
+}): (relFile: string) => Promise<VerdictKey | undefined> {
+  let pending: Promise<VerdictKey | undefined> | undefined;
+  return async (relFile) => {
     if (!pending) pending = computeCasKey({ argv, cwd, place, tier, env });
     const base = await pending;
     if (!base) return undefined;
-    return createHash("sha256").update(`proctor-rts-untraceable:v1\n${base}\n${relFile}`).digest("hex").slice(0, 32);
+    return verdictKeyOf(createHash("sha256").update(`proctor-rts-untraceable:v1\n${base}\n${relFile}`));
   };
 }
 
-/** @param {string} home @param {string} repoId @returns {Record<string, number>} */
-export function loadFileTimings(home, repoId) {
-  try {
-    const data = JSON.parse(readFileSync(path.join(home, "file-timings.json"), "utf8"));
-    return data?.[repoId] ?? {};
-  } catch {
-    return {};
-  }
+/** Each repo's per-file test durations (ms): `{ [repoId]: { [file]: ms } }`. */
+const FileTimings = v.record(v.string(), v.record(v.string(), v.number()));
+const timingsFile = (home: string) => path.join(home, "file-timings.json");
+
+export function loadFileTimings(home: string, repoId: string): Record<string, number> {
+  return readJson(timingsFile(home), FileTimings)?.[repoId] ?? {};
 }
 
-/** @param {string} home @param {string} repoId @param {Record<string, number>} updates */
-export function saveFileTimings(home, repoId, updates) {
+export function saveFileTimings(home: string, repoId: string, updates: Record<string, number>): void {
   if (Object.keys(updates).length === 0) return;
-  const file = path.join(home, "file-timings.json");
   try {
-    let data = {};
-    try {
-      data = JSON.parse(readFileSync(file, "utf8"));
-    } catch {
-      data = {};
-    }
-    const repoMap = data[repoId] ?? {};
-    for (const [rel, ms] of Object.entries(updates)) {
-      if (!Number.isFinite(ms) || ms < 0) continue;
-      const prev = repoMap[rel];
-      // Exponential moving average keeps estimates responsive without single-run noise.
-      repoMap[rel] = prev === undefined ? Math.round(ms) : Math.round(prev * 0.6 + ms * 0.4);
-    }
-    data[repoId] = repoMap;
-    mkdirSync(home, { recursive: true });
-    atomicWrite(file, JSON.stringify(data));
+    updateJson(timingsFile(home), FileTimings, (data = {}) => {
+      const repoMap = data[repoId] ?? {};
+      for (const [rel, ms] of Object.entries(updates)) {
+        if (!Number.isFinite(ms) || ms < 0) continue;
+        const prev = repoMap[rel];
+        // Exponential moving average keeps estimates responsive without single-run noise.
+        repoMap[rel] = prev === undefined ? Math.round(ms) : Math.round(prev * 0.6 + ms * 0.4);
+      }
+      return { ...data, [repoId]: repoMap };
+    });
   } catch {
     // Best-effort timing persistence.
   }
 }
 
-/** @param {string} casDir */
-export function rtsStats(casDir) {
-  const countDir = (sub) => {
+export function rtsStats(casDir: string): { verdictCount: number; traceCount: number; totalBytes: number } {
+  const countDir = (sub: string): { count: number; bytes: number } => {
     const dir = path.join(casDir, sub);
     if (!existsSync(dir)) return { count: 0, bytes: 0 };
     let count = 0;
     let bytes = 0;
-    const walk = (d) => {
+    const walk = (d: string): void => {
       for (const entry of readdirSync(d, { withFileTypes: true })) {
         const full = path.join(d, entry.name);
         try {

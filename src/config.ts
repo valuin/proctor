@@ -1,0 +1,136 @@
+// Every PROCTOR_* setting proctor reads, its default and the values it takes, in one
+// schema. Readers call `configOf(env)` and get typed values; none of them parses env.
+import * as v from "valibot";
+
+/** Which scheduling pool a job runs in. */
+export const Lane = v.picklist(["fast", "heavy"], "fast or heavy");
+export type Lane = v.InferOutput<typeof Lane>;
+
+/** Foreground (the main checkout) or background (a linked worktree, usually an agent). */
+export const Role = v.picklist(["fg", "bg"], "fg or bg");
+export type Role = v.InferOutput<typeof Role>;
+
+/** `gate` runs (e2e, land, playwright) never replay a cached pass made by an `inner` run. */
+export const GateTier = v.picklist(["inner", "gate"], "inner or gate");
+export type GateTier = v.InferOutput<typeof GateTier>;
+
+export const CasMode = v.picklist(["on", "off", "shadow", "force"], "on, off, shadow or force");
+export type CasMode = v.InferOutput<typeof CasMode>;
+
+const ClampMode = v.picklist(["on", "off", "hourly"], "on, off or hourly");
+
+const SWITCH = ["on", "off", "1", "0"] as const;
+const toSwitch = (s: (typeof SWITCH)[number]): boolean => s === "on" || s === "1";
+
+/** on or 1, off or 0. */
+const Switch = v.pipe(v.picklist(SWITCH, "on, off, 1 or 0"), v.transform(toSwitch));
+
+/** on, off or auto; auto leaves the choice to proctor. */
+const Tristate = v.pipe(
+  v.picklist([...SWITCH, "auto"], "auto, on, off, 1 or 0"),
+  v.transform((s): boolean | "auto" => (s === "auto" ? s : toSwitch(s))),
+);
+
+/** At most 15 digits, so every value is a safe integer. */
+const WholeNumber = v.pipe(v.string(), v.regex(/^\d{1,15}$/, "a whole number"), v.transform(Number));
+
+/** A whole number, or 0 (also `off`) for no limit. */
+const Limit = v.pipe(
+  v.string(),
+  v.regex(/^(off|\d{1,15})$/, "off or a whole number"),
+  v.transform((s) => (s === "off" ? 0 : Number(s))),
+);
+
+/** A cap on jobs at once: 0 (also `off`) for no cap, a whole number, or `auto` for proctor to pick. */
+const Cap = v.pipe(
+  v.string(),
+  v.regex(/^(off|auto|\d{1,15})$/, "off, auto or a whole number"),
+  v.transform((s): number | "auto" => (s === "auto" ? s : s === "off" ? 0 : Number(s))),
+);
+export type Cap = v.InferOutput<typeof Cap>;
+
+const CommaList = v.pipe(
+  v.string(),
+  v.transform((s) => s.split(",").map((item) => item.trim())),
+);
+
+const Env = v.object({
+  // Where things live.
+  PROCTOR_HOME: v.optional(v.string()),
+  PROCTOR_CAS_DIR: v.optional(v.string()),
+  PROCTOR_TRACE_DIR: v.optional(v.string()),
+  PROCTOR_WORKTREE: v.optional(v.string()),
+
+  // How a job is classified.
+  PROCTOR_LANE: v.optional(Lane),
+  PROCTOR_ROLE: v.optional(Role),
+  PROCTOR_TIER: v.optional(GateTier),
+  PROCTOR_CLAMP: v.optional(ClampMode, "off"),
+
+  // Slots: how many jobs run at once.
+  PROCTOR_SLOTS: v.optional(Cap, "off"),
+  PROCTOR_FAST_SLOTS: v.optional(Cap),
+  PROCTOR_HEAVY_SLOTS: v.optional(Cap),
+  /** End-to-end runs at once, inside the heavy lane's cap; each starts its own servers and browsers. */
+  PROCTOR_E2E_SLOTS: v.optional(Limit, "1"),
+  /** `bun test --parallel` workers per job; auto splits a budget from cores, memory and pressure. */
+  PROCTOR_PARALLEL: v.optional(Cap, "auto"),
+
+  // The pass cache and per-file test selection.
+  PROCTOR_CAS: v.optional(CasMode, "on"),
+  /** Rerun one cache hit in every N instead of replaying it, and log whether the real run agreed; 0 never reruns. */
+  PROCTOR_CAS_VERIFY: v.optional(WholeNumber, "10"),
+  PROCTOR_CAS_QUIET: v.optional(Switch, "off"),
+  PROCTOR_RTS: v.optional(Switch, "on"),
+  /** Capture a job's output even when no verdict will be saved. */
+  PROCTOR_TEE: v.optional(Switch, "off"),
+
+  // Services and cleanup.
+  PROCTOR_WARM: v.optional(Switch, "on"),
+  PROCTOR_SWEEP: v.optional(Switch, "on"),
+  PROCTOR_SWEEP_MAX_AGE_MIN: v.optional(WholeNumber, "120"),
+  PROCTOR_PGLITE_SNAP: v.optional(Tristate, "auto"),
+  PROCTOR_PGLITE_GC: v.optional(Switch, "on"),
+
+  // The remote lane, and the remote-git program it usually runs.
+  PROCTOR_REMOTE: v.optional(v.string()),
+  /** Narrows the remote lane to these repositories; unset, every repository can use it. */
+  PROCTOR_REMOTE_REPOS: v.optional(CommaList),
+  PROCTOR_REMOTE_FORCE: v.optional(Switch, "off"),
+  PROCTOR_REMOTE_CORES: v.optional(WholeNumber),
+  PROCTOR_REMOTE_HOST: v.optional(v.string()),
+  PROCTOR_REMOTE_SSH: v.optional(v.string(), "ssh"),
+  PROCTOR_REMOTE_PERSIST: v.optional(v.string(), "10m"),
+  PROCTOR_REMOTE_WAKE: v.optional(v.string()),
+  PROCTOR_REMOTE_SLOTS: v.optional(Cap, "auto"),
+  PROCTOR_REMOTE_FETCH: v.optional(Switch, "on"),
+  /** Seconds the upload may take once the remote reads it; 0 for no limit. */
+  PROCTOR_REMOTE_UPLOAD_LIMIT: v.optional(Limit, "60"),
+  PROCTOR_REMOTE_TIMING: v.optional(Switch, "off"),
+  PROCTOR_REMOTE_CACHE: v.optional(v.string()),
+  PROCTOR_REMOTE_CWD: v.optional(v.string(), "."),
+});
+export type Config = v.InferOutput<typeof Env>;
+type Key = keyof v.InferInput<typeof Env>;
+
+/**
+ * The PROCTOR_* settings in `env`, parsed. An empty value counts as unset, so `PROCTOR_X= cmd`
+ * clears a setting. A value outside what a setting takes throws, naming every such setting.
+ */
+export function configOf(env: NodeJS.ProcessEnv = process.env): Config {
+  const set: Partial<Record<Key, string>> = {};
+  for (const key of Object.keys(Env.entries) as Key[]) {
+    const value = env[key];
+    if (value) set[key] = value;
+  }
+  const result = v.safeParse(Env, set);
+  if (result.success) return result.output;
+  throw new Error(
+    result.issues
+      .map((issue) => {
+        const key = issue.path?.[0]?.key as Key;
+        return `${key} must be ${issue.message}, not ${JSON.stringify(set[key])}`;
+      })
+      .join("\n"),
+  );
+}

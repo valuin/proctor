@@ -15,8 +15,11 @@
 // so a run costs one round trip on top of the job. One job at a time runs in each remote worktree,
 // and only so many at once on the host: a job past that waits there for a slot.
 //
-// The job reads no input: its stdin carries the objects. Exits with the command's exit code, or 75
-// when the job never started there: the host did not answer, or the upload took too long.
+// The job reads no input: its stdin carries the objects, then a line every few seconds while this
+// end is alive. When that input ends, or goes quiet for 30s, the remote stops the job and
+// everything it started, so a dropped connection leaves nothing running there to hold the worktree.
+// Exits with the command's exit code, or 75 when the job never started there: the host did not
+// answer, or the upload took too long.
 // With --runtime it syncs nothing and prints one line naming the host, its OS and <bin>'s
 // version there, which proctor keys the run's cached pass on.
 //
@@ -24,37 +27,50 @@
 //   PROCTOR_REMOTE_SSH           SSH command (default: ssh); must take OpenSSH's -o options
 //   PROCTOR_REMOTE_WAKE          command to run once when the host doesn't answer, e.g. to resume a paused VM
 //   PROCTOR_REMOTE_PERSIST       how long the shared connection stays open after its last run (default: 10m)
-//   PROCTOR_REMOTE_SLOTS         jobs the host runs at once: a whole number, off, or auto (default: a quarter of its cores)
+//   PROCTOR_REMOTE_SLOTS         jobs the host runs at once: a whole number, off (or 0), or auto (default: a quarter of its cores)
 //   PROCTOR_REMOTE_FETCH=off     send pushed commits from here too, instead of the remote fetching them
 //   PROCTOR_REMOTE_UPLOAD_LIMIT  seconds the upload may take once the remote reads it (default: 60; 0 for no limit)
 //   PROCTOR_REMOTE_TIMING=1      print how long connecting, the snapshot, the sync and the job took
-import { execFile, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { execFile, spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { existsSync, mkdirSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
-import { copyIndex, ignoredInputs } from "./cas.js";
-import { NOT_STARTED } from "./remote.js";
+import * as v from "valibot";
+
+import { copyIndex, ignoredInputs } from "./cas.ts";
+import { type Config, configOf } from "./config.ts";
+import { NOT_STARTED } from "./remote.ts";
+import { readJson, writeAtomic } from "./store.ts";
 
 const execFileAsync = promisify(execFile);
 const HISTORY_DEPTH = 30;
 const HEADER = "PROCTOR-LINK ";
+/** Once the job runs, this end writes a line this often; the remote stops a job whose lines stop for QUIET_S. */
+const BEAT_MS = 5000;
+const QUIET_S = 30;
 
-/** @param {string} s */
-export const shq = (s) => `'${s.replace(/'/g, "'\\''")}'`;
+/** What the remote confirmed it holds after the last run. */
+export type Synced = { tree: string; sha: string };
 
-/** @type {import("./remote-git.d.ts").sshArgv} */
-export function sshArgv(env = process.env) {
+/** Quotes one word for a POSIX shell. */
+export const shq = (s: string): string => `'${s.replace(/'/g, "'\\''")}'`;
+
+/**
+ * The SSH command with the options that keep one connection per host open between runs
+ * (`PROCTOR_REMOTE_SSH`, default `ssh`; `PROCTOR_REMOTE_PERSIST`, default `10m`).
+ */
+export function sshArgv({ PROCTOR_REMOTE_SSH, PROCTOR_REMOTE_PERSIST }: Config): string[] {
   // Under /tmp, not the cache folder: a unix socket path holds about 100 bytes, and ssh adds 17 of its own.
   const muxDir = `/tmp/proctor-${process.getuid?.() ?? "mux"}`;
   mkdirSync(muxDir, { recursive: true, mode: 0o700 });
   return [
-    ...(env.PROCTOR_REMOTE_SSH ?? "ssh").split(/\s+/).filter(Boolean),
+    ...PROCTOR_REMOTE_SSH.split(/\s+/).filter(Boolean),
     "-o", "ControlMaster=auto",
     "-o", `ControlPath=${muxDir}/%C`,
-    "-o", `ControlPersist=${env.PROCTOR_REMOTE_PERSIST ?? "10m"}`,
+    "-o", `ControlPersist=${PROCTOR_REMOTE_PERSIST}`,
     "-o", "ServerAliveInterval=15",
     "-o", "ServerAliveCountMax=2",
   ];
@@ -63,21 +79,34 @@ export function sshArgv(env = process.env) {
 /**
  * The commits among `sha`'s newest `HISTORY_DEPTH` that have a parent outside them. The remote
  * lists them in `.git/shallow`, so its history ends there.
- * @type {import("./remote-git.d.ts").shallowTails}
  */
-export function shallowTails(revListParents) {
+export function shallowTails(revListParents: string): string[] {
   const rows = revListParents.split("\n").filter(Boolean).map((row) => row.split(" "));
   const inside = new Set(rows.map((row) => row[0]));
-  return rows.filter((row) => row.slice(1).some((parent) => !inside.has(parent))).map((row) => /** @type {string} */ (row[0]));
+  return rows.filter((row) => row.slice(1).some((parent) => !inside.has(parent))).map((row) => row[0]!);
 }
 
 /**
  * What to send for a snapshot, given what the remote confirmed last time.
  * `none`: it has the tree already. `loose`: HEAD stayed, so the tree's new objects go as a thin
  * pack against the last tree. `pack`: HEAD moved or nothing is known, so HEAD's history goes too.
- * @type {import("./remote-git.d.ts").planSync}
+ * With `pushed` (a commit origin has), the remote fetches that from origin itself and only
+ * the commits after it go, with `fetch` set to it; without, HEAD's history down to `tails` goes too.
+ * `revs` is the input for `git pack-objects --revs`.
  */
-export function planSync({ last, tree, sha, tails, pushed = "" }) {
+export function planSync({
+  last,
+  tree,
+  sha,
+  tails,
+  pushed = "",
+}: {
+  last: Synced | undefined;
+  tree: string;
+  sha: string;
+  tails: string[];
+  pushed?: string;
+}): { mode: "none" | "loose" | "pack"; revs: string; fetch: string } {
   if (last && last.tree === tree && last.sha === sha) return { mode: "none", revs: "", fetch: "" };
   if (last && last.sha === sha) return { mode: "loose", revs: `${tree}\n^${last.tree}\n`, fetch: "" };
   const known = last ? [`^${last.tree}`] : [];
@@ -91,10 +120,9 @@ export function planSync({ last, tree, sha, tails, pushed = "" }) {
 /**
  * The newest commit in HEAD's history that origin has (through HEAD's upstream there, or
  * origin's default branch), and origin's URL. Empty when there is none.
- * @type {import("./remote-git.d.ts").pushedBase}
  */
-export async function pushedBase(worktree) {
-  const run = (/** @type {string[]} */ args) => git(worktree, args).catch(() => "");
+export async function pushedBase(worktree: string): Promise<{ sha: string; url: string }> {
+  const run = (args: string[]) => git(worktree, args).catch(() => "");
   const url = await run(["remote", "get-url", "origin"]);
   if (!url) return { sha: "", url: "" };
   const upstream = await run(["rev-parse", "--symbolic-full-name", "@{upstream}"]);
@@ -109,11 +137,46 @@ export async function pushedBase(worktree) {
 /**
  * The shell command the remote runs: take the objects from stdin, check the tree out, install
  * dependencies when their manifests changed, print one header line, then run the job.
- * @type {import("./remote-git.d.ts").remoteCommand}
+ * It reads the pack from stdin, checks `tree` out, moves HEAD to `sha`, runs `bun install` when
+ * bun.lock or a package.json changed, prints `PROCTOR-LINK ok` and runs `argv` from `cwd`. With
+ * `slots` a number or `auto` (a quarter of the host's cores), it first waits for one of that many
+ * host-wide slots, printing `PROCTOR-LINK wait` each second. While another job holds this
+ * worktree it prints `PROCTOR-LINK held` each second. The job runs in the background, watched: the
+ * end of stdin, or no line on it for QUIET_S seconds, stops the job and every process under it.
+ * It prints `PROCTOR-LINK resync` and exits 96 when it lacks the tree `base` the pack builds on.
+ * With `fetch`, it first fetches that commit from `url` (history cut at 30 commits) unless it has
+ * it, and prints `PROCTOR-LINK nofetch` and exits 95 when that fails. It prints `PROCTOR-LINK recv`
+ * just before it reads the pack.
  */
-export function remoteCommand({ dir, base, tree, sha, mode, tails, slots, cwd, fetch = "", url = "", argv }) {
+export function remoteCommand({
+  dir,
+  base,
+  tree,
+  sha,
+  mode,
+  tails,
+  slots,
+  cwd,
+  fetch = "",
+  url = "",
+  argv,
+}: {
+  dir: string;
+  base: string | undefined;
+  tree: string;
+  sha: string;
+  mode: "none" | "loose" | "pack";
+  tails: string[];
+  slots: string;
+  cwd: string;
+  fetch?: string;
+  url?: string;
+  argv: string[];
+}): string {
   const script = `
 base=$1 tree=$2 sha=$3 mode=$4 shallow=$5 slots=$6 cwd=$7 fetch=$8 url=$9; shift 9
+exec 9>.proctor-lock
+until flock -n 9; do echo "${HEADER}held" || exit 98; sleep 1; done
 [ -d .git ] || { git init -q . && echo ".proctor-*" >>.git/info/exclude; } || exit 97
 if [ "$base" != - ] && ! git cat-file -e "$base^{tree}" 2>/dev/null; then echo "${HEADER}resync"; exit 96; fi
 # Pushed history comes from origin on this machine's own link; stdin stays for the pack.
@@ -157,18 +220,34 @@ if [ "$slots" != off ]; then
   do echo "${HEADER}wait" || exit 98; sleep 1; done
 fi
 echo "${HEADER}ok"
-cd "$cwd" && exec "$@" </dev/null
+beat=$PWD/.git/proctor-beat
+cd "$cwd" || exit 1
+# Nothing on the host ends a job whose connection dropped, so stdin is watched instead. The job
+# and the watchers don't hold the worktree lock or the slot: what they leave behind can't block the next job.
+exec 3<&0
+"$@" </dev/null 3<&- 8>&- 9>&- & job=$!
+stop() {
+  pids=$(ps -A -o pid= -o ppid= | awk -v root=$job '{ up[$1] = $2 } END { for (p in up) { q = p; while (q in up && q != root) q = up[q]; if (q == root) print p } }')
+  kill -TERM $pids 2>/dev/null
+  (sleep 5; kill -KILL $pids 2>/dev/null) &
+}
+echo 0 >"$beat"
+{ n=0; while read -r _; do n=$((n + 1)); echo $n >"$beat"; done; stop; } <&3 3<&- >/dev/null 2>&1 8>&- 9>&- &
+reader=$!
+{ last=; while sleep ${QUIET_S}; now=$(cat "$beat"); [ "$now" != "$last" ]; do last=$now; done; stop; } </dev/null 3<&- >/dev/null 2>&1 8>&- 9>&- &
+quiet=$!
+wait $job; code=$?
+kill $reader $quiet 2>/dev/null
+exit $code
 `;
   const args = [base ?? "-", tree, sha || "-", mode, tails.join(" ") || "-", slots, cwd || ".", fetch || "-", url || "-", ...argv];
-  return `mkdir -p ${shq(dir)} && cd ${shq(dir)} && exec flock .proctor-lock sh -c ${shq(script)} proctor-link ${args.map(shq).join(" ")}`;
+  return `mkdir -p ${shq(dir)} && cd ${shq(dir)} && exec sh -c ${shq(script)} proctor-link ${args.map(shq).join(" ")}`;
 }
 
-/** @param {string} label */
-const runtimeCommand = (label, /** @type {string} */ bin) =>
+const runtimeCommand = (label: string, bin: string) =>
   `v=$(${shq(bin)} --version 2>/dev/null | head -n 1); echo ${shq(label)} "$(uname -sm) \${v:-unknown}"`;
 
-/** @param {string} cwd @param {string[]} args @param {NodeJS.ProcessEnv} [env] @param {string} [input] */
-async function git(cwd, args, env, input) {
+async function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv, input?: string): Promise<string> {
   const run = execFileAsync("git", args, { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, ...(env && { env }) });
   if (input !== undefined) run.child.stdin?.end(input);
   return (await run).stdout.trim();
@@ -177,10 +256,9 @@ async function git(cwd, args, env, input) {
 /**
  * Writes the working tree as a tree object without touching the worktree's own index: tracked
  * and untracked files, plus the gitignored inputs. The index it builds is kept in `indexFile`,
- * so the next snapshot hashes only the files that changed.
- * @type {import("./remote-git.d.ts").snapshotTree}
+ * so the next snapshot hashes only the files that changed. Returns the tree's id.
  */
-export async function snapshotTree({ worktree, indexFile }) {
+export async function snapshotTree({ worktree, indexFile }: { worktree: string; indexFile: string }): Promise<string> {
   const tmp = `${indexFile}.${process.pid}`;
   try {
     if (existsSync(indexFile)) copyIndex(indexFile, tmp);
@@ -201,34 +279,28 @@ export async function snapshotTree({ worktree, indexFile }) {
   }
 }
 
-/** @param {string[]} ssh @param {string} host @param {string[]} extra */
-const sshOk = (ssh, host, extra) => spawnSync(ssh[0] ?? "ssh", [...ssh.slice(1), ...extra, host, "true"], { stdio: "ignore" }).status === 0;
+const sshOk = (ssh: string[], host: string, extra: string[]) => spawnSync(ssh[0] ?? "ssh", [...ssh.slice(1), ...extra, host, "true"], { stdio: "ignore" }).status === 0;
 
-/** Sends the shared connection a control command (`check`, `stop`, `exit`). @param {string[]} ssh @param {string} host @param {string} order */
-const master = (ssh, host, order) => spawnSync(ssh[0] ?? "ssh", [...ssh.slice(1), "-O", order, host], { stdio: "ignore" }).status === 0;
+/** Sends the shared connection a control command (`check`, `stop`, `exit`). */
+const master = (ssh: string[], host: string, order: string) => spawnSync(ssh[0] ?? "ssh", [...ssh.slice(1), "-O", order, host], { stdio: "ignore" }).status === 0;
 
 /**
  * Makes sure the shared connection is up, waking the host once when it doesn't answer.
- * @param {string[]} ssh @param {string} host @param {NodeJS.ProcessEnv} env
  */
-function connect(ssh, host, env) {
+function connect(ssh: string[], host: string, wake: string | undefined): boolean {
   if (master(ssh, host, "check")) return true;
   // A connection left from before the host paused refuses new sessions, so it goes first.
   master(ssh, host, "exit");
   if (sshOk(ssh, host, ["-o", "ConnectTimeout=8"])) return true;
-  if (!env.PROCTOR_REMOTE_WAKE) return false;
-  spawnSync("sh", ["-c", env.PROCTOR_REMOTE_WAKE], { stdio: ["ignore", 2, 2] });
+  if (!wake) return false;
+  spawnSync("sh", ["-c", wake], { stdio: ["ignore", 2, 2] });
   return sshOk(ssh, host, ["-o", "ConnectTimeout=20"]);
 }
 
-/** @param {string} file */
-function readJson(file) {
-  try {
-    return JSON.parse(readFileSync(file, "utf8"));
-  } catch {
-    return undefined;
-  }
-}
+/** What the remote last received from this worktree. */
+const LastSync = v.object({ host: v.string(), tree: v.string(), sha: v.string() });
+/** When fetching from origin last failed for a host, so it is not tried again for a while. */
+const FetchFailed = v.object({ host: v.string(), at: v.number() });
 
 /**
  * Sends the snapshot and runs the job in one SSH command. Resolves with the job's exit code, or
@@ -237,37 +309,49 @@ function readJson(file) {
  * the connection failed before the remote answered, and `slow` when the remote was reading the
  * pack but it had not all gone after `limitMs`. `children` holds the running processes, so a signal
  * can reach them.
- * @param {{ ssh: string[], host: string, worktree: string, command: string, plan: { mode: string, revs: string },
- *   limitMs: number, children: Set<import("node:child_process").ChildProcess>, onSynced: () => void }} args
- * @returns {Promise<{ again: "resync" | "nofetch" | "lost" | "slow" } | { again: undefined, code: number, signal: NodeJS.Signals | null }>}
  */
-function runOnce({ ssh, host, worktree, command, plan, limitMs, children, onSynced }) {
+function runOnce({
+  ssh,
+  host,
+  worktree,
+  command,
+  plan,
+  limitMs,
+  children,
+  onSynced,
+}: {
+  ssh: string[];
+  host: string;
+  worktree: string;
+  command: string;
+  plan: { mode: string; revs: string };
+  limitMs: number;
+  children: Set<ChildProcess>;
+  onSynced: () => void;
+}): Promise<{ again: "resync" | "nofetch" | "lost" | "slow" } | { again: undefined; code: number; signal: NodeJS.Signals | null }> {
   const child = spawn(ssh[0] ?? "ssh", [...ssh.slice(1), host, command], { stdio: ["pipe", "pipe", "inherit"] });
   children.add(child);
   child.stdin.on("error", () => {});
-  /** @type {import("node:child_process").ChildProcess | undefined} */
-  let pack;
+  let pack: ChildProcess | undefined;
+  // stdin stays open until ssh exits: once the job runs, its end tells the remote this side is gone.
   let sent = plan.mode === "none";
-  if (sent) {
-    child.stdin.end();
-  } else {
+  if (!sent) {
     pack = spawn("git", ["pack-objects", "--revs", "--thin", "--stdout", "-q"], { cwd: worktree, stdio: ["pipe", "pipe", "inherit"] });
     children.add(pack);
     pack.stdin?.end(plan.revs);
     pack.stdout?.on("end", () => (sent = true));
-    pack.stdout?.pipe(child.stdin);
-    pack.on("close", () => children.delete(/** @type {import("node:child_process").ChildProcess} */ (pack)));
+    pack.stdout?.pipe(child.stdin, { end: false });
+    pack.on("close", () => children.delete(pack!));
   }
+  let started: number | undefined;
+  let beat: ReturnType<typeof setInterval> | undefined;
 
-  /** @type {"resync" | "nofetch" | "slow" | undefined} */
-  let again;
+  let again: "resync" | "nofetch" | "slow" | undefined;
   let waiting = false;
-  /** @type {ReturnType<typeof setTimeout> | undefined} */
-  let deadline;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
   // Header lines come before anything the job prints; output without them is an error passing through.
-  /** @type {Buffer | undefined} */
-  let head = Buffer.alloc(0);
-  child.stdout.on("data", (/** @type {Buffer} */ chunk) => {
+  let head: Buffer | undefined = Buffer.alloc(0);
+  child.stdout.on("data", (chunk: Buffer) => {
     if (head === undefined) return void process.stdout.write(chunk);
     head = Buffer.concat([head, chunk]);
     for (;;) {
@@ -288,8 +372,11 @@ function runOnce({ ssh, host, worktree, command, plan, limitMs, children, onSync
         head = head.subarray(end + 1);
         continue;
       }
-      if (line === `${HEADER}wait`) {
-        if (!waiting) process.stderr.write(`[proctor remote] waiting for a slot on ${host}\n`);
+      if (line === `${HEADER}wait` || line === `${HEADER}held`) {
+        if (!waiting) {
+          const what = line === `${HEADER}wait` ? "a slot" : "the job before this one in the same worktree";
+          process.stderr.write(`[proctor remote] waiting for ${what} on ${host}\n`);
+        }
         waiting = true;
         head = head.subarray(end + 1);
         continue;
@@ -298,25 +385,40 @@ function runOnce({ ssh, host, worktree, command, plan, limitMs, children, onSync
       head = undefined;
       if (line === `${HEADER}resync`) again = "resync";
       else if (line === `${HEADER}nofetch`) again = "nofetch";
-      else if (line === `${HEADER}ok`) onSynced();
+      else if (line === `${HEADER}ok`) {
+        started = Date.now();
+        beat = setInterval(() => child.stdin.write("\n"), BEAT_MS);
+        onSynced();
+      }
       if (rest.length > 0) process.stdout.write(rest);
       return;
     }
   });
-  return new Promise((resolve) => {
+  return new Promise<Awaited<ReturnType<typeof runOnce>>>((resolve) => {
     child.on("error", (error) => {
       clearTimeout(deadline);
+      clearInterval(beat);
       process.stderr.write(`proctor remote: ${ssh[0]}: ${error.message}\n`);
       resolve({ again: undefined, code: 255, signal: null });
     });
     child.on("close", (code, signal) => {
       clearTimeout(deadline);
+      clearInterval(beat);
+      child.stdin.destroy();
       children.delete(child);
       if (head?.length) process.stdout.write(head);
       if (again) resolve({ again });
       // ssh itself exits 255, and nothing came back: the connection is gone, not the job.
       else if (code === 255 && head !== undefined && !waiting) resolve({ again: "lost" });
-      else resolve({ again: undefined, code: code ?? 1, signal });
+      else {
+        if (code === 255 && started !== undefined) {
+          const s = Math.round((Date.now() - started) / 1000);
+          process.stderr.write(
+            `proctor remote: ssh exited 255 ${s}s into the job: the connection to ${host} dropped (${host} stops the job within ${QUIET_S}s), or the job itself exited 255\n`,
+          );
+        }
+        resolve({ again: undefined, code: code ?? 1, signal });
+      }
     });
   });
 }
@@ -324,33 +426,32 @@ function runOnce({ ssh, host, worktree, command, plan, limitMs, children, onSync
 /** After a failed fetch, the remote is not asked to fetch again for this long. */
 const FETCH_RETRY_MS = 60 * 60 * 1000;
 
-/** @param {string[]} raw @param {NodeJS.ProcessEnv} env */
-async function main(raw, env) {
+async function main(raw: string[], env: NodeJS.ProcessEnv): Promise<number> {
   const probe = raw[0] === "--runtime";
   const [worktreeArg, dashes, ...argv] = probe ? raw.slice(1) : raw;
   if (!worktreeArg || dashes !== "--" || argv.length === 0) {
     process.stderr.write("usage: remote-git [--runtime] <worktree> -- <command...>\n");
     return 2;
   }
-  const host = env.PROCTOR_REMOTE_HOST;
+  let config: Config;
+  try {
+    config = configOf(env);
+  } catch (error) {
+    process.stderr.write(`proctor remote: ${(error as Error).message}\n`);
+    return 2;
+  }
+  const host = config.PROCTOR_REMOTE_HOST;
   if (!host) {
     process.stderr.write("proctor remote: set PROCTOR_REMOTE_HOST\n");
     return 2;
   }
-  const slots = env.PROCTOR_REMOTE_SLOTS ?? "auto";
-  if (slots !== "auto" && slots !== "off" && !/^[1-9]\d*$/.test(slots)) {
-    process.stderr.write("proctor remote: PROCTOR_REMOTE_SLOTS takes a whole number from 1, off or auto\n");
-    return 2;
-  }
-  const limit = env.PROCTOR_REMOTE_UPLOAD_LIMIT ?? "60";
-  if (!/^\d+$/.test(limit)) {
-    process.stderr.write("proctor remote: PROCTOR_REMOTE_UPLOAD_LIMIT takes whole seconds, 0 for no limit\n");
-    return 2;
-  }
-  const timing = env.PROCTOR_REMOTE_TIMING === "1";
+  // The remote script takes off, auto or a count of at least 1.
+  const slots = config.PROCTOR_REMOTE_SLOTS === 0 ? "off" : String(config.PROCTOR_REMOTE_SLOTS);
+  const limit = config.PROCTOR_REMOTE_UPLOAD_LIMIT;
+  const timing = config.PROCTOR_REMOTE_TIMING;
   const marks = [Date.now()];
-  const ssh = sshArgv(env);
-  if (!connect(ssh, host, env)) {
+  const ssh = sshArgv(config);
+  if (!connect(ssh, host, config.PROCTOR_REMOTE_WAKE)) {
     process.stderr.write(`proctor remote: ${host} does not answer\n`);
     return NOT_STARTED;
   }
@@ -363,37 +464,32 @@ async function main(raw, env) {
   const common = await git(worktree, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
   const repo = path.basename(path.dirname(common));
   const name = path.basename(worktree);
-  const stateDir = path.join(env.PROCTOR_REMOTE_CACHE ?? path.join(tmpdir(), "proctor-remote"), repo);
+  const stateDir = path.join(config.PROCTOR_REMOTE_CACHE ?? path.join(tmpdir(), "proctor-remote"), repo);
   mkdirSync(stateDir, { recursive: true });
   const stateFile = path.join(stateDir, `${name}.json`);
 
-  /** @type {{ host: string, tree: string, sha: string } | undefined} */
-  let last = readJson(stateFile);
+  let last = readJson(stateFile, LastSync);
   if (last?.host !== host) last = undefined;
   const fetchFile = path.join(stateDir, "fetch-failed.json");
-  /** @type {{ host?: string, at?: number } | undefined} */
-  const failed = readJson(fetchFile);
-  let fetching = env.PROCTOR_REMOTE_FETCH !== "off" && !(failed?.host === host && Date.now() - (failed.at ?? 0) < FETCH_RETRY_MS);
+  const failed = readJson(fetchFile, FetchFailed);
+  let fetching = config.PROCTOR_REMOTE_FETCH && !(failed?.host === host && Date.now() - failed.at < FETCH_RETRY_MS);
 
   // A signal ends the run: it goes to the children and is raised again here once they are gone,
   // never mistaken for a dropped connection and retried.
-  /** @type {Set<import("node:child_process").ChildProcess>} */
-  const children = new Set();
-  /** @type {NodeJS.Signals | undefined} */
-  let stopped;
-  const signals = /** @type {NodeJS.Signals[]} */ (["SIGINT", "SIGTERM", "SIGHUP"]);
-  const onSignal = (/** @type {NodeJS.Signals} */ signal) => {
+  const children = new Set<ChildProcess>();
+  let stopped: NodeJS.Signals | undefined;
+  const signals: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
+  const onSignal = (signal: NodeJS.Signals) => {
     stopped = signal;
     for (const child of children) child.kill(signal);
   };
   for (const signal of signals) process.on(signal, onSignal);
-  const reraise = (/** @type {NodeJS.Signals} */ signal) => {
+  const reraise = (signal: NodeJS.Signals) => {
     for (const s of signals) process.off(s, onSignal);
     process.kill(process.pid, signal);
   };
 
-  /** @type {Set<string>} */
-  const tried = new Set();
+  const tried = new Set<string>();
   for (;;) {
     const [tree, sha, pushed] = await Promise.all([
       snapshotTree({ worktree, indexFile: path.join(stateDir, `${name}.index`) }),
@@ -415,7 +511,7 @@ async function main(raw, env) {
       mode: plan.mode,
       tails,
       slots,
-      cwd: env.PROCTOR_REMOTE_CWD ?? ".",
+      cwd: config.PROCTOR_REMOTE_CWD,
       fetch: plan.fetch,
       url: plan.fetch ? pushed.url : "",
       argv,
@@ -426,11 +522,11 @@ async function main(raw, env) {
       worktree,
       command,
       plan,
-      limitMs: Number(limit) * 1000,
+      limitMs: limit * 1000,
       children,
       onSynced: () => {
         marks.push(Date.now());
-        writeFileSync(stateFile, JSON.stringify({ host, tree, sha }));
+        writeAtomic(stateFile, JSON.stringify({ host, tree, sha }));
       },
     });
     if (stopped) return reraise(stopped), 128;
@@ -450,11 +546,11 @@ async function main(raw, env) {
       } else if (result.again === "nofetch") {
         process.stderr.write(`proctor remote: ${host} could not fetch ${pushed.url}, so the commits go from here (fetching is tried again in an hour)\n`);
         fetching = false;
-        writeFileSync(fetchFile, JSON.stringify({ host, at: Date.now() }));
+        writeAtomic(fetchFile, JSON.stringify({ host, at: Date.now() }));
       } else {
         // `stop`, not `exit`: other runs' jobs on the old connection keep going, new ones get a new one.
         master(ssh, host, "stop");
-        if (!connect(ssh, host, env)) {
+        if (!connect(ssh, host, config.PROCTOR_REMOTE_WAKE)) {
           process.stderr.write(`proctor remote: ${host} does not answer\n`);
           return NOT_STARTED;
         }

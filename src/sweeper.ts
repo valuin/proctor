@@ -8,10 +8,32 @@
 //     `*shared*`, `*pgroll*`, or containers labeled `proctor.keep=true`)
 //   - Containers with active SQL queries in `pg_stat_activity`
 //
-// Plain JS (Node + Bun compatible); types live in sweeper.d.ts.
+// Node + Bun compatible; Node runs this file through type stripping.
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+
+import * as v from "valibot";
+
+import { configOf } from "./config.ts";
+import { updateJson } from "./store.ts";
+
+const SweepStamp = v.object({ at: v.number() });
+
+export interface DockerContainer {
+  id: string;
+  image: string;
+  name: string;
+  createdAt: string;
+  labels?: string;
+}
+
+export interface SweepResult {
+  scanned: number;
+  candidates: DockerContainer[];
+  reaped: DockerContainer[];
+  skippedActive: DockerContainer[];
+  errors: { id: string; name: string; error: string }[];
+}
 
 const EPHEMERAL_NAME_PATTERNS = [
   /(^|[-_])test($|[-_])/i,
@@ -23,8 +45,7 @@ const EPHEMERAL_NAME_PATTERNS = [
 
 const KEEP_NAME_PATTERNS = [/(^|[-_])shared($|[-_])/i, /pgroll/i, /(^|[-_])prod($|[-_])/i, /(^|[-_])dev($|[-_])/i];
 
-/** @type {import("./sweeper.d.ts").parseDockerTimestamp} */
-export function parseDockerTimestamp(createdAt) {
+export function parseDockerTimestamp(createdAt: string): number | undefined {
   // Docker prints e.g. "2026-11-28 22:01:16 +0700 WIB" or "2026-11-28 22:01:16 +0000 UTC".
   const m = String(createdAt).match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})\s*([+-]\d{2})(\d{2})/);
   if (m) {
@@ -36,8 +57,10 @@ export function parseDockerTimestamp(createdAt) {
   return Number.isFinite(fallback) ? fallback : undefined;
 }
 
-/** @type {import("./sweeper.d.ts").isOrphanTestPostgres} */
-export function isOrphanTestPostgres(container, { maxAgeMin = 120, nowMs = Date.now() } = {}) {
+export function isOrphanTestPostgres(
+  container: DockerContainer,
+  { maxAgeMin = 120, nowMs = Date.now() }: { maxAgeMin?: number; nowMs?: number } = {},
+): boolean {
   const image = (container.image ?? "").toLowerCase();
   const name = container.name ?? "";
   const labels = container.labels ?? "";
@@ -54,8 +77,7 @@ export function isOrphanTestPostgres(container, { maxAgeMin = 120, nowMs = Date.
   return ageMin >= maxAgeMin;
 }
 
-/** @param {string} id */
-function hasActivePgConnections(id) {
+function hasActivePgConnections(id: string): boolean {
   try {
     const out = execFileSync(
       "docker",
@@ -78,8 +100,7 @@ function hasActivePgConnections(id) {
   }
 }
 
-/** @type {import("./sweeper.d.ts").listDockerContainers} */
-export function listDockerContainers() {
+export function listDockerContainers(): DockerContainer[] {
   try {
     const out = execFileSync(
       "docker",
@@ -96,7 +117,6 @@ export function listDockerContainers() {
   }
 }
 
-/** @type {import("./sweeper.d.ts").sweepOrphanPostgres} */
 export function sweepOrphanPostgres({
   dryRun = false,
   maxAgeMin = 120,
@@ -104,16 +124,19 @@ export function sweepOrphanPostgres({
   checkActive = true,
   containers,
   removeFn,
-} = {}) {
+}: {
+  dryRun?: boolean;
+  maxAgeMin?: number;
+  nowMs?: number;
+  checkActive?: boolean;
+  containers?: DockerContainer[];
+  removeFn?: (id: string) => void;
+} = {}): SweepResult {
   const list = containers ?? listDockerContainers();
-  /** @type {import("./sweeper.d.ts").DockerContainer[]} */
-  const candidates = [];
-  /** @type {import("./sweeper.d.ts").DockerContainer[]} */
-  const reaped = [];
-  /** @type {import("./sweeper.d.ts").DockerContainer[]} */
-  const skippedActive = [];
-  /** @type {{ id: string, name: string, error: string }[]} */
-  const errors = [];
+  const candidates: DockerContainer[] = [];
+  const reaped: DockerContainer[] = [];
+  const skippedActive: DockerContainer[] = [];
+  const errors: SweepResult["errors"] = [];
 
   for (const c of list) {
     if (!isOrphanTestPostgres(c, { maxAgeMin, nowMs })) continue;
@@ -138,24 +161,21 @@ export function sweepOrphanPostgres({
   return { scanned: list.length, candidates, reaped, skippedActive, errors };
 }
 
-/** @type {import("./sweeper.d.ts").maybeAutoSweep} */
-export function maybeAutoSweep(home, cliPath, env = process.env) {
-  if (env.PROCTOR_SWEEP === "off" || env.PROCTOR_SWEEP === "0") return false;
+export function maybeAutoSweep(home: string, cliPath: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!configOf(env).PROCTOR_SWEEP) return false;
   const intervalMs = 30 * 60_000;
-  const stampFile = path.join(home, "last-sweep");
   const now = Date.now();
+  // Under the stamp's lock, so one of several jobs starting together sweeps.
+  let due = false;
   try {
-    const last = Number(readFileSync(stampFile, "utf8").trim());
-    if (Number.isFinite(last) && now - last < intervalMs) return false;
-  } catch {
-    // First sweep.
-  }
-  try {
-    mkdirSync(home, { recursive: true });
-    writeFileSync(stampFile, String(now));
+    updateJson(path.join(home, "last-sweep.json"), SweepStamp, (last) => {
+      due = !last || !(now - last.at < intervalMs);
+      return due || !last ? { at: now } : last;
+    });
   } catch {
     return false;
   }
+  if (!due) return false;
   // Fire-and-forget detached sweep so verification latency is never impacted.
   try {
     const child = spawn(process.execPath, [cliPath, "sweep", "--quiet"], {

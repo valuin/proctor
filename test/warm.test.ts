@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { listWarm, stopWarm } from "../src/warm.js";
+import { listWarm, stopWarm, useWarm } from "../src/warm.ts";
 
-const cli = path.join(import.meta.dir, "..", "src", "cli.js");
+const cli = path.join(import.meta.dir, "..", "src", "proctor.js");
 
 let home: string;
 let repo: string;
@@ -55,8 +55,8 @@ beforeEach(() => {
   execFileSync("git", ["init", "-q"], { cwd: repo });
 });
 
-afterEach(() => {
-  stopWarm(home, { force: true });
+afterEach(async () => {
+  await stopWarm(home, { force: true });
   rmSync(home, { recursive: true, force: true });
   rmSync(repo, { recursive: true, force: true });
 });
@@ -69,7 +69,7 @@ test("a run gets the warm env, and the reaper stops the idle service, then exits
   // Stopped once idle for 0.6s, and nothing is left: no lease and no reaper.
   expect(await until(() => existsSync(marker))).toBe(true);
   expect(readFileSync(marker, "utf8")).toBe("stopped\n");
-  expect(await until(() => !existsSync(path.join(home, "warm", "reaper.pid")))).toBe(true);
+  expect(await until(() => !existsSync(path.join(home, "warm", "reaper.lease")))).toBe(true);
   expect(listWarm(home)).toEqual([]);
 });
 
@@ -100,4 +100,36 @@ test("`proctor warm stop` stops an idle service now, and PROCTOR_WARM=off leaves
   expect(res.stdout).toContain("/db: stopped");
   expect(readFileSync(marker, "utf8")).toBe("stopped\n");
   expect(listWarm(home)).toEqual([]);
+}, 30_000);
+
+test("a run that starts while the service stops waits for the stop, and keeps its record", async () => {
+  writeFileSync(
+    path.join(repo, "package.json"),
+    JSON.stringify({
+      name: "warm-fixture",
+      proctor: { warm: { db: { env: { DB_REUSE: "1" }, stop: `sleep 1; echo stopped >> ${marker}`, idleMinutes: 10 } } },
+    }),
+  );
+  expect(proctor(["run", "--", "true"]).status).toBe(0);
+  const stop = Bun.spawn([process.execPath, cli, "warm", "stop"], {
+    cwd: repo,
+    env: { ...process.env, PROCTOR_HOME: home, PROCTOR_SWEEP: "off", PROCTOR_JOB: "1" },
+  });
+  expect(await until(() => existsSync(path.join(home, "warm", readdirSync(path.join(home, "warm")).find((n) => /^[0-9a-f]{16}$/.test(n)) + ".lock")))).toBe(true);
+  // Started mid-stop: it runs only once the service is stopped, then registers it again.
+  const res = proctor(["run", "--", "sh", "-c", `cat ${marker}`]);
+  expect(res.stdout).toContain("stopped");
+  await stop.exited;
+  expect(listWarm(home).map((s) => s.name)).toEqual(["db"]);
+}, 30_000);
+
+test("each registration in one process holds the service on its own", () => {
+  const config = JSON.parse(readFileSync(path.join(repo, "package.json"), "utf8")).proctor.warm;
+  const register = () => useWarm({ home, cliFile: cli, repo: "demo", worktree: repo, config, env: { ...process.env, PROCTOR_HOME: home } });
+  const first = register();
+  const second = register();
+  expect(listWarm(home)[0]?.users).toEqual([process.pid, process.pid]);
+  first.release();
+  expect(listWarm(home)[0]?.users).toEqual([process.pid]);
+  second.release();
 });

@@ -102,6 +102,6 @@ if [ -z "$PROCTOR_JOB" ] && [ -z "$endless" ]; then
 fi
 
 if [ -n "$route" ]; then
-  exec node "$here/../src/cli.js" run -- "$real" "$@"
+  exec node "$here/../src/proctor.js" run -- "$real" "$@"
 fi
 exec "$real" "$@"
