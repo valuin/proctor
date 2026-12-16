@@ -272,6 +272,28 @@ exec @ARGV;
     expect(readFileSync(log, "utf8")).toBe("a-start\na-end\nb-start\nb-end\n");
   });
 
+  test("waiting for a slot doesn't count toward PROCTOR_REMOTE_SILENT_LIMIT", { timeout: 30_000 }, async () => {
+    git("worktree", "add", "-q", "--detach", path.join(home, "other"));
+    const log = path.join(home, "log");
+    const job = (worktree: string, script: string, env: Record<string, string>) =>
+      new Promise<{ code: number | null; err: string }>((resolve) => {
+        const child = spawn(program, [worktree, "--", "sh", "-c", script], {
+          env: { ...process.env, PROCTOR_REMOTE_HOST: "box", PROCTOR_REMOTE_SSH: ssh, PROCTOR_REMOTE_CACHE: path.join(home, "cache"), PROCTOR_REMOTE_SLOTS: "1", ...env },
+        });
+        let err = "";
+        child.stderr.on("data", (chunk) => (err += chunk));
+        child.on("exit", (code) => resolve({ code, err }));
+      });
+    const first = job(repo, `echo a-start >>${log}; sleep 4; echo a-end >>${log}`, {});
+    for (let i = 0; i < 200 && !existsSync(log); i++) await Bun.sleep(25);
+    const second = await job(path.join(home, "other"), `echo b-start >>${log}; echo b-end >>${log}`, { PROCTOR_REMOTE_SILENT_LIMIT: "1" });
+    await first;
+    expect(second.err).toContain("waiting for a slot on box");
+    expect(second.err).not.toContain("PROCTOR_REMOTE_SILENT_LIMIT");
+    expect(second.code).toBe(0);
+    expect(readFileSync(log, "utf8")).toBe("a-start\na-end\nb-start\nb-end\n");
+  });
+
   test("--runtime names the host, its OS and the tool's version there", () => {
     const res = run(["--runtime", repo, "--", "bun"]);
     expect(res.status).toBe(0);
@@ -370,6 +392,26 @@ exec @ARGV;
     expect(res.stderr).toMatch(/ssh exited 255 \d+s into the job: the connection to box dropped/);
     await Bun.sleep(3500);
     expect(readFileSync(log, "utf8")).toBe("start\n");
+  });
+
+  test("a job that goes silent past PROCTOR_REMOTE_SILENT_LIMIT is stopped with 124, naming its stage", { timeout: 30_000 }, () => {
+    const started = Date.now();
+    const res = run(["sh", "-c", "echo begun; sleep 20; echo never"], { PROCTOR_REMOTE_SILENT_LIMIT: "2" });
+    expect(res.status).toBe(124);
+    expect(res.stdout).toContain("begun");
+    expect(res.stdout).not.toContain("never");
+    expect(res.stderr).toContain("nothing from box for 2s while the job was running");
+    expect(Date.now() - started).toBeLessThan(15_000);
+  });
+
+  test("output on stderr alone keeps a run alive past PROCTOR_REMOTE_SILENT_LIMIT", { timeout: 30_000 }, () => {
+    const res = run(["sh", "-c", "for i in 1 2 3 4 5 6; do echo tick $i >&2; sleep 0.5; done; echo done"], {
+      PROCTOR_REMOTE_SILENT_LIMIT: "2",
+    });
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain("done");
+    expect(res.stderr).toContain("tick 6");
+    expect(res.stderr).not.toContain("PROCTOR_REMOTE_SILENT_LIMIT");
   });
 
   test("a signal ends the run and is not mistaken for a dropped connection", { timeout: 30_000 }, async () => {

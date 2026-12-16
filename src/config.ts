@@ -118,6 +118,7 @@ const Env = v.object({
   PROCTOR_REMOTE_FETCH: v.optional(Switch, "on"),
   /** Seconds the upload may take once the remote reads it; 0 for no limit. */
   PROCTOR_REMOTE_UPLOAD_LIMIT: v.optional(Limit, "60"),
+  PROCTOR_REMOTE_SILENT_LIMIT: v.optional(Limit, "900"),
   PROCTOR_REMOTE_TIMING: v.optional(Switch, "off"),
   PROCTOR_REMOTE_CACHE: v.optional(v.string()),
   PROCTOR_REMOTE_CWD: v.optional(v.string(), "."),

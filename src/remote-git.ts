@@ -19,7 +19,8 @@
 // end is alive. When that input ends, or goes quiet for 30s, the remote stops the job and
 // everything it started, so a dropped connection leaves nothing running there to hold the worktree.
 // Exits with the command's exit code, or 75 when the job never started there: the host did not
-// answer, or the upload took too long.
+// answer, the upload took too long, or the link went silent before the job started. A link that
+// goes silent while the job runs ends the run with 124, naming the stage it went silent in.
 // With --runtime it syncs nothing and prints one line naming the host, its OS and <bin>'s
 // version there, which proctor keys the run's cached pass on.
 //
@@ -31,6 +32,8 @@
 //   PROCTOR_REMOTE_SLOTS         jobs the host runs at once: a whole number, off (or 0), or auto (default: a quarter of its cores)
 //   PROCTOR_REMOTE_FETCH=off     send pushed commits from here too, instead of the remote fetching them
 //   PROCTOR_REMOTE_UPLOAD_LIMIT  seconds the upload may take once the remote reads it (default: 60; 0 for no limit)
+//   PROCTOR_REMOTE_SILENT_LIMIT  seconds a run may go without a byte from the host, outside the wait for a slot,
+//                                before it is stopped (default: 900; 0 or off for no limit)
 //   PROCTOR_REMOTE_TIMING=1      print how long connecting, the snapshot, the sync and the job took
 import { execFile, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, realpathSync, renameSync, rmSync } from "node:fs";
@@ -309,7 +312,8 @@ const FetchFailed = v.object({ host: v.string(), at: v.number() });
  * built against, `nofetch` when it could not fetch the pushed commits from origin, `lost` when
  * the connection failed before the remote answered, and `slow` when the remote was reading the
  * pack but it had not all gone after `limitMs`. `children` holds the running processes, so a signal
- * can reach them.
+ * can reach them. Nothing at all from the host for `silentMs`, outside the wait for a slot, stops the
+ * run: 75 when the job had not started, 124 once it had.
  */
 function runOnce({
   ssh,
@@ -318,6 +322,7 @@ function runOnce({
   command,
   plan,
   limitMs,
+  silentMs,
   children,
   onSynced,
 }: {
@@ -327,10 +332,11 @@ function runOnce({
   command: string;
   plan: { mode: string; revs: string };
   limitMs: number;
+  silentMs: number;
   children: Set<ChildProcess>;
   onSynced: () => void;
 }): Promise<{ again: "resync" | "nofetch" | "lost" | "slow" } | { again: undefined; code: number; signal: NodeJS.Signals | null }> {
-  const child = spawn(ssh[0] ?? "ssh", [...ssh.slice(1), host, command], { stdio: ["pipe", "pipe", "inherit"] });
+  const child = spawn(ssh[0] ?? "ssh", [...ssh.slice(1), host, command], { stdio: ["pipe", "pipe", "pipe"] });
   children.add(child);
   child.stdin.on("error", () => {});
   let pack: ChildProcess | undefined;
@@ -350,9 +356,33 @@ function runOnce({
   let again: "resync" | "nofetch" | "slow" | undefined;
   let waiting = false;
   let deadline: ReturnType<typeof setTimeout> | undefined;
+  // What the run was doing when the host last sent anything: the job's stderr and stdout both count,
+  // since a test runner may print only to stderr. Waiting for a slot is left out, as it can rightly
+  // last as long as the job ahead of this one.
+  let stage = sent ? "starting the job" : "sending the files";
+  let heard = Date.now();
+  let silent = false;
+  const watch =
+    silentMs > 0
+      ? setInterval(() => {
+          if (waiting && started === undefined) return void (heard = Date.now());
+          if (Date.now() - heard < silentMs) return;
+          silent = true;
+          process.stderr.write(
+            `proctor remote: nothing from ${host} for ${Math.round(silentMs / 1000)}s while ${stage}, so the run was stopped (PROCTOR_REMOTE_SILENT_LIMIT)\n`,
+          );
+          pack?.kill();
+          child.kill();
+        }, Math.min(5000, silentMs / 2))
+      : undefined;
+  child.stderr.on("data", (chunk: Buffer) => {
+    heard = Date.now();
+    process.stderr.write(chunk);
+  });
   // Header lines come before anything the job prints; output without them is an error passing through.
   let head: Buffer | undefined = Buffer.alloc(0);
   child.stdout.on("data", (chunk: Buffer) => {
+    heard = Date.now();
     if (head === undefined) return void process.stdout.write(chunk);
     head = Buffer.concat([head, chunk]);
     for (;;) {
@@ -360,6 +390,7 @@ function runOnce({
       if (end === -1 && head.length < 4096) return;
       const line = end === -1 ? "" : head.subarray(0, end).toString("utf8");
       if (line === `${HEADER}recv`) {
+        stage = "the host was receiving the files";
         // The remote reads the pack from here on: on a link too slow to send it in time, the
         // job would wait longer for its files than it takes to run anywhere.
         if (!sent && limitMs > 0) {
@@ -388,6 +419,7 @@ function runOnce({
       else if (line === `${HEADER}nofetch`) again = "nofetch";
       else if (line === `${HEADER}ok`) {
         started = Date.now();
+        stage = "the job was running";
         beat = setInterval(() => child.stdin.write("\n"), BEAT_MS);
         onSynced();
       }
@@ -399,16 +431,19 @@ function runOnce({
     child.on("error", (error) => {
       clearTimeout(deadline);
       clearInterval(beat);
+      clearInterval(watch);
       process.stderr.write(`proctor remote: ${ssh[0]}: ${error.message}\n`);
       resolve({ again: undefined, code: 255, signal: null });
     });
     child.on("close", (code, signal) => {
       clearTimeout(deadline);
       clearInterval(beat);
+      clearInterval(watch);
       child.stdin.destroy();
       children.delete(child);
       if (head?.length) process.stdout.write(head);
-      if (again) resolve({ again });
+      if (silent) resolve({ again: undefined, code: started === undefined ? NOT_STARTED : 124, signal: null });
+      else if (again) resolve({ again });
       // ssh itself exits 255, and nothing came back: the connection is gone, not the job.
       else if (code === 255 && head !== undefined && !waiting) resolve({ again: "lost" });
       else {
@@ -525,6 +560,7 @@ async function main(raw: string[], env: NodeJS.ProcessEnv): Promise<number> {
       command,
       plan,
       limitMs: limit * 1000,
+      silentMs: config.PROCTOR_REMOTE_SILENT_LIMIT * 1000,
       children,
       onSynced: () => {
         marks.push(Date.now());
