@@ -121,6 +121,8 @@ type Job = {
   casMode: CasMode;
   casDir: string;
   eligible: boolean;
+  /** Optional Phase 2 command run in the same slot when Phase 1 (e.g., fail-first probe) exits 0. */
+  followUpArgv?: string[];
 };
 type WorktreeJob = Job & { place: GitPlace };
 
@@ -272,6 +274,8 @@ async function run(raw: string[]) {
   // Playwright E2E intelligence: inner-loop E2E-RTS, fail-first + --max-failures, and hybrid local+remote sharding.
   const expandedPw = place?.worktree && isE2eRun(argv) ? expandPlaywrightCommand({ argv, cwd }) : undefined;
   let e2eRtsSelectedSpecs: string[] | undefined;
+  let followUpArgv: string[] | undefined;
+  let hybridBaseArgv = argv;
   if (expandedPw && place?.worktree) {
     const cfg = configOf();
     if (
@@ -329,18 +333,24 @@ async function run(raw: string[]) {
       logFile,
       worktree: place.worktree,
     });
-    const appended: string[] = [...failFast.extraArgs];
-    if (e2eRtsSelectedSpecs) appended.push(...e2eRtsSelectedSpecs);
-    else if (failFast.orderedSpecs.length > 0) appended.push(...failFast.orderedSpecs);
-    if (appended.length > 0) {
-      argv = appendPlaywrightArgs(argv, appended);
-      if (!quiet() && (failFast.injectedMaxFailures || failFast.prioritized.length > 0)) {
-        const parts = [
-          ...(failFast.injectedMaxFailures ? [`--max-failures=${failFast.injectedMaxFailures}`] : []),
-          ...(failFast.prioritized.length > 0 ? [`fail-first=${failFast.prioritized.join(",")}`] : []),
-        ];
-        process.stderr.write(`[proctor-e2e] ${parts.join(", ")}\n`);
-      }
+    const baseArgv = argv;
+    hybridBaseArgv = appendPlaywrightArgs(baseArgv, [...failFast.extraArgs, ...(e2eRtsSelectedSpecs ?? [])]);
+    if (e2eRtsSelectedSpecs) {
+      argv = hybridBaseArgv;
+    } else if (failFast.prioritized.length > 0 && failFast.remainingSpecs.length > 0) {
+      // Playwright sorts positional file filters alphabetically, so run previously failing specs
+      // in Phase 1 and the remaining specs in Phase 2 (zero coverage dropped when Phase 1 passes).
+      argv = appendPlaywrightArgs(baseArgv, [...failFast.extraArgs, ...failFast.prioritized]);
+      followUpArgv = appendPlaywrightArgs(baseArgv, [...failFast.extraArgs, ...failFast.remainingSpecs]);
+    } else if (failFast.extraArgs.length > 0) {
+      argv = appendPlaywrightArgs(baseArgv, failFast.extraArgs);
+    }
+    if (!quiet() && (failFast.injectedMaxFailures || failFast.prioritized.length > 0)) {
+      const parts = [
+        ...(failFast.injectedMaxFailures ? [`--max-failures=${failFast.injectedMaxFailures}`] : []),
+        ...(failFast.prioritized.length > 0 ? [`fail-first=${failFast.prioritized.join(",")}`] : []),
+      ];
+      process.stderr.write(`[proctor-e2e] ${parts.join(", ")}\n`);
     }
   }
 
@@ -363,6 +373,7 @@ async function run(raw: string[]) {
     casDir: verdictsDir(),
     // Judged on the resolved tier, so `--tier gate` keeps a merge-gate run from replaying a pass.
     eligible: !opts.noCas && casEligible(argv, { ...process.env, PROCTOR_TIER: tier }),
+    ...(followUpArgv && { followUpArgv }),
   };
 
   if (
@@ -373,7 +384,7 @@ async function run(raw: string[]) {
     !expandedPw.isInteractiveOrList &&
     hybridEnabled({ asked: opts.hybrid, repo: place.repo })
   ) {
-    await runOnHybrid({ ...job, place });
+    await runOnHybrid({ ...job, argv: hybridBaseArgv, place });
   }
   if (opts.hybrid) {
     console.error(
@@ -588,12 +599,28 @@ async function runWhole(job: Job) {
   const command = commandFor(effectiveArgv, role, slot.arm);
   const before = slot.before();
   const tee = teeFor(Boolean(casKey) || isE2eRun(argv));
-  const { code, signal, usage } = await spawnJob(command, {
+  const spawnEnv = { ...process.env, ...jobEnv({ lane, tier, goThreads, goMemLimit, workers: bunParallel }) };
+  let { code, signal, usage } = await spawnJob(command, {
     slot,
-    env: { ...process.env, ...jobEnv({ lane, tier, goThreads, goMemLimit, workers: bunParallel }) },
+    env: spawnEnv,
     tee,
     usage: true,
   });
+  if (code === 0 && !signal && job.followUpArgv) {
+    const phase2Command = commandFor(job.followUpArgv, role, slot.arm);
+    const phase2 = await spawnJob(phase2Command, {
+      slot,
+      env: spawnEnv,
+      tee,
+      usage: true,
+    });
+    code = phase2.code;
+    signal = phase2.signal;
+    usage = {
+      peakRssMb: Math.max(usage.peakRssMb ?? 0, phase2.usage.peakRssMb ?? 0) || undefined,
+      avgCores: phase2.usage.avgCores ?? usage.avgCores,
+    };
+  }
   slot.release();
   const ms = Date.now() - slot.started.getTime();
   // The slot is already released, so the rehash in settleVerdict never holds one.

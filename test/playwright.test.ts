@@ -97,7 +97,11 @@ describe("Playwright expansion, fail-first, and --max-failures", () => {
 
     const logPath = path.join(home, "last.log");
     writeFileSync(logPath, "  ✘  1 [chromium] › e2e/checkout.e2e.ts:12:3 › checkout fails\n");
-    expect(failedSpecsFromLog(logPath ? "  ✘  1 [chromium] › e2e/checkout.e2e.ts:12:3 › checkout fails\n" : "", repo)).toEqual([
+    expect(failedSpecsFromLog("  ✘  1 [chromium] › e2e/checkout.e2e.ts:12:3 › checkout fails\n", repo)).toEqual([
+      "e2e/checkout.e2e.ts",
+    ]);
+    // Also resolves testDir-relative Playwright list-reporter paths (without the `e2e/` prefix).
+    expect(failedSpecsFromLog("  ✘  1 checkout.e2e.ts:12:3 › checkout fails\n", repo)).toEqual([
       "e2e/checkout.e2e.ts",
     ]);
 
@@ -130,14 +134,16 @@ describe("Playwright expansion, fail-first, and --max-failures", () => {
     expect(first.status).toBe(1);
     expect(first.stdout).toContain("--max-failures=2");
 
-    // Run 2: retries with e2e/checkout.e2e.ts placed first ahead of auth and studio!
+    // Run 2: retries with e2e/checkout.e2e.ts in Phase 1, then runs remaining specs in Phase 2 when Phase 1 passes!
     const second = spawnSync("node", [cli, "run", "--", "playwright", "test"], {
       cwd: repo,
       encoding: "utf8",
       env: { ...envFor(), PATH: pathWithFake },
     });
     expect(second.status).toBe(0);
-    expect(second.stdout).toContain("FAKE_PW_ARGS:test --max-failures=2 e2e/checkout.e2e.ts e2e/auth.e2e.ts e2e/studio.e2e.ts");
+    expect(second.stdout).toContain("FAKE_PW_ARGS:test --max-failures=2 e2e/checkout.e2e.ts");
+    expect(second.stdout).toContain("FAKE_PW_ARGS:test --max-failures=2 e2e/auth.e2e.ts e2e/studio.e2e.ts");
+    expect(second.stdout.indexOf("e2e/checkout.e2e.ts")).toBeLessThan(second.stdout.indexOf("e2e/auth.e2e.ts"));
     expect(second.stderr).toContain("fail-first=e2e/checkout.e2e.ts");
 
     // Explicit --tier gate never injects --max-failures!
@@ -230,6 +236,11 @@ describe("Hybrid local + remote Playwright LPT sharding", () => {
       ["c.e2e.ts", "d.e2e.ts"],
     ]);
 
+    expect(planHybridShards({ localCores: 14, remoteCores: 4 })).toEqual({
+      totalShards: 2,
+      localShards: [1],
+      remoteShards: [2],
+    });
     expect(planHybridShards({ localCores: 8, remoteCores: 8 })).toEqual({
       totalShards: 2,
       localShards: [1],

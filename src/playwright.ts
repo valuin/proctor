@@ -255,17 +255,27 @@ export function discoverPlaywrightSpecs(cwd: string): string[] {
   return found.sort();
 }
 
-/** Extracts failing Playwright spec file paths from a saved failure log. */
-export function failedSpecsFromLog(logText: string, cwd: string): string[] {
+/** Extracts failing Playwright spec file paths from a saved failure log (handles both cwd-relative and testDir-relative paths). */
+export function failedSpecsFromLog(logText: string, cwd: string, knownSpecs?: string[]): string[] {
   const clean = logText.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
   const failed = new Set<string>();
+  let discovered: string[] | undefined = knownSpecs;
+  const resolveCandidate = (candidate: string): string | undefined => {
+    const normalized = toPosix(candidate);
+    if (existsSync(path.join(cwd, normalized))) return normalized;
+    discovered ??= discoverPlaywrightSpecs(cwd);
+    const suffix = `/${normalized}`;
+    const matches = discovered.filter((spec) => spec === normalized || spec.endsWith(suffix));
+    return matches.length === 1 ? matches[0] : undefined;
+  };
   for (const line of clean.split("\n")) {
     // Playwright marks failing lines with `✘`, `✗`, `×`, `1) [project] › file:line`, or `FAIL`.
     if (!/(?:[✘✗×]|\bFAIL\b|^\s*\d+\)\s+\[)/.test(line)) continue;
     for (const match of line.matchAll(LOG_SPEC_RE)) {
       const candidate = match[1];
       if (!candidate) continue;
-      if (existsSync(path.join(cwd, candidate))) failed.add(toPosix(candidate));
+      const resolved = resolveCandidate(candidate);
+      if (resolved) failed.add(resolved);
     }
   }
   return [...failed];
@@ -273,8 +283,9 @@ export function failedSpecsFromLog(logText: string, cwd: string): string[] {
 
 /**
  * Rewrites inner-loop Playwright flags to fail fast (`--max-failures`) and run previously
- * failing spec files first (ahead of all remaining specs so zero coverage is dropped).
- * Never mutates `--tier gate` runs or interactive/listed/sharded runs.
+ * failing spec files first (Phase 1), followed by all remaining specs (Phase 2) so zero
+ * coverage is dropped while defeating Playwright's alphabetical sorting of positional filters.
+ * Never mutates `--tier gate` `--max-failures` or interactive/listed/sharded runs.
  */
 export function applyE2eFailFast({
   expanded,
@@ -288,10 +299,10 @@ export function applyE2eFailFast({
   logFile: string;
   worktree: string;
   env?: NodeJS.ProcessEnv;
-}): { extraArgs: string[]; orderedSpecs: string[]; injectedMaxFailures?: number; prioritized: string[] } {
+}): { extraArgs: string[]; orderedSpecs: string[]; remainingSpecs: string[]; injectedMaxFailures?: number; prioritized: string[] } {
   const config = configOf(env);
   if (expanded.isInteractiveOrList || expanded.hasShard || expanded.hasLastFailed) {
-    return { extraArgs: [], orderedSpecs: [], prioritized: [] };
+    return { extraArgs: [], orderedSpecs: [], remainingSpecs: [], prioritized: [] };
   }
 
   const extraArgs: string[] = [];
@@ -304,24 +315,26 @@ export function applyE2eFailFast({
 
   const prioritized: string[] = [];
   let orderedSpecs: string[] = [];
+  let remainingSpecs: string[] = [];
   if (config.PROCTOR_E2E_FAIL_FIRST && expanded.explicitSpecs.length === 0 && !expanded.hasGrep) {
     const last = lastFailOf(logFile, { worktree });
     if (last && !last.passedSince && last.row.logPath && existsSync(last.row.logPath)) {
       const logText = readFileSync(last.row.logPath, "utf8");
-      const failed = failedSpecsFromLog(logText, expanded.cwd);
+      const all = discoverPlaywrightSpecs(expanded.cwd);
+      const failed = failedSpecsFromLog(logText, expanded.cwd, all);
       if (failed.length > 0) {
-        const all = discoverPlaywrightSpecs(expanded.cwd);
         const failedSet = new Set(failed);
         const rest = all.filter((spec) => !failedSet.has(spec));
         if (all.length > 1 && rest.length > 0) {
           prioritized.push(...failed);
+          remainingSpecs = rest;
           orderedSpecs = [...failed, ...rest];
         }
       }
     }
   }
 
-  return { extraArgs, orderedSpecs, injectedMaxFailures, prioritized };
+  return { extraArgs, orderedSpecs, remainingSpecs, injectedMaxFailures, prioritized };
 }
 
 /** Path to a repository's cached E2E trace manifest in `PROCTOR_HOME`. */
@@ -473,12 +486,10 @@ export function planHybridShards({
 }): HybridShardPlan {
   const localWeight = Math.max(1, Math.round(localCores));
   const remoteWeight = Math.max(1, Math.round(remoteCores));
-  // Keep shard count small (2..4) so Playwright startup/build overhead stays bounded.
-  const ratio = remoteWeight / localWeight;
-  let localCount = 1;
-  let remoteCount = 1;
-  if (ratio >= 2) remoteCount = 2;
-  else if (ratio <= 0.5) localCount = 2;
+  // Keep 1 local shard so the local machine never pays sequential double Playwright/webServer startup,
+  // and scale remote shards to 2 only when the remote host has at least 2x local cores.
+  const localCount = 1;
+  const remoteCount = remoteWeight / localWeight >= 2 ? 2 : 1;
   const totalShards = localCount + remoteCount;
   const localShards = Array.from({ length: localCount }, (_, i) => i + 1);
   const remoteShards = Array.from({ length: remoteCount }, (_, i) => localCount + i + 1);
