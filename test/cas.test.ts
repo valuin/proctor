@@ -11,6 +11,7 @@ import {
   clearVerdicts,
   computeCasKey,
   envForKey,
+  pruneLogs,
   readVerdict,
   tierOf,
   VerdictKey,
@@ -454,4 +455,13 @@ postMessage(failed);`,
   );
   expect(failures).toEqual([0, 0, 0, 0]);
   expect(readdirSync(home).sort()).toEqual(["shared.json", "writer.ts"]);
+});
+
+test("pruneLogs keeps the newest logs by their timestamped names", () => {
+  const dir = path.join(home, "logs");
+  mkdirSync(dir, { recursive: true });
+  for (const at of [1797438624258, 1797438624259, 1797438624300, 1797438625000]) writeFileSync(path.join(dir, `${at}-1.log`), "");
+  writeFileSync(path.join(dir, "keep.txt"), "");
+  pruneLogs(dir, { maxFiles: 2 });
+  expect(readdirSync(dir).sort()).toEqual(["1797438624300-1.log", "1797438625000-1.log", "keep.txt"]);
 });

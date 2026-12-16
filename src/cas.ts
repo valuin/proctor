@@ -522,18 +522,18 @@ function namesIn(dir: string): string[] {
   }
 }
 
-export function pruneLogs(logsDir: string, { maxFiles = 100 }: { maxFiles?: number } = {}): void {
+/**
+ * Keeps the newest `maxFiles` run logs. Log names start with the run's `Date.now()`, so the
+ * newest sort last by name and no file needs a stat.
+ */
+export function pruneLogs(logsDir: string, { maxFiles }: { maxFiles: number }): void {
   if (!existsSync(logsDir)) return;
   try {
-    const entries = readdirSync(logsDir)
+    const names = readdirSync(logsDir)
       .filter((n) => n.endsWith(".log"))
-      .map((name) => {
-        const full = path.join(logsDir, name);
-        return { full, mtime: statSync(full).mtimeMs };
-      })
-      .sort((a, b) => b.mtime - a.mtime);
-    for (const stale of entries.slice(maxFiles)) {
-      rmSync(stale.full, { force: true });
+      .sort();
+    for (const stale of names.slice(0, Math.max(0, names.length - maxFiles))) {
+      rmSync(path.join(logsDir, stale), { force: true });
     }
   } catch {
     // Best-effort log rotation.
