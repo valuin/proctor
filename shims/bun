@@ -75,8 +75,10 @@ if [ -z "$PROCTOR_JOB" ] && [ -z "$endless" ]; then
                 ;;
             esac
           done
+          # A `:up`/`:down`/`:status`/`:start`/`:stop` script runs a service (`test:pg:up`), not
+          # a check: caching its exit or running it on a remote machine would skip the real work.
           case "$script" in
-            *:watch) ;;
+            *:watch | *:up | *:down | *:status | *:start | *:stop) ;;
             check | check:* | test | test:* | typecheck | typecheck:* | lint | lint:* | e2e | e2e:* | build | build:* | knip) route=1 ;;
           esac
           ;;
