@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "@valuin/proctor",
+      "name": "@valuinn/proctor",
       "dependencies": {
         "valibot": "1.6.0",
       },
