@@ -1,7 +1,7 @@
 // The order every run follows, written once: replay a stored pass or claim its key, wait for a
 // slot, spawn with output teed and signals forwarded, settle the verdict, log one line, exit.
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { type WriteStream, appendFileSync, createWriteStream, mkdirSync } from "node:fs";
+import { appendFileSync, closeSync, mkdirSync, openSync, writeSync } from "node:fs";
 import { availableParallelism, constants, loadavg } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -182,14 +182,14 @@ export async function enterSlot({
  */
 export function startTee({ capture }: { capture: boolean }) {
   let logPath: string | undefined;
-  let logStream: WriteStream | undefined;
+  let logFd: number | undefined;
   try {
     mkdirSync(logsDir, { recursive: true });
     pruneLogs(logsDir, { maxFiles: 100 });
     logPath = path.join(logsDir, `${Date.now()}-${process.pid}.log`);
-    logStream = createWriteStream(logPath);
+    logFd = openSync(logPath, "w");
   } catch {
-    logStream = undefined;
+    logFd = undefined;
   }
   const stdout: Buffer[] = [];
   const stderr: Buffer[] = [];
@@ -197,7 +197,13 @@ export function startTee({ capture }: { capture: boolean }) {
   let overflowed = false;
   const sink = (name: "stdout" | "stderr", chunks: Buffer[]) => (chunk: Buffer) => {
     process[name].write(chunk);
-    logStream?.write(chunk);
+    if (logFd !== undefined) {
+      try {
+        writeSync(logFd, chunk);
+      } catch {
+        // Ignore transient log write failures so the child run still finishes cleanly.
+      }
+    }
     if (!capture) return;
     if (bytes[name] + chunk.length <= MAX_CAPTURE_BYTES) {
       chunks.push(chunk);
@@ -213,7 +219,14 @@ export function startTee({ capture }: { capture: boolean }) {
       child.stderr?.on("data", sink("stderr", stderr));
     },
     end() {
-      logStream?.end();
+      if (logFd !== undefined) {
+        try {
+          closeSync(logFd);
+        } catch {
+          // Best-effort close.
+        }
+        logFd = undefined;
+      }
       return { stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr), overflowed };
     },
   };

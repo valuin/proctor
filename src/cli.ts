@@ -38,6 +38,17 @@ import {
   startTee,
 } from "./job.ts";
 import { bunParallelFor, pgliteSnapEnabled, sampleMemoryPressure } from "./pressure.ts";
+import {
+  appendPlaywrightArgs,
+  applyE2eFailFast,
+  changedFilesInWorktree,
+  expandPlaywrightCommand,
+  hybridEnabled,
+  loadE2eManifest,
+  planHybridShards,
+  runHybridPlaywright,
+  selectE2eSpecs,
+} from "./playwright.ts";
 import type { FileVerdict, JunitFileResult } from "./rts.ts";
 import {
   computeBaseContextHash,
@@ -110,6 +121,8 @@ type Job = {
   casMode: CasMode;
   casDir: string;
   eligible: boolean;
+  /** Optional Phase 2 command run in the same slot when Phase 1 (e.g., fail-first probe) exits 0. */
+  followUpArgv?: string[];
 };
 type WorktreeJob = Job & { place: GitPlace };
 
@@ -224,6 +237,7 @@ function parseRunArgs(raw: string[]) {
   let tier: GateTier | undefined;
   let noCas = false;
   let remote = false;
+  let hybrid = false;
   let i = 0;
   for (; i < raw.length; i++) {
     const a = raw[i];
@@ -236,16 +250,17 @@ function parseRunArgs(raw: string[]) {
     else if (a === "--tier" && v.is(GateTier, next)) (tier = next), i++;
     else if (a === "--no-cas") noCas = true;
     else if (a === "--remote") remote = true;
+    else if (a === "--hybrid") hybrid = true;
     else break;
   }
-  return { lane, tier, noCas, remote, argv: raw.slice(i) };
+  return { lane, tier, noCas, remote, hybrid, argv: raw.slice(i) };
 }
 
 async function run(raw: string[]) {
   const opts = parseRunArgs(raw);
-  const argv = opts.argv;
+  let argv = opts.argv;
   if (argv.length === 0) {
-    console.error("usage: proctor run [--lane fast|heavy] [--tier inner|gate] [--no-cas] [--remote] [--] <command...>");
+    console.error("usage: proctor run [--lane fast|heavy] [--tier inner|gate] [--no-cas] [--remote] [--hybrid] [--] <command...>");
     process.exit(2);
   }
 
@@ -254,6 +269,91 @@ async function run(raw: string[]) {
   const cmd = [path.basename(argv[0] ?? ""), ...argv.slice(1)].join(" ");
   const repoConfig = repoConfigOf(cwd);
   const tier = opts.tier ?? tierOf(argv);
+  const explicitGate = opts.tier === "gate" || configOf().PROCTOR_TIER === "gate";
+
+  // Playwright E2E intelligence: inner-loop E2E-RTS, fail-first + --max-failures, and hybrid local+remote sharding.
+  const expandedPw = place?.worktree && isE2eRun(argv) ? expandPlaywrightCommand({ argv, cwd }) : undefined;
+  let e2eRtsSelectedSpecs: string[] | undefined;
+  let followUpArgv: string[] | undefined;
+  let hybridBaseArgv = argv;
+  if (expandedPw && place?.worktree) {
+    const cfg = configOf();
+    if (
+      !explicitGate &&
+      cfg.PROCTOR_RTS &&
+      cfg.PROCTOR_E2E_RTS &&
+      expandedPw.explicitSpecs.length === 0 &&
+      !expandedPw.hasGrep &&
+      !expandedPw.hasShard &&
+      !expandedPw.isInteractiveOrList
+    ) {
+      const manifest = loadE2eManifest(home, place.worktree, place.repo);
+      if (manifest) {
+        const decision = selectE2eSpecs({
+          changed: changedFilesInWorktree(place.worktree),
+          manifest,
+          explicitGate,
+        });
+        if (decision.kind === "skip") {
+          if (!quiet()) process.stderr.write(`[proctor-e2e] skipped (${decision.reason})\n`);
+          appendLog({
+            v: 1,
+            at: new Date().toISOString(),
+            cmd,
+            argv,
+            cwd,
+            worktree: place.worktree,
+            repo: place.repo,
+            role: roleOf(place),
+            lane: opts.lane ?? "heavy",
+            tier,
+            cas: "skip",
+            e2eRts: "skip",
+            waitMs: 0,
+            ms: 0,
+            exit: 0,
+            signal: null,
+          });
+          process.exit(0);
+        }
+        if (decision.kind === "subset") {
+          e2eRtsSelectedSpecs = decision.specs;
+          if (!quiet()) {
+            process.stderr.write(
+              `[proctor-e2e] rts selected ${decision.specs.length}/${decision.totalSpecs} specs (${decision.skipped} skipped)\n`,
+            );
+          }
+        }
+      }
+    }
+
+    const failFast = applyE2eFailFast({
+      expanded: expandedPw,
+      explicitGate,
+      logFile,
+      worktree: place.worktree,
+    });
+    const baseArgv = argv;
+    hybridBaseArgv = appendPlaywrightArgs(baseArgv, [...failFast.extraArgs, ...(e2eRtsSelectedSpecs ?? [])]);
+    if (e2eRtsSelectedSpecs) {
+      argv = hybridBaseArgv;
+    } else if (failFast.prioritized.length > 0 && failFast.remainingSpecs.length > 0) {
+      // Playwright sorts positional file filters alphabetically, so run previously failing specs
+      // in Phase 1 and the remaining specs in Phase 2 (zero coverage dropped when Phase 1 passes).
+      argv = appendPlaywrightArgs(baseArgv, [...failFast.extraArgs, ...failFast.prioritized]);
+      followUpArgv = appendPlaywrightArgs(baseArgv, [...failFast.extraArgs, ...failFast.remainingSpecs]);
+    } else if (failFast.extraArgs.length > 0) {
+      argv = appendPlaywrightArgs(baseArgv, failFast.extraArgs);
+    }
+    if (!quiet() && (failFast.injectedMaxFailures || failFast.prioritized.length > 0)) {
+      const parts = [
+        ...(failFast.injectedMaxFailures ? [`--max-failures=${failFast.injectedMaxFailures}`] : []),
+        ...(failFast.prioritized.length > 0 ? [`fail-first=${failFast.prioritized.join(",")}`] : []),
+      ];
+      process.stderr.write(`[proctor-e2e] ${parts.join(", ")}\n`);
+    }
+  }
+
   const job: Job = {
     queued: new Date(),
     cmd,
@@ -273,7 +373,27 @@ async function run(raw: string[]) {
     casDir: verdictsDir(),
     // Judged on the resolved tier, so `--tier gate` keeps a merge-gate run from replaying a pass.
     eligible: !opts.noCas && casEligible(argv, { ...process.env, PROCTOR_TIER: tier }),
+    ...(followUpArgv && { followUpArgv }),
   };
+
+  if (
+    place?.worktree &&
+    !opts.remote &&
+    expandedPw &&
+    !expandedPw.hasShard &&
+    !expandedPw.isInteractiveOrList &&
+    hybridEnabled({ asked: opts.hybrid, repo: place.repo })
+  ) {
+    await runOnHybrid({ ...job, argv: hybridBaseArgv, place });
+  }
+  if (opts.hybrid) {
+    console.error(
+      place?.worktree
+        ? "proctor: --hybrid needs a Playwright e2e command and PROCTOR_REMOTE set"
+        : "proctor: --hybrid needs a git worktree",
+    );
+    process.exit(2);
+  }
 
   if (place?.worktree) {
     // Remote lane: a job asked for with --remote, an e2e run of a listed repo, or a heavy job that
@@ -365,7 +485,7 @@ async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
 
   const why = WHY_REMOTE[reason];
   process.stderr.write(`[proctor] ${why}: running on ${path.basename(program)}\n`);
-  const tee = teeFor(Boolean(casKey));
+  const tee = teeFor(Boolean(casKey) || isE2eRun(argv));
   const { child, done } = runRemote({ program, worktree: place.worktree, cwd: job.cwd, argv, cacheDir: path.join(home, "remote"), piped: Boolean(tee) });
   tee?.attach(child);
   const result = await done;
@@ -402,6 +522,56 @@ async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
 }
 
 /**
+ * Splits a Playwright e2e job across local slots and PROCTOR_REMOTE concurrently.
+ */
+async function runOnHybrid(job: WorktreeJob): Promise<never> {
+  const config = configOf();
+  const program = config.PROCTOR_REMOTE!;
+  const plan = planHybridShards({
+    localCores: availableParallelism(),
+    remoteCores: config.PROCTOR_REMOTE_CORES ?? 4,
+  });
+  const slot = await enterSlot({
+    lane: job.lane,
+    priority: estimateCommandPriorityMs(job.argv, job.lane),
+    e2e: true,
+    role: job.role,
+    tier: job.tier,
+    cmd: job.cmd,
+  });
+  process.stderr.write(
+    `[proctor] hybrid e2e: ${plan.localShards.length} local + ${plan.remoteShards.length} remote shards on ${path.basename(program)}\n`,
+  );
+  const result = await runHybridPlaywright({
+    argv: job.argv,
+    cwd: job.cwd,
+    place: job.place,
+    program,
+    cacheDir: path.join(home, "remote"),
+    plan,
+  });
+  slot.release();
+  appendLog({
+    ...runHead(job),
+    cas: "bypass",
+    remote: "hybrid",
+    hybrid: {
+      totalShards: plan.totalShards,
+      localMs: result.localMs,
+      remoteMs: result.remoteMs,
+      fallbacks: result.fallbacks,
+      shards: result.shards,
+    },
+    waitMs: slot.started.getTime() - job.queued.getTime(),
+    ms: result.ms,
+    exit: result.exit,
+    signal: null,
+    cores: availableParallelism(),
+  });
+  process.exit(result.exit);
+}
+
+/**
  * Logs a replayed or joined pass and exits 0.
  */
 function exitReplayed(head: Record<string, unknown>, { waitMs, savedMs }: { waitMs: number; savedMs: number }): never {
@@ -428,13 +598,29 @@ async function runWhole(job: Job) {
   const effectiveArgv = injectBunParallel(argv, bunParallel);
   const command = commandFor(effectiveArgv, role, slot.arm);
   const before = slot.before();
-  const tee = teeFor(Boolean(casKey));
-  const { code, signal, usage } = await spawnJob(command, {
+  const tee = teeFor(Boolean(casKey) || isE2eRun(argv));
+  const spawnEnv = { ...process.env, ...jobEnv({ lane, tier, goThreads, goMemLimit, workers: bunParallel }) };
+  let { code, signal, usage } = await spawnJob(command, {
     slot,
-    env: { ...process.env, ...jobEnv({ lane, tier, goThreads, goMemLimit, workers: bunParallel }) },
+    env: spawnEnv,
     tee,
     usage: true,
   });
+  if (code === 0 && !signal && job.followUpArgv) {
+    const phase2Command = commandFor(job.followUpArgv, role, slot.arm);
+    const phase2 = await spawnJob(phase2Command, {
+      slot,
+      env: spawnEnv,
+      tee,
+      usage: true,
+    });
+    code = phase2.code;
+    signal = phase2.signal;
+    usage = {
+      peakRssMb: Math.max(usage.peakRssMb ?? 0, phase2.usage.peakRssMb ?? 0) || undefined,
+      avgCores: phase2.usage.avgCores ?? usage.avgCores,
+    };
+  }
   slot.release();
   const ms = Date.now() - slot.started.getTime();
   // The slot is already released, so the rehash in settleVerdict never holds one.
@@ -1033,7 +1219,7 @@ async function runVitest(
   });
   const command = commandFor(vitestArgv, role, arm);
   const before = slot.before();
-  const tee = teeFor(Boolean(casKey));
+  const tee = teeFor(Boolean(casKey) || isE2eRun(argv));
   const { code, signal } = await spawnJob(command, {
     slot,
     cwd: realCwd,
