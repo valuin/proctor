@@ -457,11 +457,21 @@ postMessage(failed);`,
   expect(readdirSync(home).sort()).toEqual(["shared.json", "writer.ts"]);
 });
 
-test("pruneLogs keeps the newest logs by their timestamped names", () => {
+test("pruneLogs drops logs older than the cutoff by their timestamped names, at most once per interval", () => {
   const dir = path.join(home, "logs");
   mkdirSync(dir, { recursive: true });
-  for (const at of [1797438624258, 1797438624259, 1797438624300, 1797438625000]) writeFileSync(path.join(dir, `${at}-1.log`), "");
+  // The marker's mtime is the real clock, so `now` is too.
+  const now = Date.now();
+  const day = 24 * 3600_000;
+  for (const at of [now - 31 * day, now - 30 * day - 1, now - 29 * day, now]) writeFileSync(path.join(dir, `${at}-1.log`), "");
   writeFileSync(path.join(dir, "keep.txt"), "");
-  pruneLogs(dir, { maxFiles: 2 });
-  expect(readdirSync(dir).sort()).toEqual(["1797438624300-1.log", "1797438625000-1.log", "keep.txt"]);
+  pruneLogs(dir, { maxAgeMs: 30 * day, everyMs: 3600_000, now });
+  expect(readdirSync(dir).sort()).toEqual([".pruned", `${now - 29 * day}-1.log`, `${now}-1.log`, "keep.txt"]);
+
+  // Within the interval a stale log stays until the next pass.
+  writeFileSync(path.join(dir, `${now - 40 * day}-1.log`), "");
+  pruneLogs(dir, { maxAgeMs: 30 * day, everyMs: 3600_000, now });
+  expect(readdirSync(dir)).toContain(`${now - 40 * day}-1.log`);
+  pruneLogs(dir, { maxAgeMs: 30 * day, everyMs: 3600_000, now: now + 2 * 3600_000 });
+  expect(readdirSync(dir)).not.toContain(`${now - 40 * day}-1.log`);
 });
