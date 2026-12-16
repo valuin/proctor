@@ -133,6 +133,9 @@ test("an unknown subcommand prints its usage and exits 2", () => {
   for (const [args, usage] of [
     [[], /^usage: proctor run \[--lane fast\|heavy\] .* \| proctor last-fail\n$/],
     [["nope"], /^usage: proctor run /],
+    [["run", "--help"], /^usage: proctor run /],
+    [["run", "--remote", "--help"], /^usage: proctor run /],
+    [["run", "--lane", "bogus", "true"], /^usage: proctor run /],
     [["cas", "nope"], /^usage: proctor cas <stats\|clear>\n$/],
     [["warm", "nope"], /^usage: proctor warm \[list\|stop \[<name>\] \[--force\]\]\n$/],
   ] as const) {

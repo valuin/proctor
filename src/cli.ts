@@ -251,6 +251,8 @@ function parseRunArgs(raw: string[]) {
     else if (a === "--no-cas") noCas = true;
     else if (a === "--remote") remote = true;
     else if (a === "--hybrid") hybrid = true;
+    // An unknown option (`--help`, `--lane bogus`) is not a command: only after `--` may a command start with "-".
+    else if (a?.startsWith("-")) return { lane, tier, noCas, remote, hybrid, argv: [] };
     else break;
   }
   return { lane, tier, noCas, remote, hybrid, argv: raw.slice(i) };
