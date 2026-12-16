@@ -105,7 +105,7 @@ import {
   vitestVersionOf,
 } from "./vitest.ts";
 
-const preloadFile = path.join(path.dirname(cliFile), "preload.ts");
+const preloadFile = path.join(path.dirname(cliFile), `preload${path.extname(cliFile)}`);
 
 /** One `proctor run` as every strategy sees it. */
 type Job = {

@@ -26,3 +26,5 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bunx tsc
       - run: bun test
+      # The npm package runs compiled JS: build it and start the CLI from it.
+      - run: sh scripts/build && node dist/src/proctor.js run -- true

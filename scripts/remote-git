@@ -7,4 +7,7 @@
 # start. proctor sets it for the programs it runs; this folder is Node's default, for a run
 # started some other way.
 export NODE_COMPILE_CACHE="${NODE_COMPILE_CACHE:-${TMPDIR:-/tmp}/node-compile-cache}"
-exec node "$(dirname "$0")/../src/remote-git.ts" "$@"
+# The published package ships compiled remote-git.js; a clone has the .ts source.
+src="$(dirname "$0")/../src/remote-git"
+[ -f "$src.ts" ] && src="$src.ts" || src="$src.js"
+exec node "$src" "$@"
