@@ -1,15 +1,15 @@
 {
-  "system": "proctor",
   "layout": "columns",
-  "title": "Six agents testing one bun repo at once",
+  "title": "Six agents on a bun repo\nshare one test queue",
+  "highlight": "one test queue",
   "labels": {
     "before": "plain bun test",
     "after": "proctor"
   },
   "metrics": [
     {
-      "label": "Time until all six finish",
-      "context": "one batch of edits",
+      "label": "Wall time",
+      "context": "until all six finish",
       "before": 59,
       "after": 14,
       "unit": "s",
@@ -18,8 +18,8 @@
       "verb": "faster"
     },
     {
-      "label": "CPU spent",
-      "context": "summed over the six",
+      "label": "CPU time",
+      "context": "summed across all six",
       "before": 220,
       "after": 50,
       "unit": "s",
@@ -39,5 +39,5 @@
     }
   ],
   "no_cost_reason": "Time, CPU and memory all went down.",
-  "footer": "codebuff common @ fcbcccf (bun 1.4.4, 379 files) · docs, clean, leaf, wide, targeted and same-leaf edits · medians of 3 interleaved rounds (plain 57–132 s, proctor 13–26 s) · proctor cache primed by one pass of unedited HEAD · plain bun test runs files one at a time, so part of the gain is proctor's parallel run · 9 files fail at HEAD and rerun in both arms · lab, this branch's build, Dec 2026"
+  "footer": "bun 1.4.4 on 379 files, same six edits. Medians of 3 rounds, alternating with and without proctor (57 to 132 s without, 13 to 26 s with), cache warmed on an unedited HEAD. Plain bun test runs files one at a time, so part of the gain is just parallelism. 9 files already fail at HEAD and rerun both ways. Dec 2026."
 }

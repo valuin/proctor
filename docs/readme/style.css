@@ -1,0 +1,114 @@
+/* The look of the README images: dark ground, a red gradient on the chart bars only (text is solid), terrace (stepped) frames in the
+   background, square bars and columns in the charts. render.ts supplies the markup. */
+:root {
+  --g: linear-gradient(90deg, #ffc27a, #ff6a3d 30%, #ff2d45 62%, #d6153a);
+  --gv: linear-gradient(0deg, #ffc27a, #ff6a3d 30%, #ff2d45 62%, #d6153a);
+  --ground: #100e0e;
+  --line: #3a3131;
+  --ink: #f5f2f0;
+  --muted: #b3aba7;
+  --faint: #958d89;
+  --after-ink: #ff9f80;
+  --accent: #ff5a47;
+}
+* { box-sizing: border-box; margin: 0; }
+html, body { width: 1600px; background: var(--ground); color: var(--ink); }
+body { font-family: "Inter", sans-serif; -webkit-font-smoothing: antialiased; }
+
+.board { position: relative; overflow: hidden; padding: 0 64px; }
+.rail { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--line); }
+.lbl { font: 500 13px "JetBrains Mono"; letter-spacing: .1em; text-transform: uppercase; color: #ece7e4; display: flex; align-items: center; gap: 10px; }
+.ctx { font: 400 13px/1.5 "JetBrains Mono"; color: #a39b97; }
+.sq { width: 12px; height: 12px; background: var(--g); flex: none; }
+.hatch { background: repeating-linear-gradient(135deg, #564a4a 0 2px, transparent 2px 9px), #1c1818; }
+
+.head { display: grid; grid-template-columns: 1fr 560px; border-bottom: 1px solid var(--line); }
+.head .copy { padding: 64px 48px 48px; }
+.legend { font: 500 12px "JetBrains Mono"; letter-spacing: .12em; color: var(--muted); text-transform: uppercase; display: flex; gap: 18px; align-items: center; }
+.legend i { width: 24px; height: 12px; display: inline-block; }
+.legend .key { display: flex; gap: 8px; align-items: center; }
+h1 { font: 500 66px/1.14 "Inter Tight"; letter-spacing: -0.035em; margin: 0 0 34px; }
+h1 .logo { width: 62px; height: 62px; vertical-align: -6px; margin-right: 20px; }
+h1 mark { color: var(--accent); background: none; }
+.art { border-left: 1px solid var(--line); position: relative; overflow: hidden; min-height: 330px; }
+
+.cells { display: grid; }
+.cell { padding: 40px 48px 44px; border-right: 1px solid var(--line); }
+.cell:last-child { border-right: 0; }
+.columns .cell { padding: 38px 36px 40px; }
+
+/* The multiplier is the headline; seconds and bytes stay on the bars. */
+.big { font: 500 112px/.9 "Inter Tight"; letter-spacing: -0.05em; margin: 30px 0 18px; display: flex; align-items: baseline; gap: 16px; white-space: nowrap; }
+.columns .big { font-size: 92px; }
+.big .x { color: var(--accent); }
+.big .u { font-size: .45em; letter-spacing: -0.02em; color: #cfc8c4; margin-left: -6px; }
+.chip { font: 500 15px "JetBrains Mono"; letter-spacing: .08em; padding: 7px 12px; color: var(--accent); outline: 1px solid var(--accent); align-self: center; text-transform: uppercase; }
+.chip.cost { background: var(--line); color: #ece7e4; outline: 1px solid #5e5252; }
+
+.pair { margin-top: 34px; display: flex; flex-direction: column; gap: 16px; }
+.pair .k { display: flex; justify-content: space-between; font: 400 12px "JetBrains Mono"; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin-bottom: 7px; }
+.pair .k .va { color: var(--after-ink); }
+.track { background: #161313; outline: 1px solid #2e2727; }
+.bar { height: 44px; min-width: 12px; }
+.bar.b { outline: 1px solid #5a4d4d; outline-offset: -1px; }
+.bar.a { background: var(--g); box-shadow: 0 0 34px #ff3b3044; }
+.bar.a.cost { background: linear-gradient(90deg, #7a3434, #a04a40); box-shadow: none; }
+
+.plot { position: relative; height: 300px; margin-top: 34px; display: flex; align-items: flex-end; justify-content: center; gap: 26px; border-bottom: 1px solid #5e5452; }
+.col { width: 78px; position: relative; }
+.col.b { outline: 1px solid #5a4d4d; outline-offset: -1px; }
+.col.a { background: var(--gv); box-shadow: 0 0 34px #ff3b3044; }
+.col.a.cost { background: linear-gradient(0deg, #7a3434, #a04a40); box-shadow: none; }
+.col .v { position: absolute; bottom: 100%; left: 50%; transform: translateX(-50%); margin-bottom: 10px; font: 400 14px "JetBrains Mono"; white-space: nowrap; color: #c4bcb8; }
+.col.a .v { color: var(--after-ink); }
+.who { display: flex; justify-content: center; gap: 26px; margin-top: 10px; font: 400 11px "JetBrains Mono"; letter-spacing: .08em; color: var(--faint); text-transform: uppercase; }
+.who span { width: 78px; display: flex; justify-content: center; white-space: nowrap; }
+
+/* Decorative strip: gradient runs on hairlines, each ending in a three-step staircase. */
+.strip { position: relative; height: 112px; border-top: 1px solid var(--line); }
+.strip i { position: absolute; left: 0; right: 0; height: 1px; background: #2e2727; }
+.strip b { position: absolute; display: block; height: 21px;
+  clip-path: polygon(0 0, calc(100% - 24px) 0, calc(100% - 24px) 34%, calc(100% - 12px) 34%, calc(100% - 12px) 67%, 100% 67%, 100% 100%, 0 100%); }
+.foot { padding: 22px 48px 30px; border-top: 1px solid var(--line); font: 400 12px/1.6 "JetBrains Mono"; color: var(--faint); }
+
+/* flow.png: agents, the shims, proctor's three stages and where each run ends up. Columns line up across both panels. */
+.flow .panel { position: relative; padding: 40px 48px 48px; border-bottom: 1px solid var(--line); }
+.flow .panel > .lbl { margin-bottom: 30px; }
+.flow .grid { position: relative; z-index: 1; display: grid; grid-template-columns: 196px 92px 190px 92px 330px 110px 1fr; grid-template-rows: repeat(4, auto); row-gap: 16px; }
+.flow .agents { grid-column: 1; grid-row: 1/5; display: flex; flex-direction: column; justify-content: center; gap: 10px; }
+.flow .before .grid { grid-template-rows: repeat(6, 44px); row-gap: 10px; }
+.flow .before .agents { grid-row: 1/7; justify-content: flex-start; }
+.flow .before .gap-note { grid-row: 1/7; }
+.flow .after .agents { gap: 22px; }
+.flow .agent { display: flex; align-items: center; gap: 10px; height: 44px; padding: 0 14px; border: 1px solid var(--line); background: #151212; font: 500 13px "JetBrains Mono"; color: var(--ink); }
+.flow .agent span { margin-left: auto; color: var(--faint); font-weight: 400; font-size: 11px; }
+.flow .term { width: 18px; height: 14px; border: 1.5px solid var(--muted); position: relative; flex: none; }
+.flow .term::after { content: ""; position: absolute; left: 3px; top: 3px; width: 4px; height: 4px; border-right: 1.5px solid var(--muted); border-bottom: 1.5px solid var(--muted); transform: rotate(-45deg); }
+.flow .node { border: 1px solid var(--line); background: #151212; padding: 16px 18px; display: flex; flex-direction: column; gap: 8px; }
+.flow .name { font: 500 19px "Inter Tight"; letter-spacing: -0.01em; display: flex; align-items: center; gap: 8px; }
+.flow .name em { font: 500 12px "JetBrains Mono"; font-style: normal; color: var(--ground); background: var(--accent); width: 20px; height: 20px; display: grid; place-items: center; }
+.flow .name img, .flow .logos img { width: 22px; height: 22px; }
+.flow .cap { font: 400 12.5px/1.5 "JetBrains Mono"; color: #a39b97; }
+.flow .logos { display: flex; align-items: center; gap: 10px; }
+.flow .tag { font: 500 11px "JetBrains Mono"; letter-spacing: .1em; text-transform: uppercase; color: var(--accent); outline: 1px solid var(--accent); padding: 2px 7px; margin-left: 4px; }
+.flow .shim { grid-column: 3; grid-row: 1/5; align-self: center; }
+.flow .proctor { grid-column: 5; grid-row: 1/5; display: grid; grid-template-rows: subgrid; row-gap: 16px; position: relative; outline: 1px solid var(--accent); outline-offset: 14px; }
+.flow .proctor .tab { position: absolute; top: -40px; left: -14px; display: flex; align-items: center; gap: 8px; padding: 0 10px; height: 26px; background: var(--accent); color: var(--ground); font: 500 13px "JetBrains Mono"; letter-spacing: .06em; }
+.flow .proctor .tab img { width: 16px; height: 16px; }
+.flow .stage { background: #1b1616; align-self: center; }
+.flow .out { grid-column: 7; }
+.flow .win { display: flex; align-items: baseline; gap: 12px; white-space: nowrap; font: 500 13px "JetBrains Mono"; }
+.flow .win s { color: var(--faint); }
+.flow .win b { font: 500 26px "Inter Tight"; color: var(--accent); letter-spacing: -0.02em; }
+.flow .win span { color: #a39b97; font-weight: 400; font-size: 12px; }
+.flow .ghost { background: repeating-linear-gradient(135deg, #2a2323 0 2px, transparent 2px 9px), #151212; border-style: dashed; border-color: #5e5252; }
+.flow .gap-note { grid-column: 3/6; grid-row: 2/4; align-self: center; justify-self: center; max-width: 420px; padding: 18px 22px; background: var(--ground); border: 1px dashed #5e5252; display: flex; flex-direction: column; gap: 8px; position: relative; z-index: 2; }
+.flow .gap-note b { font: 500 19px "Inter Tight"; }
+.flow .gap-note span { font: 400 12.5px/1.5 "JetBrains Mono"; color: #a39b97; }
+.flow .wires { position: absolute; left: 0; top: 0; z-index: 0; overflow: visible; }
+.flow .w { fill: none; stroke-width: 1.5; }
+.flow .w.b { stroke: #6a5c5c; stroke-dasharray: 5 5; }
+.flow .w.a { stroke: #ff9f80; }
+.flow .w.m { stroke: var(--accent); stroke-width: 2.5; }
+.flow .w.tip { stroke-dasharray: none; }
+.flow .wires text { font: 400 11px "JetBrains Mono"; fill: var(--muted); letter-spacing: .04em; }
