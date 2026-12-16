@@ -186,6 +186,29 @@ describe("proctor run with a remote heavy lane", () => {
     expect(JSON.parse(readFileSync(record, "utf8")).args).toEqual([repo, "--", "./scripts/check.sh"]);
   });
 
+  test("a test script that is just bun test goes as bun test, so it gets the remote's workers", () => {
+    writeFileSync(
+      path.join(repo, "sub", "package.json"),
+      JSON.stringify({
+        scripts: {
+          test: "bun test --pass-with-no-tests",
+          "test:env": "CI=1 bun test",
+          "test:hooked": "bun test",
+          "pretest:hooked": "echo setup",
+          "test:other": "vitest run",
+        },
+      }),
+    );
+    const sent = (...script: string[]) => {
+      expect(proctor(["--remote", "--", "/opt/tools/bin/bun", "run", ...script], { PROCTOR_REMOTE_CORES: "4" }).status).toBe(3);
+      return JSON.parse(readFileSync(record, "utf8")).args.slice(2);
+    };
+    expect(sent("test", "--timeout", "9000")).toEqual(["bun", "test", "--parallel=4", "--pass-with-no-tests", "--timeout", "9000"]);
+    expect(sent("test:env")).toEqual(["bun", "run", "test:env"]);
+    expect(sent("test:hooked")).toEqual(["bun", "run", "test:hooked"]);
+    expect(sent("test:other")).toEqual(["bun", "run", "test:other"]);
+  });
+
   test("a bun test that names a test file or two runs here even with the heavy lane full", () => {
     writeFileSync(path.join(repo, "sub", "a.test.ts"), 'import { test } from "bun:test";\ntest("here", () => {});\n');
     holdLease(path.join(home, "lane-slots", "heavy", "slot-0"));

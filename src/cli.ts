@@ -14,7 +14,7 @@ import path from "node:path";
 import * as v from "valibot";
 
 import type { ExpandedBunTest, WorkspaceTestTarget } from "./bun-test.ts";
-import { discoverTestFiles, expandBunTestCommand, expandBunWorkspaceTestCommand } from "./bun-test.ts";
+import { bunTestOfScript, discoverTestFiles, expandBunTestCommand, expandBunWorkspaceTestCommand } from "./bun-test.ts";
 import { casEligible, clearVerdicts, computeCasKey, tierOf, type VerdictKey, verdictsDir, verdictStats } from "./cas.ts";
 import { type CasMode, configOf, GateTier, Lane, type Role } from "./config.ts";
 import type { Tee } from "./job.ts";
@@ -472,7 +472,7 @@ async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
   const config = configOf();
   // remoteReasonOf sent the job here only with PROCTOR_REMOTE set.
   const program = config.PROCTOR_REMOTE!;
-  const argv = injectBunParallel(remoteArgvOf(job.argv), config.PROCTOR_REMOTE_CORES);
+  const argv = injectBunParallel(remoteArgvOf(bunTestOfScript(job.argv, job.cwd)), config.PROCTOR_REMOTE_CORES);
   const head = { ...runHead({ ...job, argv }), remote: reason };
   // A remote pass is keyed on the machine and runtime the program reports, asked again on
   // every run, so it replays only for a remote run that reports the same, and never here.

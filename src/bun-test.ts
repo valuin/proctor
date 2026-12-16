@@ -98,6 +98,22 @@ const VALUE_FLAGS = new Set([
   "--test-name-pattern",
 ]);
 
+/**
+ * `bun run <test script>` as the `bun test` its script runs, so flags proctor adds to `bun test`
+ * reach it. Any other command, or a script with env assignments, a runner or a pre/post hook,
+ * comes back as it was.
+ */
+export function bunTestOfScript(argv: string[], cwd: string): string[] {
+  if (path.basename(argv[0] ?? "") !== "bun" || argv[1] !== "run") return argv;
+  const name = argv[2] ?? "";
+  const script = testScriptOf(cwd, name);
+  if (!script || Object.keys(script.env).length > 0 || testRunnerOf(script.pkg, script.words)) return argv;
+  if (script.pkg.scripts?.[`pre${name}`] !== undefined || script.pkg.scripts?.[`post${name}`] !== undefined) return argv;
+  const [bin, sub, ...args] = script.words;
+  if (path.basename(bin ?? "") !== "bun" || sub !== "test") return argv;
+  return [argv[0] ?? "bun", "test", ...args, ...forwardedAfter(argv, 3)];
+}
+
 export function expandBunTestCommand({ argv, cwd }: { argv: string[]; cwd: string }): ExpandedBunTest | undefined {
   const bin = path.basename(argv[0] ?? "");
   if (bin !== "bun") return undefined;
