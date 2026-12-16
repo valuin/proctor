@@ -239,6 +239,24 @@ exec @ARGV;
     expect(res.stdout).toBe("after the loss\nold\n");
   });
 
+  test("a pack the remote refused for a resync doesn't keep the run open after the job ends", { timeout: 30_000 }, () => {
+    expect(run(["true"]).status).toBe(0);
+    rmSync(there(), { recursive: true, force: true });
+    // More than a pipe holds, so a pack nobody reads can't finish on its own.
+    writeFileSync(path.join(repo, "big.bin"), randomBytes(1_000_000));
+    commit("big");
+    const res = spawnSync(program, [repo, "--", "sh", "-c", "wc -c <big.bin"], {
+      encoding: "utf8",
+      // SIGKILL: on SIGTERM the run would end its children and exit 0, hiding the hang.
+      timeout: 15_000,
+      killSignal: "SIGKILL",
+      env: { ...process.env, PROCTOR_REMOTE_HOST: "box", PROCTOR_REMOTE_SSH: ssh, PROCTOR_REMOTE_CACHE: path.join(home, "cache") },
+    });
+    expect(res.signal).toBeNull();
+    expect(res.status).toBe(0);
+    expect(res.stdout.trim()).toBe("1000000");
+  });
+
   test("bun install runs again only when bun.lock or a package.json changed", () => {
     writeFileSync(path.join(repo, "bun.lock"), "{}\n");
     writeFileSync(path.join(repo, "package.json"), '{ "name": "app" }\n');

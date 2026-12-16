@@ -432,6 +432,7 @@ function runOnce({
       clearTimeout(deadline);
       clearInterval(beat);
       clearInterval(watch);
+      pack?.kill();
       process.stderr.write(`proctor remote: ${ssh[0]}: ${error.message}\n`);
       resolve({ again: undefined, code: 255, signal: null });
     });
@@ -439,6 +440,9 @@ function runOnce({
       clearTimeout(deadline);
       clearInterval(beat);
       clearInterval(watch);
+      // A remote that answered `resync` or failed early never read the pack: with nobody reading,
+      // pack-objects blocks on a full pipe and keeps this process from exiting.
+      pack?.kill();
       child.stdin.destroy();
       children.delete(child);
       if (head?.length) process.stdout.write(head);
