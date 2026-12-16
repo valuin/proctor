@@ -24,6 +24,7 @@
 // version there, which proctor keys the run's cached pass on.
 //
 //   PROCTOR_REMOTE_HOST          SSH host to run on (required); the remote needs git and flock
+//   PROCTOR_REMOTE_RUNTIME_HOST  host label printed by --runtime (default: PROCTOR_REMOTE_HOST), for pooled hosts sharing verdicts
 //   PROCTOR_REMOTE_SSH           SSH command (default: ssh); must take OpenSSH's -o options
 //   PROCTOR_REMOTE_WAKE          command to run once when the host doesn't answer, e.g. to resume a paused VM
 //   PROCTOR_REMOTE_PERSIST       how long the shared connection stays open after its last run (default: 10m)
@@ -457,7 +458,8 @@ async function main(raw: string[], env: NodeJS.ProcessEnv): Promise<number> {
   }
   marks.push(Date.now());
   if (probe) {
-    return spawnSync(ssh[0] ?? "ssh", [...ssh.slice(1), host, runtimeCommand(host, argv[0] ?? "")], { stdio: "inherit" }).status ?? 255;
+    const label = config.PROCTOR_REMOTE_RUNTIME_HOST ?? host;
+    return spawnSync(ssh[0] ?? "ssh", [...ssh.slice(1), host, runtimeCommand(label, argv[0] ?? "")], { stdio: "inherit" }).status ?? 255;
   }
 
   const worktree = realpathSync(worktreeArg);

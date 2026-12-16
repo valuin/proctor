@@ -109,6 +109,8 @@ const Env = v.object({
   PROCTOR_REMOTE_IDLE: v.optional(v.string()),
   PROCTOR_REMOTE_CORES: v.optional(WholeNumber),
   PROCTOR_REMOTE_HOST: v.optional(v.string()),
+  /** Overrides the host label printed by `remote-git --runtime`, so a pool of identical hosts shares remote verdicts. */
+  PROCTOR_REMOTE_RUNTIME_HOST: v.optional(v.string()),
   PROCTOR_REMOTE_SSH: v.optional(v.string(), "ssh"),
   PROCTOR_REMOTE_PERSIST: v.optional(v.string(), "10m"),
   PROCTOR_REMOTE_WAKE: v.optional(v.string()),

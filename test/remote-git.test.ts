@@ -278,6 +278,12 @@ exec @ARGV;
     expect(res.stdout).toMatch(/^box \S+ \S+ 9\.9\.9\n$/);
   });
 
+  test("--runtime uses PROCTOR_REMOTE_RUNTIME_HOST when set so pooled hosts share verdicts", () => {
+    const res = run(["--runtime", repo, "--", "bun"], { PROCTOR_REMOTE_RUNTIME_HOST: "pool-ci" });
+    expect(res.status).toBe(0);
+    expect(res.stdout).toMatch(/^pool-ci \S+ \S+ 9\.9\.9\n$/);
+  });
+
   test("a connection that dropped is opened again, once", () => {
     writeFileSync(path.join(home, "drop-once"), "");
     const res = run(["cat", "src/a.txt"]);

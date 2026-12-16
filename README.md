@@ -94,6 +94,7 @@ export PROCTOR_REMOTE_WAKE="<your command that resumes my-box>"   # optional
 - **A slow or unreachable box never strands a job.** When the box can't start it, or the upload runs past 60 s,
   the job runs here instead, and its log line says so.
 - **Remote passes are cached too**, keyed on the remote machine, so they never replay for a local run.
+- **Auto-sleeping sandboxes (E2B-compatible) work out of the box.** Point `PROCTOR_REMOTE` at a thin wrapper that wakes a paused sandbox (or claims a free slot from a pool of identical sandboxes) over a WebSocket SSH `ProxyCommand`, sets `PROCTOR_REMOTE_HOST=<slot>` and `PROCTOR_REMOTE_RUNTIME_HOST=<pool-name>` so verdicts share across slots, and delegates to `scripts/remote-git`. Leave `PROCTOR_REMOTE_IDLE` unset when billing is per-second with free sleep.
 
 Every setting is under [Reference](#reference), item 8.
 
@@ -242,7 +243,7 @@ A job run as given (not through the per-file test paths) also logs `peakRssMb` a
      - Files travel as git stores them: one behind a clean filter (Git LFS) arrives as its pointer, and a submodule as an empty folder.
      - The job reads no input, since its stdin carries the objects.
      - `PROCTOR_REMOTE_SSH` sets the SSH command (it must take OpenSSH's `-o` options) and `PROCTOR_REMOTE_WAKE` a command that resumes a paused host. `PROCTOR_REMOTE_TIMING=1` prints how long connecting, the snapshot, the sync and the job took.
-     - Its `--runtime` line is the host name, `uname -sm` and the first line of `<bin> --version`.
+     - Its `--runtime` line is the host name (or `PROCTOR_REMOTE_RUNTIME_HOST`, when set so a pool of identical hosts shares remote verdicts), `uname -sm` and the first line of `<bin> --version`.
    - `scripts/remote-rsync` does the same job with `rsync` and a new SSH connection for each step. It sends every gitignored file except `node_modules` and passes the job's stdin through, at about 25 s a run through an SSH gateway where `remote-git` takes about 1 s.
 
 9. **Playwright E2E fail-first, bundle-graph E2E-RTS and hybrid sharding.**
