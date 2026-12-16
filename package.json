@@ -1,5 +1,5 @@
 {
-  "name": "@valuin/proctor",
+  "name": "@valuinn/proctor",
   "version": "0.1.0",
   "private": true,
   "description": "One machine-wide budget for test, typecheck, lint and e2e runs across every repository and worktree on a machine: two scheduling lanes, memory-pressure-aware parallelism, orphan Postgres sweeping and a cross-worktree cache of passing results.",

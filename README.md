@@ -47,15 +47,15 @@ You need:
 Install the package globally and put its `shims` folder first on `PATH` in `~/.zshrc` or `~/.bashrc`:
 
 ```sh
-npm i -g @valuin/proctor
-echo "export PATH=\"$(npm root -g)/@valuin/proctor/shims:\$PATH\"" >> ~/.zshrc
+npm i -g @valuinn/proctor
+echo "export PATH=\"$(npm root -g)/@valuinn/proctor/shims:\$PATH\"" >> ~/.zshrc
 ```
 
 Open a new terminal. The folder holds the `proctor` command and the `bun`, `bunx` and `npx` shims, so checks go through proctor without changing any scripts. The `echo` writes out the path `npm root -g` prints now, so run it again if you switch Node versions with a version manager.
 
 Commands proctor doesn't schedule go straight to the real tool. [The shims](#the-shims) lists what gets routed.
 
-To upgrade, wait for active runs to finish, then run `npm i -g @valuin/proctor@latest`.
+To upgrade, wait for active runs to finish, then run `npm i -g @valuinn/proctor@latest`.
 
 To work on proctor itself, clone it and put the clone's `shims` folder first on `PATH` instead. The clone runs the TypeScript source directly.
 
@@ -88,7 +88,7 @@ proctor last-fail   # this worktree's newest failed run and the command to rerun
 When every local heavy slot is busy, proctor can send the next heavy run to a remote host instead of making it wait. Any host you can reach over SSH works, such as a VM or a cloud sandbox:
 
 ```sh
-export PROCTOR_REMOTE="$(npm root -g)/@valuin/proctor/scripts/remote-git"
+export PROCTOR_REMOTE="$(npm root -g)/@valuinn/proctor/scripts/remote-git"
 export PROCTOR_REMOTE_HOST=build-vm                                  # a host from ~/.ssh/config
 export PROCTOR_REMOTE_WAKE="<your command that resumes build-vm>"   # optional
 ```
@@ -274,7 +274,7 @@ Watch and interactive modes pass straight through: `--watch`, `--watchAll`, `--h
 ### `takeSlot`
 
 ```ts
-import { takeSlot } from "@valuin/proctor";
+import { takeSlot } from "@valuinn/proctor";
 
 const release = await takeSlot({ priority: 60_000 });
 try {
