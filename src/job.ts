@@ -187,9 +187,9 @@ export function startTee({ capture }: { capture: boolean }) {
   let logFd: number | undefined;
   try {
     mkdirSync(logsDir, { recursive: true });
-    // About two days of logs at ~2,000 runs a day (~20 KB each), so a failure is still readable
-    // the morning after a busy session.
-    pruneLogs(logsDir, { maxFiles: 5000 });
+    // A month of logs, so a failure can still be read weeks later: ~2,000 runs a day at ~50 KB
+    // each is about 3 GB.
+    pruneLogs(logsDir, { maxAgeMs: 30 * 24 * 3600_000, everyMs: 3600_000 });
     logPath = path.join(logsDir, `${Date.now()}-${process.pid}.log`);
     logFd = openSync(logPath, "w");
   } catch {

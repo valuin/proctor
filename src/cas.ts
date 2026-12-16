@@ -12,6 +12,7 @@ import {
   rmSync,
   statSync,
   utimesSync,
+  writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
@@ -523,18 +524,26 @@ function namesIn(dir: string): string[] {
 }
 
 /**
- * Keeps the newest `maxFiles` run logs. Log names start with the run's `Date.now()`, so the
- * newest sort last by name and no file needs a stat.
+ * Deletes run logs older than `maxAgeMs`, at most once per `everyMs`. A log's name starts with its
+ * run's `Date.now()`, so its age comes from the name and no file needs a stat; the `.pruned`
+ * marker's mtime records the last pass, so a month of logs isn't listed on every run.
  */
-export function pruneLogs(logsDir: string, { maxFiles }: { maxFiles: number }): void {
-  if (!existsSync(logsDir)) return;
+export function pruneLogs(
+  logsDir: string,
+  { maxAgeMs, everyMs, now = Date.now() }: { maxAgeMs: number; everyMs: number; now?: number },
+): void {
+  const marker = path.join(logsDir, ".pruned");
   try {
-    const names = readdirSync(logsDir)
-      .filter((n) => n.endsWith(".log"))
-      .sort();
-    for (const stale of names.slice(0, Math.max(0, names.length - maxFiles))) {
-      rmSync(path.join(logsDir, stale), { force: true });
+    if (now - statSync(marker).mtimeMs < everyMs) return;
+  } catch {
+    // No marker yet: prune now.
+  }
+  try {
+    const cutoff = now - maxAgeMs;
+    for (const name of readdirSync(logsDir)) {
+      if (name.endsWith(".log") && Number.parseInt(name, 10) < cutoff) rmSync(path.join(logsDir, name), { force: true });
     }
+    writeFileSync(marker, "");
   } catch {
     // Best-effort log rotation.
   }

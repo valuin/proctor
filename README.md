@@ -178,7 +178,7 @@ Runs a check, tees its output, and adds a line to `runs.jsonl` in `~/Library/Cac
 - One hit in every `PROCTOR_CAS_VERIFY` (10 by default, `0` turns it off) runs instead of replaying and logs `cas: "verify"` with `casVerify: "match"` or `"mismatch"`. A mismatch deletes the saved pass and shows up in `proctor report`.
 - Merge-gate runs skip the cache unless `PROCTOR_CAS=force`: `PROCTOR_TIER=gate`, `playwright`, `e2e*` and `bun run land`.
 - Commands that write output files skip it too: `bun run build*`, and `tsc` or `tsgo` without `--noEmit`.
-- Full output is teed as it runs to `<home>/logs/<timestamp>-<pid>.log`. proctor keeps the newest 100.
+- Full output is teed as it runs to `<home>/logs/<timestamp>-<pid>.log`. proctor keeps 30 days of them (about 3 GB at 2,000 runs a day) and clears older ones at most once an hour.
 
 #### Per-file test cache
 
