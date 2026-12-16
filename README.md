@@ -40,24 +40,24 @@ The same six edits on a bun repo. proctor records which files each test file rea
 You need:
 
 - macOS or Linux. Memory-pressure scaling reads macOS kernel counters, so on Linux proctor always treats pressure as normal.
-- Node.js 22.18 or later, since the CLI runs its TypeScript source directly.
+- Node.js 22.18 or later.
 - `git`, which proctor uses to hash working trees for the cache.
 - Docker, only if you use `proctor sweep`.
 
-Clone the repo and put its `shims` folder first on `PATH` in `~/.zshrc` or `~/.bashrc`:
+Install the package globally and put its `shims` folder first on `PATH` in `~/.zshrc` or `~/.bashrc`:
 
 ```sh
-git clone https://github.com/valuin/proctor.git ~/proctor
-echo 'export PATH="$HOME/proctor/shims:$PATH"' >> ~/.zshrc
+npm i -g @valuin/proctor
+echo "export PATH=\"$(npm root -g)/@valuin/proctor/shims:\$PATH\"" >> ~/.zshrc
 ```
 
-Open a new terminal. The folder holds the `proctor` command and the `bun`, `bunx` and `npx` shims, so checks go through proctor without changing any scripts.
+Open a new terminal. The folder holds the `proctor` command and the `bun`, `bunx` and `npx` shims, so checks go through proctor without changing any scripts. The `echo` writes out the path `npm root -g` prints now, so run it again if you switch Node versions with a version manager.
 
 Commands proctor doesn't schedule go straight to the real tool. [The shims](#the-shims) lists what gets routed.
 
-Run the CLI from the clone, not from `node_modules`, because Node won't run TypeScript files inside `node_modules`. The npm package only holds [`takeSlot`](#takeslot) for test runners.
+To upgrade, wait for active runs to finish, then run `npm i -g @valuin/proctor@latest`.
 
-To upgrade, wait for active runs to finish, then run `git pull` in `~/proctor`.
+To work on proctor itself, clone it and put the clone's `shims` folder first on `PATH` instead. The clone runs the TypeScript source directly.
 
 ## Run checks
 
@@ -88,7 +88,7 @@ proctor last-fail   # this worktree's newest failed run and the command to rerun
 When every local heavy slot is busy, proctor can send the next heavy run to a remote host instead of making it wait. Any host you can reach over SSH works, such as a VM or a cloud sandbox:
 
 ```sh
-export PROCTOR_REMOTE=~/proctor/scripts/remote-git
+export PROCTOR_REMOTE="$(npm root -g)/@valuin/proctor/scripts/remote-git"
 export PROCTOR_REMOTE_HOST=build-vm                                  # a host from ~/.ssh/config
 export PROCTOR_REMOTE_WAKE="<your command that resumes build-vm>"   # optional
 ```

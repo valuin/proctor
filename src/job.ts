@@ -17,7 +17,9 @@ import { countHeldSlots, takeSlot } from "./slots.js";
 import { maybeAutoSweep } from "./sweeper.ts";
 
 const MAX_CAPTURE_BYTES = 8 * 1024 * 1024;
-export const cliFile = path.join(path.dirname(fileURLToPath(import.meta.url)), "cli.ts");
+// The published package runs compiled .js; a clone runs the .ts source. Same extension as this file.
+const here = fileURLToPath(import.meta.url);
+export const cliFile = path.join(path.dirname(here), `cli${path.extname(here)}`);
 export const home = proctorHome();
 const activeDir = path.join(home, "active");
 const logsDir = path.join(home, "logs");

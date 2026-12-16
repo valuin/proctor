@@ -26,10 +26,14 @@
   "engines": {
     "node": ">=22.18"
   },
+  "bin": {
+    "proctor": "src/proctor.js"
+  },
   "files": [
     "src/",
     "shims/",
-    "scripts/"
+    "scripts/remote-git",
+    "scripts/remote-rsync"
   ],
   "exports": {
     ".": {
@@ -39,7 +43,8 @@
   },
   "scripts": {
     "test": "bun test",
-    "typecheck": "tsc"
+    "typecheck": "tsc",
+    "build": "sh scripts/build"
   },
   "devDependencies": {
     "@types/bun": "1.4.3",

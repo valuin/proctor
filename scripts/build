@@ -1,0 +1,22 @@
+#!/bin/sh
+# Builds the npm package in dist/: src compiled to .js (Node won't strip TypeScript types inside
+# node_modules), plus the shims, the remote programs, the README and a package.json without
+# "private". Publish with `npm publish ./dist`. The repo root stays private so a stray
+# `npm publish` there can't ship the .ts source.
+set -eu
+cd "$(dirname "$0")/.."
+rm -rf dist
+node_modules/.bin/tsc -p tsconfig.build.json
+cp src/slots.d.ts dist/src/
+# npm pack drops symlinks, so bunx and npx become copies of the bun shim (it reads its own name)
+# and shims/proctor a wrapper that runs the compiled CLI.
+mkdir dist/shims && cp shims/bun dist/shims/bun && cp shims/bun dist/shims/bunx && cp shims/bun dist/shims/npx
+printf '#!/bin/sh\nexec node "$(dirname "$0")/../src/proctor.js" "$@"\n' > dist/shims/proctor
+chmod +x dist/shims/*
+mkdir dist/scripts && cp scripts/remote-git scripts/remote-rsync dist/scripts/
+cp README.md LICENSE dist/
+node -e '
+const p = JSON.parse(require("fs").readFileSync("package.json", "utf8"));
+delete p.private; delete p.scripts; delete p.devDependencies;
+require("fs").writeFileSync("dist/package.json", JSON.stringify(p, null, 2) + "\n");
+'
