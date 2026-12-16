@@ -11,7 +11,9 @@ cp src/slots.d.ts dist/src/
 # npm pack drops symlinks, so bunx and npx become copies of the bun shim (it reads its own name)
 # and shims/proctor a wrapper that runs the compiled CLI.
 mkdir dist/shims && cp shims/bun dist/shims/bun && cp shims/bun dist/shims/bunx && cp shims/bun dist/shims/npx
-printf '#!/bin/sh\nexec node "$(dirname "$0")/../src/proctor.js" "$@"\n' > dist/shims/proctor
+# pwd -P: the shims folder is often reached through a symlink, and Node resolves ../src from the
+# link's path, not the real folder.
+printf '#!/bin/sh\nhere=$(cd "$(dirname "$0")" && pwd -P)\nexec node "$here/../src/proctor.js" "$@"\n' > dist/shims/proctor
 chmod +x dist/shims/*
 mkdir dist/scripts && cp scripts/remote-git scripts/remote-rsync dist/scripts/
 cp README.md LICENSE dist/
