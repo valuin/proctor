@@ -1,14 +1,14 @@
 {
-  "system": "proctor",
   "layout": "columns",
-  "title": "Remote run wall time",
+  "title": "Heavy tests run on a\nremote host over SSH",
+  "highlight": "remote host",
   "labels": {
     "before": "rsync + ssh",
     "after": "remote-git"
   },
   "metrics": [
     {
-      "label": "Nothing changed",
+      "label": "No files changed",
       "before": 24.88,
       "after": 0.94,
       "unit": "s",
@@ -38,5 +38,5 @@
     }
   ],
   "no_cost_reason": "The one cost is the first sync of a new repo (10.4 s), given in the footer.",
-  "footer": "Laptop in Jakarta → SSH gateway in Oregon (AWS us-west-2, ~230 ms per TCP connect) → 4-vCPU instabox VM in Frankfurt · 2,047-file repo, one 0.1 s test · medians of 5 · first sync of a new repo 10.4 s · lab, one network"
+  "footer": "From Jakarta through an SSH gateway in Oregon (AWS us-west-2, about 230 ms per TCP connect) to a 4-vCPU instabox VM in Frankfurt. 2,047-file repo with one 0.1 s test, medians of 5. The first sync of a new repo takes 10.4 s."
 }

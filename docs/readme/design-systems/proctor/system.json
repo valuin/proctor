@@ -1,6 +1,0 @@
-{
-  "name": "proctor",
-  "description": "proctor's README cards: the Summon design system's dark theme (achromatic neutrals, Summon blue), tactile bars, Plus Jakarta Sans figures over Geist.",
-  "extends": "tactile-jakarta",
-  "css": ["tokens.css"]
-}

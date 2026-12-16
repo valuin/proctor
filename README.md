@@ -1,281 +1,274 @@
 <p align="center">
-  <img src="docs/readme/hero.png" alt="With proctor, a check that already passed comes back in 0.09 s instead of 5.18 s, and a heavy test on a remote box takes 0.94 s instead of 24.9 s. Each run that has to execute costs 81 ms more." width="100%">
+  <img src="docs/readme/agents.png" alt="Case study: six agents testing different edits in the Excalidraw repo at the same time. plain vitest took 794 s, 4,282 CPU s, and 22.2 GB per batch; proctor took 394 s, 1,714 CPU s, and 5.4 GB. A concurrent tsc run took 779 s plain and 22 s under proctor." width="100%">
 </p>
 
-# proctor
+# <img src="docs/readme/logo.svg" alt="" width="40" align="top"> proctor
 
-When several coding agents share one laptop, each checks its own worktree: `bun test`, `tsc`, `oxlint`, e2e
-suites. Nothing coordinates them, so a one-second lint fights a five-minute suite for CPU, the laptop swaps, and
-a check that passed in one worktree runs again in the next, on the same files.
+When several coding agents share one machine, each runs its own checks (`bun test`, `tsc`, `oxlint`, e2e suites) in its own worktree. Nothing coordinates them, so a one-second lint competes with a five-minute test suite for CPU, the machine starts swapping, and a check that passed in one worktree runs again on the same files in the next.
 
-proctor puts every check on the machine through one queue. It decides which check runs now and with what
-budget, replays a check that already passed on the same files, and sends heavy suites to a remote box when the
-laptop is full. Agents keep typing `bun test`, and the shims hand the command to proctor.
+proctor schedules every check on the machine. Fast checks and heavy ones get separate slots, a check that already passed on the same files replays its output, and heavy runs can go to a remote host when the heavy lane is full. Agents keep running `bun test`, and shims on `PATH` hand the command to proctor.
 
-## Before and after
+<p align="center">
+  <img src="docs/readme/flow.png" alt="Without proctor, six agents start their checks at once, four on the local machine and two on a remote host over rsync and ssh. With proctor, the bun, bunx and npx shims send every check to one scheduler. It picks a fast or heavy lane, sends heavy runs to a remote host when the heavy lane is full (0.94 s instead of 24.9 s), replays checks that already passed (0.09 s instead of 5.18 s), and gives each lane its own slots: tsc took 22 s instead of 779 s while six agents ran vitest, and peak memory fell from 22.2 GB to 5.4 GB." width="100%">
+</p>
 
-| | Without proctor | With proctor |
+proctor is at `0.1.0`. Commands, flags and environment variables may change before `1.0`.
+
+## Results
+
+| Scenario | Without proctor | With proctor |
 | --- | --- | --- |
-| A lint while a test suite runs | fights the suite for CPU | runs at once in its own fast lane, never queued behind tests |
-| The same check in a second worktree | runs again in full | replays the passing output in **0.09 s** |
-| Five heavy suites at once | all five fight for CPU and memory | they take turns, and test workers scale with memory pressure |
-| The laptop is full | the job waits, or the laptop swaps | the job goes to a remote box, **~1 s** on top of the test |
-| The remote box is paused | the run fails until someone starts the box | proctor wakes it and retries |
-| A test database between runs | rebuilt every run, or left running | kept warm, stopped once nobody has used it for 15 min |
+| Lint during a test suite | competes with the suite for CPU | runs in the fast lane without waiting for tests |
+| Same check in another worktree | runs again in full | replays the passing output in **0.09 s** |
+| Five heavy suites at once | all five compete for CPU and memory | take turns for slots, and test workers scale with memory pressure |
+| Local heavy slots full | the run waits, or the machine swaps | goes to [your remote host](#send-heavy-runs-to-a-remote-host), if you set one up (**about 1 s** on top of the test) |
+| Remote host paused | the run fails until someone starts the host | proctor runs your `PROCTOR_REMOTE_WAKE` command and retries |
+| Test database between runs | rebuilt every run, or left running | kept warm, then stopped after 15 min idle |
 
-From 27 November to 14 December 2026, proctor scheduled **13,355 runs** from coding agents working in **over 50
-repositories and 450 worktrees** on one laptop. **1,028 checks were replayed** from the cache, in whole or in part, saving **6.2
-hours** of check time. Every tenth replay reran for real to test the cache: 1 of 87 disagreed.
+From 27 November to 14 December 2026, proctor scheduled **13,355 runs** from coding agents across **over 50 repositories and 450 worktrees** on one laptop. It replayed **1,028 checks** from the cache (in whole or in part) and saved **6.2 hours** of check time. To check the cache, every tenth hit ran for real instead of replaying. 1 of those 87 runs came out different from the saved pass.
 
-<p align="center">
-  <img src="docs/readme/agents.png" alt="Six agents testing excalidraw at once: plain vitest took 794 s, 4,282 CPU seconds and 22.2 GB per batch, proctor took 394 s, 1,714 CPU seconds and 5.4 GB. A tsc run started alongside took 779 s plain and 22 s under proctor." width="100%">
-</p>
-
-Six agents editing the same repo all run its tests. proctor runs only the tests each edit can reach
-(`vitest related`), replays passes another worktree already got, and gives the batch one worker budget. Without
-it, the six suites oversubscribed the machine (load around 80) and every agent's run failed on timeouts in all
-three rounds; under proctor none did, and a `tsc` started alongside finished in 22 s instead of 13 minutes.
+The chart at the top is a case study: six coding agents each test a different edit in the Excalidraw repo at the same time. proctor narrows each run to the tests its edit can reach (`vitest related`), replays passing runs from other worktrees, and shares one worker budget across the batch. Without proctor, the six suites pushed load to around 80 and every agent timed out in all three rounds. Under proctor, none did.
 
 <p align="center">
-  <img src="docs/readme/agents-bun.png" alt="Six agents testing codebuff's common package with bun at once: plain bun test took 59 s, 220 CPU seconds and 5.4 GB per batch, proctor took 14 s, 50 CPU seconds and 2.6 GB." width="100%">
+  <img src="docs/readme/agents-bun.png" alt="Six agents testing codebuff's common package with bun in parallel: plain bun test took 59 s, 220 CPU s, and 5.4 GB per batch; proctor took 14 s, 50 CPU s, and 2.6 GB." width="100%">
 </p>
 
-The same six edits on a bun repo. proctor traces which files each test file reads and replays a file whose
-inputs didn't change, so a README edit reruns only the files it can't trace (9 of 370 here) and the ones that last failed. This works best
-when tests run in-process: a suite whose tests mostly spawn `git` or `ffmpeg` can't be traced and gains little.
-
-## Quick start
-
-```sh
-git clone https://github.com/valuin/proctor.git ~/proctor
-ln -s ~/proctor/src/proctor.js ~/.local/bin/proctor
-export PATH="$HOME/proctor/shims:$PATH"   # route bun, bunx and npx checks through proctor
-```
-
-```sh
-proctor run -- bun test        # heavy lane, logged, cached on pass
-proctor run -- tsc --noEmit    # fast lane, never waits behind tests
-proctor status                 # what runs now, by lane
-proctor report                 # cache hit rate and time saved
-```
-
-With the shims on `PATH`, plain `bun test` or `bunx tsc` does the same, so neither your agents nor your scripts
-change.
-
-## Remote box
-
-<p align="center">
-  <img src="docs/readme/remote.png" alt="proctor's remote-git link runs a heavy test on a remote box in 0.94 s, against 24.9 s for rsync and ssh per run. With one file edited it takes 1.11 s against 26.4 s." width="100%">
-</p>
-
-When every heavy slot is taken, proctor sends the next heavy job to a remote box instead of making it wait. Any
-host you can reach over SSH works, from a VM to a cloud sandbox:
-
-```sh
-export PROCTOR_REMOTE=~/proctor/scripts/remote-git
-export PROCTOR_REMOTE_HOST=my-box                  # an ssh host
-export PROCTOR_REMOTE_WAKE="<your command that resumes my-box>"   # optional
-```
-
-- **One SSH connection stays open between runs.** Only the git objects the box doesn't have yet travel, and
-  the sync and the job go in one SSH command, so a run costs one round trip on top of the test.
-- **Most of the time saved is network.** The chart was measured from Jakarta, through instabox's SSH gateway in
-  Oregon (about 230 ms per TCP connect), to a VM in Frankfurt. The rsync + ssh script opens six SSH connections per run, about 3.6 s each over that
-  distance. remote-git needs about 0.7 s, a few round trips on its kept connection. A box closer to you makes both arms faster and the gap smaller.
-- **A paused box wakes up on its own.** When the host doesn't answer, proctor runs `PROCTOR_REMOTE_WAKE` once
-  and tries again. Measured on a paused instabox VM:
-
-  ```
-  run 1   box paused, woken by PROCTOR_REMOTE_WAKE   13.0 s
-  run 2   connection opens again                     4.6 s
-  run 3   kept connection                            0.8 s
-  ```
-
-- **A slow or unreachable box never strands a job.** When the box can't start it, or the upload runs past 60 s,
-  the job runs here instead, and its log line says so.
-- **Remote passes are cached too**, keyed on the remote machine, so they never replay for a local run.
-- **Auto-sleeping sandboxes (E2B-compatible) work out of the box.** Point `PROCTOR_REMOTE` at a thin wrapper that wakes a paused sandbox (or claims a free slot from a pool of identical sandboxes) over a WebSocket SSH `ProxyCommand`, sets `PROCTOR_REMOTE_HOST=<slot>` and `PROCTOR_REMOTE_RUNTIME_HOST=<pool-name>` so verdicts share across slots, and delegates to `scripts/remote-git`. Leave `PROCTOR_REMOTE_IDLE` unset when billing is per-second with free sleep.
-
-Every setting is under [Reference](#reference), item 8.
-
-## Principles
-
-- **Fast feedback never waits for slow feedback.** A lint or typecheck has its own lane and never queues behind
-  a five-minute test suite.
-- **A replayed pass has to be one you would trust.** The cache key covers the whole working tree and the
-  environment, not only the files a test imports. Every tenth hit runs for real to measure how often a replay
-  would have been wrong, and merge-gate runs are never replayed.
-- **The machine's state sets the budget.** Slot counts, test parallelism and Go memory limits follow live memory
-  pressure, not a number picked once.
-- **Stay out of the way.** The shims pass every command proctor doesn't schedule straight to the tool, and a
-  repository declares only its exceptions, in its own `package.json`.
-- **Leave nothing running.** Warm services stop once idle, and the sweeper removes only test databases that are
-  old and have no active queries.
-
-This is `0.1.0`, the first public release. Commands, flags and environment variables may change before `1.0`.
-
-## Requirements
-
-- macOS or Linux. Memory-pressure readings use macOS's kernel counters; on Linux every run sees normal pressure.
-- Node.js 22.18 or later to run the CLI (it runs its TypeScript source directly), and git (the result cache hashes the working tree).
-- Docker, only for `proctor sweep`.
+The same six edits on a bun repo. proctor records which files each test file reads and replays test files whose inputs haven't changed, so a README edit reruns only the files it can't trace (9 of 370 here) and the ones that failed last time. This works best for tests that run in-process. Suites that mostly spawn other programs such as `git` or `ffmpeg` can't be traced, so they gain little.
 
 ## Install
 
+You need:
+
+- macOS or Linux. Memory-pressure scaling reads macOS kernel counters, so on Linux proctor always treats pressure as normal.
+- Node.js 22.18 or later, since the CLI runs its TypeScript source directly.
+- `git`, which proctor uses to hash working trees for the cache.
+- Docker, only if you use `proctor sweep`.
+
+Clone the repo and put its `shims` folder first on `PATH` in `~/.zshrc` or `~/.bashrc`:
+
 ```sh
 git clone https://github.com/valuin/proctor.git ~/proctor
-ln -s ~/proctor/src/proctor.js ~/.local/bin/proctor
+echo 'export PATH="$HOME/proctor/shims:$PATH"' >> ~/.zshrc
 ```
 
-To route `bun`, `bunx` and `npx` checks through proctor without changing any
-scripts, put the shims first on `PATH` (in `~/.zshrc` or `~/.bashrc`):
+Open a new terminal. The folder holds the `proctor` command and the `bun`, `bunx` and `npx` shims, so checks go through proctor without changing any scripts.
+
+Commands proctor doesn't schedule go straight to the real tool. [The shims](#the-shims) lists what gets routed.
+
+Run the CLI from the clone, not from `node_modules`, because Node won't run TypeScript files inside `node_modules`. The npm package only holds [`takeSlot`](#takeslot) for test runners.
+
+To upgrade, wait for active runs to finish, then run `git pull` in `~/proctor`.
+
+## Run checks
+
+With the shims on `PATH`, keep running checks the way you already do. `bun test`, `bun run lint` and `bunx tsc` all go through proctor.
+
+The shims only catch commands found through `PATH`. Wrap anything else in `proctor run`, such as a tool run by path, a script file or `node --test`:
 
 ```sh
-export PATH="$HOME/proctor/shims:$PATH"
+proctor run -- node_modules/.bin/tsc --noEmit   # fast lane, doesn't wait behind tests
+proctor run -- bun scripts/e2e.ts              # heavy lane
+proctor run -- node --test                     # heavy lane
 ```
 
-The shims pass every command proctor doesn't schedule straight to the real tool (see [The shims](#the-shims)).
+To see what's going on:
 
-The CLI runs from a clone, not from `node_modules`: Node does not run TypeScript there. The npm package
-holds only the slot budget for test runners (see [`takeSlot`](#takeslot)).
+```sh
+proctor status      # active runs by lane, memory pressure and slot caps
+proctor report      # cache hit rate and time saved
+proctor last-fail   # this worktree's newest failed run and the command to rerun it
+```
 
-To upgrade, let running proctor jobs finish, pull, and point the `proctor` link at `src/proctor.js` (0.1.0
-had `src/cli.js`). A run started by an older proctor marks its slots and claims in a format this one does not
-read, so it would be counted as gone after 10 seconds.
+## Send heavy runs to a remote host
+
+<p align="center">
+  <img src="docs/readme/remote.png" alt="proctor's remote-git script runs a heavy test on a remote host in 0.94 s, against 24.9 s for rsync and ssh per run. With one file edited it takes 1.11 s against 26.4 s." width="100%">
+</p>
+
+When every local heavy slot is busy, proctor can send the next heavy run to a remote host instead of making it wait. Any host you can reach over SSH works, such as a VM or a cloud sandbox:
+
+```sh
+export PROCTOR_REMOTE=~/proctor/scripts/remote-git
+export PROCTOR_REMOTE_HOST=build-vm                                  # a host from ~/.ssh/config
+export PROCTOR_REMOTE_WAKE="<your command that resumes build-vm>"   # optional
+```
+
+`remote-git` keeps one SSH connection open between runs, sends only the git objects the host doesn't have yet, and does the sync and the check in one SSH command, so a run costs one round trip on top of the test. Most of the gain in the chart is network latency. From Jakarta through instabox's SSH gateway in Oregon (about 230 ms per TCP connect) to a VM in Frankfurt, `rsync + ssh` opens six SSH connections per run at about 3.6 s each, while `remote-git` takes about 0.7 s on its open connection. A closer host makes both faster and narrows the gap.
+
+Runs stay local while a heavy slot is free, because the local machine is usually faster than a small VM. To send runs to the host anyway, use `PROCTOR_REMOTE_FORCE`, `PROCTOR_REMOTE_E2E` or `PROCTOR_REMOTE_IDLE` from [Remote lane](#remote-lane).
+
+### When the remote host doesn't respond
+
+- If the host doesn't answer, proctor runs `PROCTOR_REMOTE_WAKE` once and tries again. On a paused instabox VM:
+
+  ```
+  run 1   host paused, woken by PROCTOR_REMOTE_WAKE   13.0 s
+  run 2   connection opens again                      4.6 s
+  run 3   kept connection                             0.8 s
+  ```
+
+- If the host can't start the run, or the upload takes longer than 60 s, the run goes back to the local machine and `runs.jsonl` logs `fallback: "local"`. A run you sent with `--remote` exits with code 75 instead, which means it never started remotely.
+- Passing remote runs are cached under the remote host's runtime, so they never replay for local runs, and local passes never replay remotely.
+
+### Pools of auto-sleeping sandboxes
+
+For E2B-compatible sandboxes that sleep when idle, point `PROCTOR_REMOTE` at a wrapper that:
+
+1. wakes a paused sandbox, or claims a free one from a pool of identical sandboxes, over a WebSocket SSH `ProxyCommand`
+2. sets `PROCTOR_REMOTE_HOST=<sandbox>` and `PROCTOR_REMOTE_RUNTIME_HOST=<pool-name>`, so cached passes are shared across the pool
+3. hands off to `scripts/remote-git`
+
+Leave `PROCTOR_REMOTE_IDLE` unset when the sandbox is billed per second and sleeping is free.
+
+## When a cached pass looks wrong
+
+The cache key covers the whole working tree, the HEAD commit, the command, the folder inside the worktree, the runtime version, the environment (except session, terminal and token variables), gitignored files such as `.env` and generated code, and whether dependencies are installed. It doesn't cover outside state, such as what's in a running database, or hidden gitignored folders like `.turbo`.
+
+So a pass can replay after something outside the key changed. When that happens:
+
+- Rerun the check with `--no-cas` to skip the cache for that run.
+- Run `proctor cas clear` to drop every saved pass.
+- If your test script rebuilds a database from files such as migrations, list those files in `testRunner.inputs` (see [Per-file test cache](#per-file-test-cache)) so a change to them reruns the tests.
+
+Every tenth hit runs for real to catch this. A result that doesn't match deletes the saved pass and shows up in `proctor report`.
 
 ## Reference
 
 ### `proctor run [--lane fast|heavy] [--tier inner|gate] [--no-cas] [--remote] [--hybrid] [--] <command...>`
 
-Runs a verification job, tees output, and appends a line to
-`runs.jsonl` in `~/Library/Caches/proctor` (`~/.cache/proctor` on Linux;
-`PROCTOR_HOME` overrides it).
-A job run as given (not through the per-file test paths) also logs `peakRssMb` and `avgCores`: its process group's peak resident memory and mean CPU use in cores, sampled every 5 s.
+Runs a check, tees its output, and adds a line to `runs.jsonl` in `~/Library/Caches/proctor` (`~/.cache/proctor` on Linux, or `PROCTOR_HOME`). That folder is `<home>` below. Runs that aren't split through the per-file test cache also log `peakRssMb` and `avgCores`: the process group's peak memory and its mean CPU use in cores, sampled every 5 s.
 
-1. **2-lane scheduling (`fast` vs `heavy`).**
-   - `fast`: `bun run check|lint|typecheck|format|knip`, `oxlint`, `tsrs`, `tsgo`, `tsc`, `biome`, `eslint`, `prettier`, `knip`.
-   - `heavy`: `bun test`, `bun run test*`, `bun run e2e*`, `bun run build*`, `playwright`, `vitest`, `jest`.
-   - Each lane has its own slot pool (`<home>/lane-slots/fast` and `<home>/lane-slots/heavy`) so fast checks never queue behind long test/e2e runs.
-   - `PROCTOR_SLOTS=off|auto|<N>` controls the heavy lane (`PROCTOR_HEAVY_SLOTS` overrides it). When slots are enabled, the fast lane gets an independent `auto` (`2..6`) pool (`PROCTOR_FAST_SLOTS` overrides it).
-   - End-to-end runs (`bun run e2e*` except `e2e:serve`, and `playwright test`) go one at a time inside the heavy lane, and other heavy jobs still run beside the one that is up. `PROCTOR_E2E_SLOTS=<N>|off` changes that.
-   - `PROCTOR_LANE=fast|heavy` or `--lane` overrides lane classification.
-   - A repository can declare a lane per script in its package.json: `"proctor": { "lanes": { "check": "heavy" } }`.
-   - Without a declaration, a fast-named command whose last runs in that repository took over a minute (middle of the newest 20 in `runs.jsonl`) runs in the heavy lane. A diff-scoped `*:affected` script stays fast.
+`--tier gate` (or `PROCTOR_TIER=gate`) marks a merge-gate run, the final check before you merge. A run marked this way skips the cache (unless `PROCTOR_CAS=force`) and runs Playwright with no failure cap.
 
-2. **No `taskpolicy -c utility` slowdown by default.**
-   - `PROCTOR_CLAMP` defaults to `off` so active agent verification runs are never starved by macOS utility QoS throttling.
-   - Foreground runs are never clamped. `PROCTOR_CLAMP=on|hourly` remains available as an explicit opt-in for background worktrees.
+#### Lanes
 
-3. **Real XNU memory pressure + dynamic worker & Go memory budgeting.**
-   - Replaces the broken `kern.memorystatus_level` trigger with `kern.memorystatus_vm_pressure_level` (`1=normal`, `2=warn`, `4=critical`) plus `vm_stat` compressor occupancy ratio and swapout/compression delta rates (`normal`, `elevated`, `warn`, `critical`).
-   - Dynamically budgets `--parallel=<W>` on `bun test` (and exports `PROCTOR_WORKERS`) across concurrent heavy jobs and current memory pressure (`PROCTOR_PARALLEL=off|<N>` overrides).
-   - Sets `GOMAXPROCS` (background jobs, a third of cores, min 4) and `GOMEMLIMIT` (`2GiB`–`8GiB` scaled to physical RAM and pressure tier) unless already set.
+- `fast`: `bun run check|lint|typecheck|format|knip`, `oxlint`, `tsrs`, `tsgo`, `tsc`, `biome`, `eslint`, `prettier`, `knip`.
+- `heavy`: `bun test`, `bun run test*`, `bun run e2e*`, `bun run build*`, `playwright`, `vitest`, `jest`.
+- Each lane has its own slot pool (`<home>/lane-slots/fast` and `<home>/lane-slots/heavy`), so fast checks don't queue behind test or e2e runs.
+- `PROCTOR_SLOTS=off|auto|<N>` sets the heavy lane (`PROCTOR_HEAVY_SLOTS` overrides it). When slots are on, the fast lane gets its own `auto` pool of 2 to 6 (`PROCTOR_FAST_SLOTS` overrides it).
+- E2e runs (`bun run e2e*` except `e2e:serve`, and `playwright test`) run one at a time inside the heavy lane while other heavy runs carry on. Change this with `PROCTOR_E2E_SLOTS=<N>|off`.
+- Pick a lane with `--lane` or `PROCTOR_LANE=fast|heavy`, or per script in `package.json`: `"proctor": { "lanes": { "check": "heavy" } }`.
+- Without a declaration, a fast-named command whose recent runs in that repo took over a minute (the median of the newest 20 in `runs.jsonl`) moves to the heavy lane. Diff-scoped `*:affected` scripts stay in `fast`.
 
-4. **Safe orphan Postgres container sweeper.**
-   - `proctor sweep [--dry-run] [--max-age <minutes>]` detects and reaps idle ephemeral test/review Postgres containers (`postgres:*` matching test/review/PR/`t3-*-db-*` patterns, older than 120 min by default, with 0 active queries in `pg_stat_activity`).
-   - Strictly spares non-test app databases, shared/PgRoll daemons, and containers labeled `proctor.keep=true`.
-   - Runs opportunistically in the background at most once every 30 min on heavy-lane runs (`PROCTOR_SWEEP=off` disables).
+#### macOS QoS clamping
 
-5. **`proctor-cas`: a cross-worktree cache of passing verdicts, plus output teeing.**
-   - Stores passing (`exit === 0`) verdicts atomically in `~/.cache/proctor/verdicts/` (`PROCTOR_CAS_DIR` overrides; isolated under `<PROCTOR_HOME>/verdicts` when `PROCTOR_HOME` is set).
-   - A run identical to an earlier pass, in any worktree, replays its saved stdout/stderr in **0 ms** (`PROCTOR_CAS=on|shadow|off|force`; `shadow` saves verdicts without replaying them).
-   - The key is the command (ignoring `--parallel=N`), the cwd relative to the worktree, the runtime version and a hash of the whole working tree (tracked plus untracked files that aren't gitignored, hashed through a temporary index so the real one is untouched). This holds for single-file `bun test <file>` runs too, since a test can read files it never imports, such as migrations or fixtures.
-   - **Not in the key:** environment variables, gitignored files (`.env`, generated code, `node_modules` beyond the tracked lockfile) and outside state such as a running database. A change in any of these can replay a pass that no longer holds.
-   - To measure that, one hit in every `PROCTOR_CAS_VERIFY` (default 10, `0` turns it off) runs for real instead of replaying. The log records `cas: "verify"` with `casVerify: "match"` or `"mismatch"`. A mismatch also deletes the saved verdict, and `proctor report` lists every mismatch.
-   - Merge-gate runs are never replayed: `PROCTOR_TIER=gate`, `playwright`, `e2e*` and `bun run land` bypass the cache unless `PROCTOR_CAS=force`.
-   - A command run for the files it writes is never replayed either: `bun run build*`, and `tsc` or `tsgo` without `--noEmit` on the command line.
-   - Real-time output teeing writes full logs to `<home>/logs/<timestamp>-<pid>.log` (auto-rotated to 100 files).
+- `PROCTOR_CLAMP` is `off` by default, so runs aren't throttled with macOS `taskpolicy -c utility`.
+- Set `PROCTOR_CLAMP=on|hourly` to clamp background worktrees. Foreground runs are never clamped.
 
-6. **Per-file test cache through a repo's own test runner.**
-   - `bun test` and `bun run test*` scripts that are plain `bun test …` cache each test file's pass on the files it read.
-   - A repo whose test script wraps `bun test` (to start a test database first, say) declares the wrapper:
+#### Memory pressure and workers
 
-     ```json
-     "proctor": {
-       "testRunner": {
-         "command": "bun scripts/test-with-db.ts",
-         "inputs": ["scripts/test-with-db.ts", "packages/db/drizzle/**"]
-       }
-     }
-     ```
+- On macOS, proctor rates memory pressure as `normal`, `elevated`, `warn` or `critical` from `kern.memorystatus_vm_pressure_level` and `vm_stat` (compressor occupancy, swapout and compression rates).
+- It sets `--parallel=<W>` on `bun test` and exports `PROCTOR_WORKERS` from the number of heavy runs and the current pressure. Change this with `PROCTOR_PARALLEL=off|<N>`.
+- It sets `GOMAXPROCS` (a third of the cores for background runs, at least 4) and `GOMEMLIMIT` (`2GiB` to `8GiB`, scaled to RAM and pressure) unless they're already set.
 
-   - A `test*` script that starts with `command` and names test paths then runs its uncached files as `<command> <bun test flags> <files>`, so the runner must pass its arguments on to `bun test`. Flags go in `--flag=value` form.
-   - `inputs` are globs, from the package directory, of files the runner reads that no test imports, such as migrations behind a seeded database. Changing one re-runs every test that goes through the runner.
-   - Each file needs its own module cache for its trace, so the runner must not pass `--no-isolate` while `PROCTOR_TRACE_DIR` is set. Bun keeps `--no-isolate` even after `--isolate`. A runner that does pass it still gets correct results, but only the last file of each batch is cached.
-   - Without test paths the runner picks its own suites, and proctor caches the run whole.
+#### Test Postgres sweeper
 
-7. **Warm services, stopped once idle.**
-   - A repo can keep a service such as a test database running between runs, started by its own scripts:
+- `proctor sweep [--dry-run] [--max-age <minutes>]` removes idle `postgres:*` containers whose names match test, review, PR or `t3-*-db-*` patterns, that are older than 120 min by default, and that have 0 active queries in `pg_stat_activity`.
+- It skips app databases, shared or PgRoll daemons, and containers labeled `proctor.keep=true`.
+- It also runs in the background at most once every 30 min during heavy runs. Turn that off with `PROCTOR_SWEEP=off`.
 
-     ```json
-     "proctor": {
-       "warm": {
-         "postgres": {
-           "env": { "TEST_DB_REUSE": "1" },
-           "stop": "bun scripts/test-with-db.ts --stop-warm",
-           "idleMinutes": 15
-         }
-       }
-     }
-     ```
+#### Pass cache
 
-   - Every `proctor run` in that repo passes `env` to its job and holds a lease on the service while it runs (`<home>/warm/`).
-   - A detached reaper runs `stop` from the worktree root once no run holds the lease and the last one ended `idleMinutes` ago (default 15). It exits when no lease is left, so nothing keeps running after that.
-   - The service's own scripts own its freshness: proctor keys cached verdicts on the files, not on the service, so the scripts must rebuild state whose inputs changed (with `testRunner.inputs` naming those inputs).
-   - `PROCTOR_WARM=off` runs without the warm env and takes no lease.
+- Passing (`exit === 0`) results are saved in `~/.cache/proctor/verdicts/` (`PROCTOR_CAS_DIR` overrides it, and with `PROCTOR_HOME` set they go in `<PROCTOR_HOME>/verdicts`).
+- A run that matches an earlier pass in any worktree replays its saved stdout and stderr. Set `PROCTOR_CAS=on|shadow|off|force` to control this (`shadow` saves passes without replaying them).
+- The key covers the command (ignoring `--parallel=N`), the folder inside the worktree, the runtime version, the HEAD commit, the environment, and a hash of the whole working tree: tracked and untracked files, hashed through a temporary index so your git index isn't touched. Single-file `bun test <file>` runs use the same tree hash, because tests can read files they don't import, such as migrations or fixtures.
+- Gitignored files count too: `.env` files and generated sources by content (by size and modification time above 2 MB), and each `node_modules` by whether it's installed. Hidden folders, report folders, logs and build caches are left out.
+- Environment variables count except session, terminal, token and agent variables (`PATH`, `TERM*`, `SSH_*`, `PROCTOR_*`, anything with `SESSION` or `TOKEN` in its name, and similar).
+- Outside state such as a running database isn't in the key, so a change there can replay a stale pass. See [When a cached pass looks wrong](#when-a-cached-pass-looks-wrong).
+- One hit in every `PROCTOR_CAS_VERIFY` (10 by default, `0` turns it off) runs instead of replaying and logs `cas: "verify"` with `casVerify: "match"` or `"mismatch"`. A mismatch deletes the saved pass and shows up in `proctor report`.
+- Merge-gate runs skip the cache unless `PROCTOR_CAS=force`: `PROCTOR_TIER=gate`, `playwright`, `e2e*` and `bun run land`.
+- Commands that write output files skip it too: `bun run build*`, and `tsc` or `tsgo` without `--noEmit`.
+- Full output is teed as it runs to `<home>/logs/<timestamp>-<pid>.log`. proctor keeps the newest 100.
 
-8. **Remote lane, for jobs that would wait.**
-   - With `PROCTOR_REMOTE=<program>` set, a heavy job in any repo (or only the repos named in `PROCTOR_REMOTE_REPOS`, comma-separated, when it is set) runs on the program instead of here when other heavy jobs already wait for a slot or every heavy slot is held. A free heavy lane still runs it here, since a laptop is usually faster than a small VM. So does a `bun test` that names one or two test files: the per-file cache may answer it here, and short tests take the fast lane.
-   - Proctor calls `<program> <worktree> -- <command...>` with `PROCTOR_REMOTE_CWD` set to the folder inside the worktree it ran from, and `PROCTOR_REMOTE_CACHE` set to `<home>/remote`, then exits with the program's exit code.
-   - When the program exits 75, the job never started there (the host was unreachable, or the upload took too long). A job the heavy lane sent then runs here instead, and its `runs.jsonl` line carries `fallback: "local"`. A `--remote` job exits 75.
-   - `proctor run --remote` sends that one job in any lane. It needs `PROCTOR_REMOTE` (and the repo in `PROCTOR_REMOTE_REPOS`, when that is set), and exits with an error rather than run the job here otherwise.
-   - The job skips local warm services and the per-file cache. Its `runs.jsonl` line carries `remote` (`asked`, `queued`, `full` or `forced`) and `waitMs: 0`.
-   - A remote pass is cached like a local one, but keyed on the remote machine. Before it ships a job `proctor-cas` could cache, proctor calls `<program> --runtime <worktree> -- <bin>`, where `<bin>` is the command's first word. The program prints one line naming the machine and `<bin>`'s version there, such as `box Linux x86_64 1.3.4`. That line takes the place of the local runtime version in the key, so a remote pass replays only for a remote run whose program prints the same line, never for a run here, and a run here never replays for a remote one. A hit replays the output without syncing anything. A miss tees the output to `<home>/logs` and stores a pass the same way a local run does, and a sampled `PROCTOR_CAS_VERIFY` hit reruns on the remote.
-   - When the program exits non-zero or prints nothing for `--runtime`, the run goes to the remote uncached. Merge-gate runs, including `--tier gate`, and commands run for the files they write skip the cache and the `--runtime` call.
-   - `PROCTOR_REMOTE_CORES=<N>` sets `--parallel=<N>` on a direct `bun test` sent remotely; a `--parallel` a package script hard-codes is left as written.
-   - `PROCTOR_REMOTE_FORCE=1` sends every heavy job of a listed repo, including ones the shims start, where `--remote` can't be added.
-   - `PROCTOR_REMOTE_E2E=<repos>` (comma-separated, or `all`) sends every e2e run of those repos (an `e2e` or `e2e:*` package script, or `playwright test`) in any lane, while their unit tests keep the rules above. For a host that runs browser tests more steadily than this machine under load.
-   - `PROCTOR_REMOTE_IDLE=<command>` sends a heavy job that would run here (a free lane, not a brief `bun test`, not an e2e run the host isn't named for) when the command exits 0 within 3 seconds. For a host billed by the started hour: the command says the host is up, idle and has paid time left, so the job costs nothing more there.
-   - `scripts/remote-git` is one such program, for a host reached over SSH (`PROCTOR_REMOTE_HOST`). It keeps one SSH connection per host open between runs (`PROCTOR_REMOTE_PERSIST`, default `10m`) and sends the worktree as git objects: each run snapshots the working tree as a tree, sends only the objects the remote lacks since the last run, and checks that tree out in `~/proctor/<repo>/<worktree name>`. HEAD and its last 30 commits go along when HEAD moved. `bun install` runs only when `bun.lock` or a `package.json` changed. Files an earlier job left there are removed first, unless the tree's `.gitignore` covers them. The sync and the job are one SSH command, so a run costs one round trip on top of the job. One job at a time runs in each remote worktree, and only so many at once on the host (`PROCTOR_REMOTE_SLOTS`: a whole number, `off`, or by default a quarter of its cores); a job past that waits there for a slot.
-     - What travels is what `proctor-cas` keys on: tracked and untracked files, plus gitignored files such as `.env` and generated sources. Gitignored hidden folders, report folders and `node_modules` stay here.
-     - When HEAD shares history with `origin` (its upstream or `origin/HEAD`), the host fetches that pushed commit from `origin` itself, and only the objects since it travel from here. When the host can't fetch it (no access to the repo, say), everything travels from here and the host isn't asked to fetch again for an hour. `PROCTOR_REMOTE_FETCH=off` turns fetching off.
-     - An upload still running after `PROCTOR_REMOTE_UPLOAD_LIMIT` seconds (default `60`, `0` for no limit) is stopped and the program exits 75, so a slow link runs the job here instead.
-     - Files travel as git stores them: one behind a clean filter (Git LFS) arrives as its pointer, and a submodule as an empty folder.
-     - The job reads no input, since its stdin carries the objects.
-     - `PROCTOR_REMOTE_SSH` sets the SSH command (it must take OpenSSH's `-o` options) and `PROCTOR_REMOTE_WAKE` a command that resumes a paused host. `PROCTOR_REMOTE_TIMING=1` prints how long connecting, the snapshot, the sync and the job took.
-     - Its `--runtime` line is the host name (or `PROCTOR_REMOTE_RUNTIME_HOST`, when set so a pool of identical hosts shares remote verdicts), `uname -sm` and the first line of `<bin> --version`.
-   - `scripts/remote-rsync` does the same job with `rsync` and a new SSH connection for each step. It sends every gitignored file except `node_modules` and passes the job's stdin through, at about 25 s a run through an SSH gateway where `remote-git` takes about 1 s.
+#### Per-file test cache
 
-9. **Playwright E2E fail-first, bundle-graph E2E-RTS and hybrid sharding.**
-   - **Fail-first + `--max-failures`:** On non-gate Playwright runs (`bun run e2e*`, `playwright test`), proctor saves failure logs, puts spec files that failed on the previous run first (ahead of the rest of the suite so zero specs are skipped), and injects `--max-failures=2` (`PROCTOR_E2E_MAX_FAILURES=<N>|off`, `PROCTOR_E2E_FAIL_FIRST=on|off`). Explicit merge-gate runs (`--tier gate` or `PROCTOR_TIER=gate`) always run uncapped.
-   - **E2E-RTS (`PROCTOR_E2E_RTS=on|off`):** When a repo has a traced spec manifest (`<home>/e2e-rts/<repo>.json` or `.proctor/e2e-rts.json`), non-gate runs skip docs-only edits and narrow route/feature edits to affected specs, falling back to the full suite whenever any unmapped, shared-core or config file changed.
-   - **Hybrid local + remote sharding (`--hybrid`, `PROCTOR_REMOTE_HYBRID=<repos>|all`):** Splits Playwright `--shard=1/N..N/N` concurrently across local slots and `PROCTOR_REMOTE` (falling back locally if a remote shard exits 75).
+- Plain `bun test` and `bun run test*` scripts that call `bun test` directly cache each test file's pass against the files it read.
+- If a repo's test script wraps `bun test` (to start a test database, say), declare the wrapper in `package.json`:
 
-### Other CLI commands
+  ```json
+  "proctor": {
+    "testRunner": {
+      "command": "bun scripts/test-with-db.ts",
+      "inputs": ["scripts/test-with-db.ts", "packages/db/drizzle/**"]
+    }
+  }
+  ```
 
-- `proctor status` — live active jobs by lane, XNU memory pressure, slot caps, and CAS cache stats.
-- `proctor report [--since <date>]` — passing run summary with lane breakdown, CAS hit rate, time saved and verify mismatches.
-- `proctor sweep [--dry-run] [--max-age <minutes>]` — inspect or reap idle orphan test Postgres containers.
-- `proctor cas <stats|clear>` — inspect or clear the CAS verdict cache.
-- `proctor last-fail` — this worktree's newest failed run: the command, how it ended, its failing test files and failure lines from the log, whether it has passed since, and the exact command to run it again.
-- `proctor warm [list|stop [<name>] [--force]]` — list warm services with their users and idle time, or stop them now (`--force` stops one a run still holds).
+- Any `test*` script that starts with `command` and names test paths runs the uncached files as `<command> <bun test flags> <files>`, with flags in `--flag=value` form. Your wrapper has to pass those arguments on to `bun test`.
+- `inputs` lists globs, relative to the package folder, of files the runner reads outside test imports, such as migrations behind a seeded database. Changing a matching file reruns every test that uses that runner.
+- Don't pass `--no-isolate` while `PROCTOR_TRACE_DIR` is set. Each file needs its own module cache to be traced, and Bun keeps `--no-isolate` even after `--isolate`. Results are still correct, but only the last file of each batch gets cached.
+- Without test paths, the runner picks its own suites and proctor caches the run as a whole.
+
+#### Warm services
+
+- A repo can keep a service such as a test database running between checks by declaring it in `package.json`:
+
+  ```json
+  "proctor": {
+    "warm": {
+      "postgres": {
+        "env": { "TEST_DB_REUSE": "1" },
+        "stop": "bun scripts/test-with-db.ts --stop-warm",
+        "idleMinutes": 15
+      }
+    }
+  }
+  ```
+
+- Each `proctor run` in that repo passes `env` to the command and holds a lease under `<home>/warm/` while it runs.
+- Once every lease is released and `idleMinutes` (15 by default) have passed since the last run ended, a detached reaper runs `stop` from the worktree root.
+- Your scripts keep the service's state fresh. proctor keys cached passes on files, not on what's in the service, so rebuild that state when its inputs change and list those paths in `testRunner.inputs`.
+- Set `PROCTOR_WARM=off` to run without `env` and without a lease.
+
+#### Remote lane
+
+- With `PROCTOR_REMOTE=<program>` set, heavy runs in any repo (or only the repos in comma-separated `PROCTOR_REMOTE_REPOS`) go to `<program>` when other heavy runs are queued or every heavy slot is busy. Runs stay local while a heavy slot is free, and so do `bun test` commands that name one or two files, since those may hit the per-file cache or use the fast lane.
+- proctor calls `<program> <worktree> -- <command...>` with `PROCTOR_REMOTE_CWD` set to the folder inside the worktree and `PROCTOR_REMOTE_CACHE` set to `<home>/remote`, then exits with `<program>`'s exit code.
+- Exit code 75 means the run didn't start remotely (the host didn't answer or the upload timed out). Overflow runs then run locally and log `fallback: "local"` in `runs.jsonl`. Runs sent with `--remote` exit 75.
+- `proctor run --remote` sends that run in any lane. It needs `PROCTOR_REMOTE` (and the repo in `PROCTOR_REMOTE_REPOS`, if that's set), and exits with an error instead of running locally when either is missing.
+- Remote runs skip local warm services and the per-file cache. Their `runs.jsonl` line records `remote` (`asked`, `queued`, `full` or `forced`) and `waitMs: 0`.
+- Before sending a cacheable run, proctor calls `<program> --runtime <worktree> -- <bin>`, where `<bin>` is the command's first word. `<program>` prints one line naming the host and `<bin>`'s version (for example `build-vm Linux x86_64 1.3.4`), and that line takes the place of the local runtime version in the cache key. Remote passes replay only for remote runs that print the same line. Hits replay without syncing, misses tee output to `<home>/logs` and save passes as usual, and sampled `PROCTOR_CAS_VERIFY` hits rerun remotely.
+- If `--runtime` exits non-zero or prints nothing, the run goes remote without caching. Merge-gate runs (including `--tier gate`) and commands that write output files skip both the cache and `--runtime`.
+- `PROCTOR_REMOTE_CORES=<N>` sets `--parallel=<N>` on direct `bun test` commands sent remotely. `--parallel` flags hardcoded in package scripts stay as they are.
+- `PROCTOR_REMOTE_FORCE=1` sends every heavy run of a listed repo remotely, including runs started by shims, where you can't add `--remote`.
+- `PROCTOR_REMOTE_E2E=<repos>` (comma-separated, or `all`) sends every e2e run of those repos (`e2e`, `e2e:*` scripts, or `playwright test`) remotely in any lane, while unit tests follow the usual rules. Use it when the remote host runs browser tests more reliably than a busy local machine.
+- `PROCTOR_REMOTE_IDLE=<command>` sends a heavy run that would otherwise stay local (a free lane, not a short `bun test`, not an e2e run outside `PROCTOR_REMOTE_E2E`) to the remote host when `<command>` exits 0 within 3 s. Use it for hosts billed by the started hour that are already up with paid time left.
+- `scripts/remote-git` does this over SSH to `PROCTOR_REMOTE_HOST`:
+  - It keeps one SSH connection per host open between runs (`PROCTOR_REMOTE_PERSIST`, `10m` by default), snapshots the working tree as git objects, sends only the objects the host lacks, and checks out into `~/proctor/<repo>/<worktree name>`. When HEAD moves, it sends HEAD and its last 30 commits.
+  - `bun install` runs only when `bun.lock` or a `package.json` changed. Files left by earlier runs are removed unless `.gitignore` covers them.
+  - The sync and the run share one SSH command, so each run costs one round trip on top of the check. One run at a time uses each remote worktree, and `PROCTOR_REMOTE_SLOTS` caps runs on the host (a number, `off`, or a quarter of the cores by default). Extra runs wait on the host.
+  - It sends tracked files, untracked files, and gitignored files such as `.env` and generated sources. Gitignored hidden folders, report folders and `node_modules` stay local.
+  - If HEAD shares history with `origin` (its upstream or `origin/HEAD`), the host fetches that pushed commit from `origin`, so only newer objects upload from your machine. If the fetch fails (for example, the host has no access to the repo), everything uploads from your machine and fetching is skipped for an hour. Turn it off with `PROCTOR_REMOTE_FETCH=off`.
+  - Uploads that take longer than `PROCTOR_REMOTE_UPLOAD_LIMIT` seconds (`60` by default, `0` for no limit) stop with exit 75, so overflow runs fall back to the local machine.
+  - Git LFS files arrive as pointers, submodules arrive as empty folders, and the remote command gets no stdin, because stdin carries the git objects.
+  - `PROCTOR_REMOTE_SSH` sets the SSH command (it must accept OpenSSH `-o` options), `PROCTOR_REMOTE_WAKE` sets the command that resumes a paused host, and `PROCTOR_REMOTE_TIMING=1` prints how long connect, snapshot, sync and run took.
+  - `--runtime` prints the host name (or `PROCTOR_REMOTE_RUNTIME_HOST`, to share passes across a pool of identical hosts), `uname -sm`, and the first line of `<bin> --version`.
+- `scripts/remote-rsync` uses `rsync` with a new SSH connection for each step. It sends every gitignored file except `node_modules` and forwards stdin, and takes about 25 s per run through an SSH gateway where `remote-git` takes about 1 s.
+
+#### Playwright e2e
+
+- On non-gate Playwright runs (`bun run e2e*`, `playwright test`), proctor saves failure logs, runs the spec files that failed last time first (then the rest of the suite, so none are skipped), and adds `--max-failures=2`. Change this with `PROCTOR_E2E_MAX_FAILURES=<N>|off` and `PROCTOR_E2E_FAIL_FIRST=on|off`. Merge-gate runs (`--tier gate` or `PROCTOR_TIER=gate`) always run with no failure cap.
+- When a repo has a traced spec manifest (`<home>/e2e-rts/<repo>.json` or `.proctor/e2e-rts.json`), non-gate runs use it to pick specs (`PROCTOR_E2E_RTS=on|off`): docs-only edits skip the suite, and route or feature edits run only the specs they reach. A change to an unmapped, shared-core or config file runs the full suite.
+- `--hybrid` and `PROCTOR_REMOTE_HYBRID=<repos>|all` split Playwright into `--shard=1/N..N/N` and run the shards at once across local slots and `PROCTOR_REMOTE`. A remote shard that exits 75 runs locally.
+
+### Other commands
+
+- `proctor status`: active runs by lane, memory pressure, slot caps and cache stats.
+- `proctor report [--since <date>]`: passing runs by lane, cache hit rate, time saved and verify mismatches.
+- `proctor sweep [--dry-run] [--max-age <minutes>]`: list or remove idle test Postgres containers.
+- `proctor cas <stats|clear>`: show or clear the pass cache.
+- `proctor last-fail`: this worktree's newest failed run, with the command, exit status, failing test files and failure lines from the log, whether it has passed since, and the command to run it again.
+- `proctor warm [list|stop [<name>] [--force]]`: list warm services with their active runs and idle time, or stop them (`--force` stops one that a run still holds).
 
 ### The shims
 
-`shims/bun` sends these through `proctor run` and passes everything else straight to the real tool.
-`shims/bunx` and `shims/npx` are links to it.
+`shims/bun` routes these commands through `proctor run` and passes everything else to the real tool. `shims/bunx` and `shims/npx` are symlinks to `shims/bun`, and `shims/proctor` is a symlink to the CLI.
 
 - `bun test`
-- `bun run <script>` for `check`, `test`, `typecheck`, `lint`, `e2e` and `build` (each with its `:` forms) and `knip`,
-  also behind `--filter`: `bun run --filter web typecheck`, `bun --filter web run test`
-- `bun x <tool>`, `bunx <tool>` and `npx <tool>` for `tsc`, `tsgo`, `tsrs`, `oxlint`, `eslint`, `biome`, `prettier`,
-  `knip`, `vitest`, `jest` and `playwright test`
+- `bun run <script>` for `check`, `test`, `typecheck`, `lint`, `e2e`, `build` (each with its `:` forms) and `knip`, including behind `--filter`: `bun run --filter web typecheck`, `bun --filter web run test`
+- `bun x <tool>`, `bunx <tool>` and `npx <tool>` for `tsc`, `tsgo`, `tsrs`, `oxlint`, `eslint`, `biome`, `prettier`, `knip`, `vitest`, `jest` and `playwright test`
 
-A run that never finishes goes straight through: `--watch`, `--watchAll`, `--hot`, `--ui` and `*:watch` scripts.
-Scripts invoked inside a proctor job see `PROCTOR_JOB=1` and pass straight through.
-
-A shim only sees a command found through `PATH`. A tool run by its path (`node_modules/.bin/tsc`), a script file
-(`bun scripts/e2e.ts`) or `node --test` reaches proctor only as `proctor run -- <command>`.
+Watch and interactive modes pass straight through: `--watch`, `--watchAll`, `--hot`, `--ui` and `*:watch` scripts. Scripts started inside a proctor run see `PROCTOR_JOB=1` and pass through too.
 
 ### `takeSlot`
 
@@ -290,6 +283,4 @@ try {
 }
 ```
 
-`takeSlot` waits for one of the machine's heavy slots, so a suite started outside `proctor run` still counts against the same budget.
-`priority` is the job's estimated work in milliseconds: shorter jobs go first, and a job that has waited long enough goes ahead of shorter ones.
-`count` sets the pool size (default a quarter of the cores, at most 4; `0` turns the budget off).
+`takeSlot` waits for one of the machine's heavy slots, so a suite started outside `proctor run` shares the same budget. `priority` is the expected duration in milliseconds. Shorter runs go first, and a run that has waited long enough moves ahead of shorter ones. `count` sets the pool size (a quarter of the cores by default, at most 4, and `0` turns the budget off).

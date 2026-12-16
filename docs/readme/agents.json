@@ -1,15 +1,15 @@
 {
-  "system": "proctor",
   "layout": "columns",
-  "title": "Six agents testing one repo at once",
+  "title": "Excalidraw case study:\nsix agents test twice as fast",
+  "highlight": "twice as fast",
   "labels": {
     "before": "plain vitest",
     "after": "proctor"
   },
   "metrics": [
     {
-      "label": "Time until all six finish",
-      "context": "one batch of edits",
+      "label": "Wall time",
+      "context": "until all six finish",
       "before": 794,
       "after": 394,
       "unit": "s",
@@ -18,8 +18,8 @@
       "verb": "faster"
     },
     {
-      "label": "CPU spent",
-      "context": "summed over the six",
+      "label": "CPU time",
+      "context": "summed across all six",
       "before": 4282,
       "after": 1714,
       "unit": "s",
@@ -38,8 +38,8 @@
       "verb": "less"
     },
     {
-      "label": "tsc while they run",
-      "context": "a seventh agent, 5 s in",
+      "label": "tsc alongside",
+      "context": "a seventh agent, started 5 s in",
       "before": 779,
       "after": 22,
       "unit": "s",
@@ -49,5 +49,6 @@
     }
   ],
   "no_cost_reason": "Time, CPU and memory all went down; agent failures went from 18 to 0 (footer).",
-  "footer": "excalidraw @ f50332d (vitest 3.0.6, 167 files) · docs, clean, leaf, wide, targeted and same-leaf edits · medians of 3 interleaved rounds · proctor cache primed by one pass of unedited HEAD · plain: every agent failed every round (timeouts at load ~80), proctor: none · tsc range 52–818 s plain, 9–35 s proctor · Mac shared with other work · lab, this branch's build, Dec 2026"
+  "footer": "vitest 3.0.6 on 167 files. Each agent made a different edit (docs, clean, leaf, wide, targeted, same-leaf). Medians of 3 rounds, alternating with and without proctor, with the cache warmed on an unedited HEAD. Without proctor every agent timed out in every round (load around 80), with proctor none did. tsc took 52 to 818 s without and 9 to 35 s with. Shared Mac, Dec 2026.",
+  "icon": "excalidraw.svg"
 }

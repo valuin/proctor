@@ -1,0 +1,105 @@
+<!-- Body of flow.png: how a check moves through proctor, without and with it. render.ts wraps it in the
+     same header and footer as the charts. Each wire is drawn from data-wire="from>to" after layout. -->
+<div class="flow">
+  <section class="panel before">
+    <div class="lbl"><i class="sq hatch"></i>Without proctor</div>
+    <div class="grid">
+      <div class="agents">
+        <div class="agent" id="b1"><i class="term"></i>agent 1<span>worktree a</span></div>
+        <div class="agent" id="b2"><i class="term"></i>agent 2<span>worktree b</span></div>
+        <div class="agent" id="b3"><i class="term"></i>agent 3<span>worktree c</span></div>
+        <div class="agent" id="b4"><i class="term"></i>agent 4<span>worktree d</span></div>
+        <div class="agent" id="b5"><i class="term"></i>agent 5<span>worktree e</span></div>
+        <div class="agent" id="b6"><i class="term"></i>agent 6<span>worktree f</span></div>
+      </div>
+      <div class="gap-note">
+        <b>Nothing coordinates the runs</b>
+        <span>A check that passed in one worktree runs again in the next.</span>
+      </div>
+      <div class="node out ghost" id="bremote" style="grid-row:5/7">
+        <div class="name">Remote host</div>
+        <div class="cap">rsync + ssh, six SSH connections per run</div>
+      </div>
+      <div class="node out ghost" id="blaptop" style="grid-row:1/5">
+        <div class="name">Local machine</div>
+        <div class="cap">all runs start at once and compete for memory</div>
+        <div class="logos"><img src="logos/bun.svg"><img src="logos/vitest.svg"><img src="logos/playwright.svg"><img src="logos/typescript.svg"></div>
+      </div>
+    </div>
+    <svg class="wires" data-wire="b1>blaptop b2>blaptop b3>blaptop b4>blaptop b5>bremote b6>bremote"></svg>
+  </section>
+
+  <section class="panel after">
+    <div class="lbl"><i class="sq"></i>With proctor</div>
+    <div class="grid">
+      <div class="agents">
+        <div class="agent" id="a1"><i class="term"></i>agent 1<span>worktree a</span></div>
+        <div class="agent" id="a2"><i class="term"></i>agent 2<span>worktree b</span></div>
+        <div class="agent" id="a3"><i class="term"></i>agent 3<span>worktree c</span></div>
+        <div class="agent" id="a4"><i class="term"></i>agent 4<span>worktree d</span></div>
+        <div class="agent" id="a5"><i class="term"></i>agent 5<span>worktree e</span></div>
+        <div class="agent" id="a6"><i class="term"></i>agent 6<span>worktree f</span></div>
+      </div>
+      <div class="node shim" id="shim">
+        <div class="logos"><img src="logos/bun.svg"></div>
+        <div class="name">Shims on PATH</div>
+        <div class="cap">bun, bunx and npx hand checks to proctor</div>
+      </div>
+      <div class="proctor">
+        <div class="tab"><img src="logo.svg">proctor</div>
+        <div class="node stage" id="lane" style="grid-row:1">
+          <div class="name"><em>1</em>Lane</div>
+          <div class="cap">fast: tsc, lint · heavy: tests, e2e, build</div>
+        </div>
+        <div class="node stage" id="cache" style="grid-row:2">
+          <div class="name"><em>2</em>Pass cache</div>
+          <div class="cap">key: working tree, HEAD, command, folder, runtime, env</div>
+        </div>
+        <div class="node stage" id="slot" style="grid-row:3/5">
+          <div class="name"><em>3</em>Slot</div>
+          <div class="cap">each lane has its own slots; on macOS, heavy slots and test workers drop as memory pressure rises</div>
+        </div>
+      </div>
+      <div class="node out" id="remote" style="grid-row:1">
+        <div class="name">Remote host <span class="tag">auto</span></div>
+        <div class="cap">with PROCTOR_REMOTE set, heavy runs go here when the heavy lane is full, or when PROCTOR_REMOTE_IDLE says the host is idle</div>
+        <div class="logos"><span class="cap">any SSH host</span><img src="logos/hetzner.svg"><img src="logos/boat.svg"><img src="logos/openscale.svg"><img src="logos/e2b.svg"><img src="logos/daytona.svg"></div>
+        <div class="win"><s>24.9 s</s><b>0.94 s</b><span>heavy test, remote-git</span></div>
+      </div>
+      <div class="node out" id="replay" style="grid-row:2">
+        <div class="name">Replay the pass</div>
+        <div class="win"><s>5.18 s</s><b>0.09 s</b><span>bun test</span></div>
+      </div>
+      <div class="node out" id="fast" style="grid-row:3">
+        <div class="name"><img src="logos/typescript.svg">Fast lane</div>
+        <div class="win"><s>779 s</s><b>22 s</b><span>tsc while six agents run vitest</span></div>
+      </div>
+      <div class="node out" id="heavy" style="grid-row:4">
+        <div class="name"><img src="logos/bun.svg"><img src="logos/vitest.svg"><img src="logos/playwright.svg">Heavy lane</div>
+        <div class="win"><s>22.2 GB</s><b>5.4 GB</b><span>peak memory, six vitest runs</span></div>
+      </div>
+    </div>
+    <svg class="wires" data-wire="a1>shim a2>shim a3>shim a4>shim a5>shim a6>shim shim>lane:main lane>remote lane|cache:main cache>replay:cache·hit cache|slot:main slot>fast:main slot>heavy:main"></svg>
+  </section>
+</div>
+<script>
+  // Draws each "from>to" (sideways) or "from|to" (downwards) wire with one bend; ":main" is the
+  // proctor path, any other text after the colon is a label above the wire (· for spaces).
+  document.fonts.ready.then(() => {
+    for (const svg of document.querySelectorAll("svg.wires")) {
+      const box = svg.parentElement.getBoundingClientRect();
+      svg.setAttribute("width", box.width); svg.setAttribute("height", box.height);
+      const r = (id) => { const b = document.getElementById(id).getBoundingClientRect(); return { l: b.left - box.left, r: b.right - box.left, t: b.top - box.top, b: b.bottom - box.top, cx: (b.left + b.right) / 2 - box.left, cy: (b.top + b.bottom) / 2 - box.top }; };
+      let out = "";
+      for (const w of svg.dataset.wire.split(" ")) {
+        const [pair, note = ""] = w.split(":"), down = pair.includes("|"), [f, t] = pair.split(/[>|]/).map(r);
+        const cls = svg.closest(".before") ? "w b" : note === "main" ? "w m" : "w a";
+        if (down) { out += `<path class="${cls}" d="M ${f.cx} ${f.b} V ${t.t}"/>`; continue; }
+        const y1 = f.cy, y2 = Math.max(t.t + 14, Math.min(t.b - 14, y1)), xm = (f.r + t.l) / 2;
+        out += `<path class="${cls}" d="M ${f.r} ${y1} H ${xm} V ${y2} H ${t.l - 6}"/><path class="${cls} tip" d="M ${t.l - 12} ${y2 - 5} L ${t.l - 3} ${y2} L ${t.l - 12} ${y2 + 5}"/>`;
+        if (note && note !== "main") out += `<text x="${f.r + 26}" y="${y1 - 9}">${note.replace(/·/g, " ")}</text>`;
+      }
+      svg.innerHTML = out;
+    }
+  });
+</script>

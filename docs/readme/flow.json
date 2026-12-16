@@ -1,0 +1,11 @@
+{
+  "layout": "flow",
+  "title": "Checks from every agent\nshare one scheduler",
+  "highlight": "one scheduler",
+  "labels": {
+    "before": "Without proctor",
+    "after": "With proctor"
+  },
+  "body": "flow.html",
+  "footer": "The stages follow proctor run in src/cli.ts. The numbers come from the charts below."
+}
