@@ -1,0 +1,8 @@
+#!/bin/sh
+# A PROCTOR_REMOTE_TOKEN command: prints a read-only GitHub App token for a repo URL. Usage and
+# variables are at the top of src/github-app-token.ts.
+export NODE_COMPILE_CACHE="${NODE_COMPILE_CACHE:-${TMPDIR:-/tmp}/node-compile-cache}"
+# The published package ships compiled github-app-token.js; a clone has the .ts source.
+src="$(dirname "$0")/../src/github-app-token"
+[ -f "$src.ts" ] && src="$src.ts" || src="$src.js"
+exec node "$src" "$@"
