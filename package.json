@@ -33,7 +33,8 @@
     "src/",
     "shims/",
     "scripts/remote-git",
-    "scripts/remote-rsync"
+    "scripts/remote-rsync",
+    "scripts/github-app-token"
   ],
   "exports": {
     ".": {

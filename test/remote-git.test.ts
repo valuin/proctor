@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { planSync, shallowTails, shq, snapshotTree } from "../src/remote-git.ts";
+import { httpsUrl, planSync, shallowTails, shq, snapshotTree } from "../src/remote-git.ts";
 
 const program = path.join(import.meta.dir, "..", "scripts", "remote-git");
 
@@ -43,6 +43,13 @@ describe("planSync", () => {
 test("shallowTails names the commits with a parent outside the list", () => {
   expect(shallowTails("c3 c2\nc2 c1 m1\nm1 c1\nc1 c0\n")).toEqual(["c1"]);
   expect(shallowTails("c1\n")).toEqual([]);
+});
+
+test("httpsUrl turns an ssh origin into https, which a token works over", () => {
+  expect(httpsUrl("git@github.com:acme/app.git")).toBe("https://github.com/acme/app.git");
+  expect(httpsUrl("ssh://git@github.com:22/acme/app")).toBe("https://github.com/acme/app");
+  expect(httpsUrl("https://github.com/acme/app.git")).toBe("https://github.com/acme/app.git");
+  expect(httpsUrl("/srv/git/app.git")).toBe("/srv/git/app.git");
 });
 
 test("shq quotes a word for the remote shell", () => {
@@ -388,6 +395,58 @@ exec @ARGV;
     const next = run(["true"]);
     expect(next.status).toBe(0);
     expect(next.stderr).not.toContain("could not fetch");
+  });
+
+  // A git on the remote that notes, for each fetch, its arguments and the token it was handed.
+  const watchFetches = () => {
+    const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    writeFileSync(
+      path.join(home, "bin", "git"),
+      `#!/bin/sh\ncase " $* " in *" fetch "*) printf '%s|%s\\n' "$*" "$PROCTOR_GIT_TOKEN" >>"${home}/fetches";; esac\nexec ${realGit} "$@"\n`,
+    );
+    chmodSync(path.join(home, "bin", "git"), 0o755);
+    return () => (existsSync(path.join(home, "fetches")) ? readFileSync(path.join(home, "fetches"), "utf8") : "");
+  };
+  const tokenCommand = (body: string) => {
+    const file = path.join(home, "token-command");
+    writeFileSync(file, `#!/bin/sh\necho "$1" >"${home}/token-asked"\n${body}\n`);
+    chmodSync(file, 0o755);
+    return file;
+  };
+
+  test("the remote's fetch uses the token PROCTOR_REMOTE_TOKEN prints, given through the environment", () => {
+    pushBigCommit();
+    const fetches = watchFetches();
+    const res = run(["wc", "-c", "big.bin"], { PROCTOR_REMOTE_TOKEN: tokenCommand("echo ghs_test123") });
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain("1000000");
+    expect(sentBytes()).toBeLessThan(50_000);
+    expect(readFileSync(path.join(home, "token-asked"), "utf8").trim()).toBe(path.join(home, "origin.git"));
+    const [args, token] = fetches().trim().split("|");
+    expect(token).toBe("ghs_test123");
+    expect(args).toContain("credential.helper=!f()");
+    expect(args).not.toContain("ghs_test123");
+  });
+
+  test("a token command that prints nothing or fails leaves the remote its own credentials", () => {
+    pushBigCommit();
+    const fetches = watchFetches();
+    expect(run(["true"], { PROCTOR_REMOTE_TOKEN: tokenCommand("true") }).status).toBe(0);
+    commit("next");
+    git("push", "-q", "origin", "HEAD:main");
+    const failed = run(["true"], { PROCTOR_REMOTE_TOKEN: tokenCommand("echo partial; exit 3") });
+    expect(failed.status).toBe(0);
+    expect(failed.stderr).toContain("PROCTOR_REMOTE_TOKEN exited 3");
+    const lines = fetches().trim().split("\n");
+    expect(lines).toHaveLength(2);
+    for (const line of lines) expect(line).not.toContain("credential.helper");
+    for (const line of lines) expect(line.endsWith("|")).toBe(true);
+  });
+
+  test("no token is asked for when the run doesn't fetch", () => {
+    pushBigCommit();
+    expect(run(["true"], { PROCTOR_REMOTE_FETCH: "off", PROCTOR_REMOTE_TOKEN: tokenCommand("echo ghs_x") }).status).toBe(0);
+    expect(existsSync(path.join(home, "token-asked"))).toBe(false);
   });
 
   test("an upload that takes too long ends the run with 75 before the job starts", { timeout: 30_000 }, () => {

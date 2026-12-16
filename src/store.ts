@@ -12,13 +12,13 @@ import { acquireWithin } from "./lease.js";
 export type Schema = v.GenericSchema;
 
 /** Writes `file` whole: a reader sees the old contents or the new, never part of either. */
-export function writeAtomic(file: string, data: string | Uint8Array): void {
+export function writeAtomic(file: string, data: string | Uint8Array, { mode }: { mode?: number } = {}): void {
   mkdirSync(path.dirname(file), { recursive: true });
   // Unique across threads, which share a pid, and created only if absent, so no writer
   // ever renames a file another writer still has open.
   const tmp = `${file}.${randomUUID()}.tmp`;
   try {
-    writeFileSync(tmp, data, { flag: "wx" });
+    writeFileSync(tmp, data, { flag: "wx", ...(mode !== undefined && { mode }) });
     renameSync(tmp, file);
   } finally {
     rmSync(tmp, { force: true });

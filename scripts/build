@@ -15,7 +15,7 @@ mkdir dist/shims && cp shims/bun dist/shims/bun && cp shims/bun dist/shims/bunx 
 # link's path, not the real folder.
 printf '#!/bin/sh\nhere=$(cd "$(dirname "$0")" && pwd -P)\nexec node "$here/../src/proctor.js" "$@"\n' > dist/shims/proctor
 chmod +x dist/shims/*
-mkdir dist/scripts && cp scripts/remote-git scripts/remote-rsync dist/scripts/
+mkdir dist/scripts && cp scripts/remote-git scripts/remote-rsync scripts/github-app-token dist/scripts/
 cp README.md LICENSE dist/
 node -e '
 const p = JSON.parse(require("fs").readFileSync("package.json", "utf8"));

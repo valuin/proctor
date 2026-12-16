@@ -8,8 +8,9 @@
 // (tracked and untracked files, plus the gitignored inputs proctor-cas keys on), sends only the
 // objects the remote lacks since the last run, and checks that tree out in
 // ~/proctor/<repo>/<worktree name> on PROCTOR_REMOTE_HOST. When HEAD moved, the remote fetches the
-// newest commit origin has from origin itself (with its own credentials, history cut at 30
-// commits), and only the commits after it go from here; a remote that can't fetch gets HEAD and its
+// newest commit origin has from origin itself (history cut at 30 commits), and only the commits
+// after it go from here. It fetches with the token PROCTOR_REMOTE_TOKEN prints, when that is set,
+// or else with its own credentials; a remote that can't fetch gets HEAD and its
 // last 30 commits from here instead. `bun install` runs only when bun.lock or a package.json
 // changed. All of it and the command share one SSH command on a connection kept open between runs,
 // so a run costs one round trip on top of the job. One job at a time runs in each remote worktree,
@@ -31,6 +32,10 @@
 //   PROCTOR_REMOTE_PERSIST       how long the shared connection stays open after its last run (default: 10m)
 //   PROCTOR_REMOTE_SLOTS         jobs the host runs at once: a whole number, off (or 0), or auto (default: a quarter of its cores)
 //   PROCTOR_REMOTE_FETCH=off     send pushed commits from here too, instead of the remote fetching them
+//   PROCTOR_REMOTE_TOKEN         command run here as `<command> <origin url>` that prints a token for
+//                                the remote's fetch, e.g. scripts/github-app-token; empty output means
+//                                the remote's own credentials. The token reaches the remote over the
+//                                SSH connection and is never written there.
 //   PROCTOR_REMOTE_UPLOAD_LIMIT  seconds the upload may take once the remote reads it (default: 60; 0 for no limit)
 //   PROCTOR_REMOTE_SILENT_LIMIT  seconds a run may go without a byte from the host, outside the wait for a slot,
 //                                before it is stopped (default: 900; 0 or off for no limit)
@@ -148,7 +153,8 @@ export async function pushedBase(worktree: string): Promise<{ sha: string; url: 
  * worktree it prints `PROCTOR-LINK held` each second. The job runs in the background, watched: the
  * end of stdin, or no line on it for QUIET_S seconds, stops the job and every process under it.
  * It prints `PROCTOR-LINK resync` and exits 96 when it lacks the tree `base` the pack builds on.
- * With `fetch`, it first fetches that commit from `url` (history cut at 30 commits) unless it has
+ * With `fetch`, it first reads one line from stdin, a token to fetch with (empty for the remote's
+ * own credentials), then fetches that commit from `url` (history cut at 30 commits) unless it has
  * it, and prints `PROCTOR-LINK nofetch` and exits 95 when that fails. It prints `PROCTOR-LINK recv`
  * just before it reads the pack.
  */
@@ -184,8 +190,17 @@ until flock -n 9; do echo "${HEADER}held" || exit 98; sleep 1; done
 [ -d .git ] || { git init -q . && echo ".proctor-*" >>.git/info/exclude; } || exit 97
 if [ "$base" != - ] && ! git cat-file -e "$base^{tree}" 2>/dev/null; then echo "${HEADER}resync"; exit 96; fi
 # Pushed history comes from origin on this machine's own link; stdin stays for the pack.
+# With a fetch, the first line of stdin is a token for it (empty for this machine's own credentials).
+token=
+[ "$fetch" = - ] || IFS= read -r token || exit 97
+# Its own function, so its "$@" is not the job's. The token goes in through the environment, not argv.
+from_origin() { PROCTOR_GIT_TOKEN=$token GIT_TERMINAL_PROMPT=0 git "$@" fetch -q --no-tags --depth=${HISTORY_DEPTH} "$url" "$fetch" </dev/null >.proctor-fetch.log 2>&1; }
 if [ "$fetch" != - ] && ! git cat-file -e "$fetch^{commit}" 2>/dev/null; then
-  GIT_TERMINAL_PROMPT=0 git fetch -q --no-tags --depth=${HISTORY_DEPTH} "$url" "$fetch" </dev/null >.proctor-fetch.log 2>&1 ||
+  if [ -n "$token" ]; then
+    from_origin -c credential.helper= -c "credential.helper=!f() { echo username=x-access-token; echo \\"password=\\$PROCTOR_GIT_TOKEN\\"; }; f"
+  else
+    from_origin
+  fi ||
     { cat .proctor-fetch.log >&2; echo "${HEADER}nofetch"; exit 95; }
 fi
 echo "${HEADER}recv"
@@ -321,6 +336,7 @@ function runOnce({
   worktree,
   command,
   plan,
+  token,
   limitMs,
   silentMs,
   children,
@@ -330,7 +346,8 @@ function runOnce({
   host: string;
   worktree: string;
   command: string;
-  plan: { mode: string; revs: string };
+  plan: { mode: string; revs: string; fetch: string };
+  token: string;
   limitMs: number;
   silentMs: number;
   children: Set<ChildProcess>;
@@ -346,6 +363,8 @@ function runOnce({
     pack = spawn("git", ["pack-objects", "--revs", "--thin", "--stdout", "-q"], { cwd: worktree, stdio: ["pipe", "pipe", "inherit"] });
     children.add(pack);
     pack.stdin?.end(plan.revs);
+    // The remote reads this line before the pack when it fetches (see remoteCommand).
+    if (plan.fetch) child.stdin.write(`${token}\n`);
     pack.stdout?.on("end", () => (sent = true));
     pack.stdout?.pipe(child.stdin, { end: false });
     pack.on("close", () => children.delete(pack!));
@@ -463,6 +482,31 @@ function runOnce({
   });
 }
 
+/** The https form of an ssh or scp-style URL (`git@host:owner/repo`), and any other URL as it is. */
+export function httpsUrl(url: string): string {
+  const match = /^(?:ssh:\/\/)?[^@/]+@([^/:]+)(?::\d+\/|:|\/)(.+)$/.exec(url);
+  return match ? `https://${match[1]}/${match[2]}` : url;
+}
+
+/**
+ * Runs `<command> <url>` here and returns the first line it prints: a token the remote fetches
+ * `url` with. Empty when the command fails or prints nothing, so the remote uses its own credentials.
+ */
+function tokenFor(command: string, url: string, signal: AbortSignal): Promise<string> {
+  return new Promise((resolve) => {
+    const child = spawn("sh", ["-c", `${command} "$1"`, "sh", url], { stdio: ["ignore", "pipe", "inherit"], signal, timeout: 15_000 });
+    const out: Buffer[] = [];
+    child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
+    child.on("error", () => resolve(""));
+    child.on("close", (code) => {
+      const token = Buffer.concat(out).toString("utf8").split("\n")[0]?.trim() ?? "";
+      if (code !== 0 && !signal.aborted) process.stderr.write(`proctor remote: PROCTOR_REMOTE_TOKEN exited ${code}, so the remote fetches with its own credentials\n`);
+      // One line of printable characters, since it travels as the first line of the remote's stdin.
+      resolve(code === 0 && /^[\x21-\x7e]+$/.test(token) ? token : "");
+    });
+  });
+}
+
 /** After a failed fetch, the remote is not asked to fetch again for this long. */
 const FETCH_RETRY_MS = 60 * 60 * 1000;
 
@@ -532,10 +576,15 @@ async function main(raw: string[], env: NodeJS.ProcessEnv): Promise<number> {
 
   const tried = new Set<string>();
   for (;;) {
+    const asking = fetching ? pushedBase(worktree) : Promise.resolve({ sha: "", url: "" });
+    // The token is asked for alongside the snapshot, and dropped when the run doesn't fetch.
+    const dropToken = new AbortController();
+    const tokenCommand = config.PROCTOR_REMOTE_TOKEN;
+    const minting = tokenCommand && fetching ? asking.then((p) => (p.sha ? tokenFor(tokenCommand, p.url, dropToken.signal) : "")) : Promise.resolve("");
     const [tree, sha, pushed] = await Promise.all([
       snapshotTree({ worktree, indexFile: path.join(stateDir, `${name}.index`) }),
       git(worktree, ["rev-parse", "-q", "--verify", "HEAD"]).catch(() => ""),
-      fetching ? pushedBase(worktree) : { sha: "", url: "" },
+      asking,
     ]);
     if (stopped) return reraise(stopped), 128;
     // A pack is thin against the last tree, so that tree has to be here still (git prunes loose objects in time).
@@ -543,6 +592,8 @@ async function main(raw: string[], env: NodeJS.ProcessEnv): Promise<number> {
     const moved = !last || last.sha !== sha;
     const tails = moved && sha && !pushed.sha ? shallowTails(await git(worktree, ["rev-list", "--parents", "-n", String(HISTORY_DEPTH), sha])) : [];
     const plan = planSync({ last, tree, sha, tails, pushed: pushed.sha });
+    if (!plan.fetch) dropToken.abort();
+    const token = plan.fetch ? await minting : "";
     marks.push(Date.now());
     const command = remoteCommand({
       dir: `proctor/${repo}/${name}`,
@@ -554,7 +605,8 @@ async function main(raw: string[], env: NodeJS.ProcessEnv): Promise<number> {
       slots,
       cwd: config.PROCTOR_REMOTE_CWD,
       fetch: plan.fetch,
-      url: plan.fetch ? pushed.url : "",
+      // A token is a password, which git sends only over https.
+      url: !plan.fetch ? "" : token ? httpsUrl(pushed.url) : pushed.url,
       argv,
     });
     const result = await runOnce({
@@ -563,6 +615,7 @@ async function main(raw: string[], env: NodeJS.ProcessEnv): Promise<number> {
       worktree,
       command,
       plan,
+      token,
       limitMs: limit * 1000,
       silentMs: config.PROCTOR_REMOTE_SILENT_LIMIT * 1000,
       children,

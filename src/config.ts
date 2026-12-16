@@ -116,6 +116,13 @@ const Env = v.object({
   PROCTOR_REMOTE_WAKE: v.optional(v.string()),
   PROCTOR_REMOTE_SLOTS: v.optional(Cap, "auto"),
   PROCTOR_REMOTE_FETCH: v.optional(Switch, "on"),
+  /** Command run here as `<command> <origin url>` that prints a token for the remote's fetch; unset, the remote uses its own credentials. */
+  PROCTOR_REMOTE_TOKEN: v.optional(v.string()),
+  // scripts/github-app-token, one such command.
+  PROCTOR_GITHUB_APP_ID: v.optional(v.string()),
+  /** The app's private key file; unset, ~/.config/proctor/github-app.pem. */
+  PROCTOR_GITHUB_APP_KEY: v.optional(v.string()),
+  PROCTOR_GITHUB_API: v.optional(v.string(), "https://api.github.com"),
   /** Seconds the upload may take once the remote reads it; 0 for no limit. */
   PROCTOR_REMOTE_UPLOAD_LIMIT: v.optional(Limit, "60"),
   PROCTOR_REMOTE_SILENT_LIMIT: v.optional(Limit, "900"),
