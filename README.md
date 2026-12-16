@@ -144,7 +144,7 @@ read, so it would be counted as gone after 10 seconds.
 
 ## Reference
 
-### `proctor run [--lane fast|heavy] [--tier inner|gate] [--no-cas] [--remote] [--] <command...>`
+### `proctor run [--lane fast|heavy] [--tier inner|gate] [--no-cas] [--remote] [--hybrid] [--] <command...>`
 
 Runs a verification job, tees output, and appends a line to
 `runs.jsonl` in `~/Library/Caches/proctor` (`~/.cache/proctor` on Linux;
@@ -244,6 +244,11 @@ A job run as given (not through the per-file test paths) also logs `peakRssMb` a
      - `PROCTOR_REMOTE_SSH` sets the SSH command (it must take OpenSSH's `-o` options) and `PROCTOR_REMOTE_WAKE` a command that resumes a paused host. `PROCTOR_REMOTE_TIMING=1` prints how long connecting, the snapshot, the sync and the job took.
      - Its `--runtime` line is the host name, `uname -sm` and the first line of `<bin> --version`.
    - `scripts/remote-rsync` does the same job with `rsync` and a new SSH connection for each step. It sends every gitignored file except `node_modules` and passes the job's stdin through, at about 25 s a run through an SSH gateway where `remote-git` takes about 1 s.
+
+9. **Playwright E2E fail-first, bundle-graph E2E-RTS and hybrid sharding.**
+   - **Fail-first + `--max-failures`:** On non-gate Playwright runs (`bun run e2e*`, `playwright test`), proctor saves failure logs, puts spec files that failed on the previous run first (ahead of the rest of the suite so zero specs are skipped), and injects `--max-failures=2` (`PROCTOR_E2E_MAX_FAILURES=<N>|off`, `PROCTOR_E2E_FAIL_FIRST=on|off`). Explicit merge-gate runs (`--tier gate` or `PROCTOR_TIER=gate`) always run uncapped.
+   - **E2E-RTS (`PROCTOR_E2E_RTS=on|off`):** When a repo has a traced spec manifest (`<home>/e2e-rts/<repo>.json` or `.proctor/e2e-rts.json`), non-gate runs skip docs-only edits and narrow route/feature edits to affected specs, falling back to the full suite whenever any unmapped, shared-core or config file changed.
+   - **Hybrid local + remote sharding (`--hybrid`, `PROCTOR_REMOTE_HYBRID=<repos>|all`):** Splits Playwright `--shard=1/N..N/N` concurrently across local slots and `PROCTOR_REMOTE` (falling back locally if a remote shard exits 75).
 
 ### Other CLI commands
 

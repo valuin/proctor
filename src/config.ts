@@ -82,6 +82,12 @@ const Env = v.object({
   PROCTOR_CAS_VERIFY: v.optional(WholeNumber, "10"),
   PROCTOR_CAS_QUIET: v.optional(Switch, "off"),
   PROCTOR_RTS: v.optional(Switch, "on"),
+  /** Playwright inner-loop fail-fast cap (0/off disables); never applied to `--tier gate`. */
+  PROCTOR_E2E_MAX_FAILURES: v.optional(Limit, "2"),
+  /** Order previously failing Playwright specs first on inner-loop runs. */
+  PROCTOR_E2E_FAIL_FIRST: v.optional(Switch, "on"),
+  /** Skip/narrow Playwright specs via traced bundle/source manifests on inner-loop runs. */
+  PROCTOR_E2E_RTS: v.optional(Switch, "on"),
   /** Capture a job's output even when no verdict will be saved. */
   PROCTOR_TEE: v.optional(Switch, "off"),
 
@@ -98,6 +104,8 @@ const Env = v.object({
   PROCTOR_REMOTE_REPOS: v.optional(CommaList),
   PROCTOR_REMOTE_FORCE: v.optional(Switch, "off"),
   PROCTOR_REMOTE_E2E: v.optional(CommaList),
+  /** Split Playwright e2e shards across local + PROCTOR_REMOTE concurrently for these repos (or `all`). */
+  PROCTOR_REMOTE_HYBRID: v.optional(CommaList),
   PROCTOR_REMOTE_IDLE: v.optional(v.string()),
   PROCTOR_REMOTE_CORES: v.optional(WholeNumber),
   PROCTOR_REMOTE_HOST: v.optional(v.string()),
