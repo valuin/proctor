@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { httpsUrl, planSync, shallowTails, shq, snapshotTree } from "../src/remote-git.ts";
+import { hostOf, httpsUrl, planSync, shallowTails, shq, snapshotTree } from "../src/remote-git.ts";
 
 const program = path.join(import.meta.dir, "..", "scripts", "remote-git");
 
@@ -441,6 +441,41 @@ exec @ARGV;
     expect(lines).toHaveLength(2);
     for (const line of lines) expect(line).not.toContain("credential.helper");
     for (const line of lines) expect(line.endsWith("|")).toBe(true);
+  });
+
+  test("bun install gets the token for git dependencies, with ssh URLs for the origin's host sent over https", () => {
+    writeFileSync(path.join(repo, "bun.lock"), "{}\n");
+    writeFileSync(path.join(repo, "package.json"), '{ "name": "app" }\n');
+    pushBigCommit();
+    // origin is named by an scp-style URL, as a GitHub clone is; the remote's git reaches it through its own config.
+    git("remote", "set-url", "origin", "git@example.test:acme/app.git");
+    writeFileSync(path.join(remoteHome, ".gitconfig"), `[url "${home}/origin.git"]\n\tinsteadOf = https://example.test/acme/app.git\n`);
+    // A bun on the remote that notes the token and git config each install was handed, and its arguments.
+    writeFileSync(
+      path.join(home, "bin", "bun"),
+      `#!/bin/sh\nif [ "$1" = install ]; then printf '%s|%s|%s|%s|%s\\n' "$PROCTOR_GIT_TOKEN" "$GIT_CONFIG_KEY_2" "$GIT_CONFIG_VALUE_2" "$GIT_CONFIG_VALUE_3" "$*" >>"${installs}"; mkdir -p node_modules; else echo 9.9.9; fi\n`,
+    );
+    const env = { PROCTOR_REMOTE_TOKEN: tokenCommand("echo ghs_test123") };
+    expect(run(["true"], env).status).toBe(0);
+    // A changed manifest that isn't committed: nothing to fetch, but the install still needs the token.
+    writeFileSync(path.join(repo, "package.json"), '{ "name": "app", "version": "2" }\n');
+    expect(run(["true"], env).status).toBe(0);
+    const lines = readFileSync(installs, "utf8").trim().split("\n");
+    expect(lines).toHaveLength(2);
+    for (const line of lines) {
+      const [token, key, ssh, scp, args] = line.split("|");
+      expect(token).toBe("ghs_test123");
+      expect(key).toBe("url.https://example.test/.insteadOf");
+      expect(ssh).toBe("ssh://git@example.test/");
+      expect(scp).toBe("git@example.test:");
+      expect(args).toBe("install --frozen-lockfile");
+    }
+  });
+
+  test("hostOf names an https URL's host, and nothing for anything else", () => {
+    expect(hostOf("https://github.com/acme/app.git")).toBe("github.com");
+    expect(hostOf("https://ghe.example.com:8443/acme/app")).toBe("ghe.example.com");
+    expect(hostOf("/srv/git/app.git")).toBe("");
   });
 
   test("no token is asked for when the run doesn't fetch", () => {
