@@ -1,4 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { keeperAlive, spawnTree, startOf } from "../src/tree.js";
@@ -127,6 +130,45 @@ describe("through proctor-helper", () => {
   test("usage comes from the helper's exit event, and only when asked for", async () => {
     expect((await spawnTree(["true"], { env, stdio: "ignore", usage: true }).exited).usage).toEqual({ peakRssMb: 0, avgCores: 0 });
     expect((await spawnTree(["true"], { env, stdio: "ignore" }).exited).usage).toEqual({});
+  });
+
+  /**
+   * Runs `argv` as a tree in a fresh Node process, which exits 13 if `exited` is left
+   * unsettled when its event loop drains. `breakChannel` destroys the control socket with
+   * ECONNRESET once it connects, as a broken pipe does on Windows.
+   */
+  const settleInNode = (argv: string[], { helper = fake, breakChannel = false }: { helper?: string; breakChannel?: boolean } = {}) => {
+    const script = `import net from "node:net";
+if (${breakChannel}) {
+  const connect = net.connect;
+  net.connect = (...args) => {
+    const socket = connect(...args);
+    socket.once("connect", () => setTimeout(() => socket.destroy(Object.assign(new Error("reset"), { code: "ECONNRESET" })), 50));
+    return socket;
+  };
+}
+const { spawnTree } = await import(${JSON.stringify(path.join(import.meta.dir, "..", "src", "tree.js"))});
+const exit = await spawnTree(${JSON.stringify(argv)}, { env: process.env, stdio: "ignore", usage: true }).exited;
+process.stdout.write(String(exit.code));`;
+    const res = spawnSync("node", ["--input-type=module", "-e", script], { encoding: "utf8", env: { ...process.env, PROCTOR_HELPER: helper } });
+    return { code: res.stdout, status: res.status };
+  };
+
+  test("a helper that exits before its channel connects still settles the tree", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "proctor-early-helper-"));
+    const early = path.join(dir, "early-helper.mjs");
+    writeFileSync(early, "#!/usr/bin/env node\nprocess.exit(127);\n");
+    chmodSync(early, 0o755);
+    try {
+      expect(settleInNode(["true"], { helper: early })).toEqual({ code: "127", status: 0 });
+      expect(settleInNode(["/nonexistent/proctor-tree-test"])).toEqual({ code: "127", status: 0 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a channel that breaks once connected loses only the exit event", () => {
+    expect(settleInNode(["sleep", "0.5"], { breakChannel: true })).toEqual({ code: "0", status: 0 });
   });
 
   test("startOf asks the helper", () => {

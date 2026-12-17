@@ -150,8 +150,8 @@ function helperTree(argv, { cwd, env, stdio, usage = false, priority = "normal" 
 /**
  * Connects to a helper's control channel at `at`, retrying until the helper listens or exits.
  * `stop` sends a stop request, held until the channel connects. `exit` settles with the
- * helper's exit event, or undefined when the channel closed, or stayed shut for a second after
- * the helper exited, without one.
+ * helper's exit event, or undefined when the helper exited without connecting, the channel
+ * closed without one, or it stayed open a second past the helper's exit.
  * @param {string} at
  * @param {import("node:child_process").ChildProcess} helper
  */
@@ -160,26 +160,38 @@ function controlChannel(at, helper) {
   let socket;
   /** @type {number | undefined} */
   let pendingGraceMs;
+  /** @type {NodeJS.Timeout | undefined} */
+  let deadline;
   /** @type {(event: ExitEvent | undefined) => void} */
-  let settle = () => {};
+  let resolveExit = () => {};
   /** @type {Promise<ExitEvent | undefined>} */
   const exit = new Promise((resolve) => {
-    settle = resolve;
+    resolveExit = resolve;
   });
+  /** @param {ExitEvent | undefined} event */
+  const settle = (event) => {
+    clearTimeout(deadline);
+    resolveExit(event);
+  };
   let gone = false;
   helper.on("exit", () => {
     gone = true;
-    setTimeout(() => settle(undefined), EXIT_EVENT_WAIT_MS).unref();
+    // Kept referenced: a caller awaiting `exit` must not see the event loop drain first.
+    if (socket) deadline = setTimeout(() => settle(undefined), EXIT_EVENT_WAIT_MS);
+    else settle(undefined);
   });
   /** @param {number} graceMs */
   const send = (graceMs) => socket?.write(`${JSON.stringify({ op: "stop", graceMs })}\n`);
   const connect = () => {
-    if (gone) return settle(undefined);
+    if (gone) return;
     const attempt = net.connect(at);
     attempt.on("connect", () => {
       socket = attempt;
       if (pendingGraceMs !== undefined) send(pendingGraceMs);
-      createInterface({ input: attempt }).on("line", (line) => {
+      const lines = createInterface({ input: attempt });
+      // The socket's own error handler below covers it; readline passes the error on too.
+      lines.on("error", () => {});
+      lines.on("line", (line) => {
         try {
           const message = JSON.parse(line);
           if (message?.event === "exit" && typeof message.code === "number") settle(message);
@@ -190,7 +202,7 @@ function controlChannel(at, helper) {
     });
     attempt.on("error", () => {
       // Not listening yet; once connected, a broken channel only loses the exit event.
-      if (!socket) setTimeout(connect, 20).unref();
+      if (!socket) setTimeout(connect, 20);
     });
     attempt.on("close", () => {
       if (socket === attempt) settle(undefined);
