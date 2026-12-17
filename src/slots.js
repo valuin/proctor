@@ -81,7 +81,8 @@ export function countHeldSlots(root = SLOTS_ROOT) {
   return liveLeases(root, (name) => /^slot-\d+$/.test(name)).length;
 }
 
-/** @typedef {(() => void) & { adopt: (group: number) => void }} SlotRelease */
+/** @typedef {import("./tree.js").Keeper} Keeper */
+/** @typedef {(() => void) & { adopt: (keeper: number | Keeper) => void }} SlotRelease */
 /** @type {SlotRelease} */
 const noSlot = Object.assign(() => {}, { adopt: () => {} });
 

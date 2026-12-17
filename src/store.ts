@@ -7,7 +7,7 @@ import path from "node:path";
 
 import * as v from "valibot";
 
-import { acquireWithin } from "./lease.js";
+import { acquireWithin, whileBusy } from "./lease.js";
 
 export type Schema = v.GenericSchema;
 
@@ -19,7 +19,8 @@ export function writeAtomic(file: string, data: string | Uint8Array, { mode }: {
   const tmp = `${file}.${randomUUID()}.tmp`;
   try {
     writeFileSync(tmp, data, { flag: "wx", ...(mode !== undefined && { mode }) });
-    renameSync(tmp, file);
+    // Windows refuses now and then to replace a file another process has open.
+    whileBusy(() => renameSync(tmp, file));
   } finally {
     rmSync(tmp, { force: true });
   }

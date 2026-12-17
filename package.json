@@ -53,5 +53,9 @@
   },
   "dependencies": {
     "valibot": "1.6.0"
+  },
+  "optionalDependencies": {
+    "@valuinn/proctor-win32-arm64": "0.1.2",
+    "@valuinn/proctor-win32-x64": "0.1.2"
   }
 }

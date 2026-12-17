@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test";
-import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -8,11 +7,9 @@ import {
   bunParallelFor,
   classifyPressure,
   goMemLimitFor,
-  groupUsage,
   parseVmStat,
   pgliteSnapEnabled,
   sampleMemoryPressure,
-  watchUsage,
 } from "../src/pressure.ts";
 import { slotCountFor } from "../src/runs.ts";
 
@@ -107,21 +104,4 @@ test("pgliteSnapEnabled auto-enables on >=32 GiB hosts and honors explicit on/of
   expect(pgliteSnapEnabled({ totalMemBytes: 16 * gib, tier: "normal", env: { PROCTOR_PGLITE_SNAP: "on" } })).toBe(true);
   expect(pgliteSnapEnabled({ totalMemBytes: 48 * gib, tier: "normal", env: { PROCTOR_PGLITE_SNAP: "off" } })).toBe(false);
   expect(() => pgliteSnapEnabled({ env: { PROCTOR_PGLITE_SNAP: "maybe" } })).toThrow();
-});
-
-test("groupUsage adds up one process group's memory and CPU", () => {
-  const ps = "  100  2048  50.0\n  100  1024 150.0\n  200  9999 300.0\n";
-  expect(groupUsage(ps, 100)).toEqual({ rssKb: 3072, cores: 2 });
-  expect(groupUsage(ps, 300)).toEqual({ rssKb: 0, cores: 0 });
-});
-
-test("watchUsage reports a running job's peak memory and mean cores, and nothing for one it never saw", async () => {
-  const child = spawn("sh", ["-c", "sleep 2"], { detached: true, stdio: "ignore" });
-  const stop = watchUsage(child.pid ?? 0, { everyMs: 200 });
-  await Bun.sleep(900);
-  const seen = stop();
-  child.kill();
-  expect(seen.peakRssMb).toBeGreaterThanOrEqual(0);
-  expect(seen.avgCores).toBeGreaterThanOrEqual(0);
-  expect(watchUsage(999_999_999, { everyMs: 50 })()).toEqual({});
 });

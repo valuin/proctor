@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { acquire, clearIfStale, ownerAlive, readLease } from "../src/lease.js";
+import { acquire, clearIfStale, ownerAlive, readLease, renameDir, whileBusy } from "../src/lease.js";
 import { countHeldSlots, effectivePriority, takeSlot } from "../src/slots.js";
+import { type Keeper, keeperAlive, spawnTree, startOf } from "../src/tree.js";
 
 const src = path.join(import.meta.dir, "..", "src");
 
@@ -449,4 +450,129 @@ process.kill(process.pid, "SIGKILL");`,
   const after = acquire(file);
   expect(after.held).toBe(true);
   if (after.held) after.release();
+});
+
+test("a slot handed to a process tree outlives its killed scheduler until the tree ends", async () => {
+  const script = path.join(root, "adopt-tree.mjs");
+  writeFileSync(
+    script,
+    `import { writeSync } from "node:fs";
+import { takeSlot } from ${JSON.stringify(path.join(src, "slots.js"))};
+import { spawnTree } from ${JSON.stringify(path.join(src, "tree.js"))};
+const release = await takeSlot({ root: ${JSON.stringify(root)}, count: 1 });
+const tree = spawnTree(["sleep", "30"], { env: process.env, stdio: "pipe" });
+release.adopt(tree.keeper);
+writeSync(1, JSON.stringify(tree.keeper));
+process.kill(process.pid, "SIGKILL");`,
+  );
+  const keeper: Keeper = JSON.parse(spawnSync("node", [script], { encoding: "utf8" }).stdout);
+  if (!("group" in keeper)) throw new Error("expected a group keeper");
+  try {
+    expect(countHeldSlots(root)).toBe(1);
+    expect(await settled(takeSlot({ root, count: 1 }).then((release) => release()))).toBe(false);
+  } finally {
+    process.kill(-keeper.group, "SIGKILL");
+  }
+  for (let i = 0; i < 100 && keeperAlive(keeper); i++) await Bun.sleep(20);
+  (await takeSlot({ root, count: 1 }))();
+});
+
+test("a lease adopted by a process lives while that process runs, and not for a process that reused its pid", async () => {
+  const file = path.join(root, "lease");
+  const tree = spawnTree(["sleep", "30"], { env: process.env, stdio: "pipe" });
+  const pid = tree.keeper && "group" in tree.keeper ? tree.keeper.group : 0;
+  try {
+    await Bun.sleep(1_100);
+    const start = startOf(pid);
+    // The holder (no process has pid 2^22 + 1) adopted the process, then died.
+    writeLease(file, { pid: 4_194_305, start: 0 });
+    const adopted = (keeper: { pid: number; start: number }) =>
+      writeFileSync(path.join(file, "test"), JSON.stringify({ pid: 4_194_305, start: 0, nonce: "test", keeper }));
+    adopted({ pid, start });
+    expect(acquire(file).held).toBe(false);
+    adopted({ pid, start: start - 60_000 });
+    const taken = acquire(file);
+    expect(taken.held).toBe(true);
+    if (taken.held) taken.release();
+  } finally {
+    tree.stop("SIGKILL");
+  }
+  await tree.exited;
+});
+
+test("a slot handed to a helper's tree outlives its killed scheduler until the tree ends", async () => {
+  const script = path.join(root, "adopt-helper.mjs");
+  writeFileSync(
+    script,
+    `import { writeSync } from "node:fs";
+import { takeSlot } from ${JSON.stringify(path.join(src, "slots.js"))};
+import { spawnTree } from ${JSON.stringify(path.join(src, "tree.js"))};
+const release = await takeSlot({ root: ${JSON.stringify(root)}, count: 1 });
+const tree = spawnTree(["sleep", "2"], { env: process.env, stdio: "ignore" });
+release.adopt(tree.keeper);
+writeSync(1, JSON.stringify(tree.keeper));
+process.kill(process.pid, "SIGKILL");`,
+  );
+  const helper = path.join(src, "..", "native", "fake-helper.mjs");
+  const keeper: Keeper = JSON.parse(spawnSync("node", [script], { encoding: "utf8", env: { ...process.env, PROCTOR_HELPER: helper } }).stdout);
+  expect("pid" in keeper).toBe(true);
+  expect(countHeldSlots(root)).toBe(1);
+  for (let i = 0; i < 200 && keeperAlive(keeper); i++) await Bun.sleep(20);
+  expect(keeperAlive(keeper)).toBe(false);
+  expect(countHeldSlots(root)).toBe(0);
+});
+
+/** A rename that fails as Windows' MoveFileExW does: EPERM for any directory at the target. */
+const windowsRename = (from: string, to: string) => {
+  if (existsSync(to)) throw Object.assign(new Error(`EPERM: rename ${from} -> ${to}`), { code: "EPERM" });
+  renameSync(from, to);
+};
+
+test("on Windows, placing a lease replaces an empty leftover directory and never a held one", () => {
+  const prepared = () => {
+    const tmp = path.join(root, `tmp-${Math.random()}`);
+    mkdirSync(tmp);
+    writeFileSync(path.join(tmp, "n"), "{}");
+    return tmp;
+  };
+  const file = path.join(root, "lease");
+  expect(renameDir(prepared(), file, windowsRename)).toBe(true);
+  expect(readdirSync(file)).toEqual(["n"]);
+  // Held: something is inside.
+  const second = prepared();
+  expect(renameDir(second, file, windowsRename)).toBe(false);
+  expect(existsSync(second)).toBe(true);
+  // A lease let go part way leaves an empty directory, which the next taker replaces.
+  rmSync(path.join(file, "n"));
+  expect(renameDir(second, file, windowsRename)).toBe(true);
+  // A file that is no lease counts as taken, as ENOTDIR does on POSIX.
+  writeFileSync(path.join(root, "plain"), "x");
+  expect(renameDir(prepared(), path.join(root, "plain"), windowsRename)).toBe(false);
+});
+
+test("a step that fails busy is tried again a few times, then its error is thrown", () => {
+  const busy = (code: string) => Object.assign(new Error(code), { code });
+  let calls = 0;
+  expect(
+    whileBusy(() => {
+      if (++calls < 3) throw busy("EBUSY");
+      return "done";
+    }),
+  ).toBe("done");
+  calls = 0;
+  expect(() =>
+    whileBusy(() => {
+      calls++;
+      throw busy("EPERM");
+    }),
+  ).toThrow("EPERM");
+  expect(calls).toBe(6);
+  calls = 0;
+  expect(() =>
+    whileBusy(() => {
+      calls++;
+      throw busy("ENOSPC");
+    }),
+  ).toThrow("ENOSPC");
+  expect(calls).toBe(1);
 });

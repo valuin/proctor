@@ -5,6 +5,7 @@ import { readdirSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 
 import { forwardedAfter, globToRegExp, type PackageJson, testScriptOf, tokenizeSimpleCommand, toPosix, workspaceScriptOf } from "./command.ts";
+import { type Invocation, invocationOf, plainScript } from "./invocation.ts";
 
 /** A repo script that wraps `bun test`, declared in package.json `proctor.testRunner`. */
 export type TestRunner = {
@@ -103,21 +104,20 @@ const VALUE_FLAGS = new Set([
  * reach it. Any other command, or a script with env assignments, a runner or a pre/post hook,
  * comes back as it was.
  */
-export function bunTestOfScript(argv: string[], cwd: string): string[] {
-  if (path.basename(argv[0] ?? "") !== "bun" || argv[1] !== "run") return argv;
-  const name = argv[2] ?? "";
-  const script = testScriptOf(cwd, name);
-  if (!script || Object.keys(script.env).length > 0 || testRunnerOf(script.pkg, script.words)) return argv;
-  if (script.pkg.scripts?.[`pre${name}`] !== undefined || script.pkg.scripts?.[`post${name}`] !== undefined) return argv;
-  const [bin, sub, ...args] = script.words;
-  if (path.basename(bin ?? "") !== "bun" || sub !== "test") return argv;
-  return [argv[0] ?? "bun", "test", ...args, ...forwardedAfter(argv, 3)];
+export function bunTestOfScript(inv: Invocation, cwd: string): Invocation {
+  // `exe`, not `tool`: on macOS and Linux a script's `bun.exe` is another program, not this bun.
+  const name = inv.exe === "bun" ? plainScript(inv) : undefined;
+  const script = name === undefined ? undefined : testScriptOf(cwd, name);
+  if (!script || Object.keys(script.env).length > 0 || testRunnerOf(script.pkg, script.inv.argv)) return inv;
+  if (script.pkg.scripts?.[`pre${name}`] !== undefined || script.pkg.scripts?.[`post${name}`] !== undefined) return inv;
+  if (script.inv.exe !== "bun" || script.inv.sub !== "test") return inv;
+  return invocationOf([inv.argv[0] ?? "bun", "test", ...script.inv.argv.slice(2), ...forwardedAfter(inv.argv, 3)]);
 }
 
-export function expandBunTestCommand({ argv, cwd }: { argv: string[]; cwd: string }): ExpandedBunTest | undefined {
-  const bin = path.basename(argv[0] ?? "");
-  if (bin !== "bun") return undefined;
-  const sub = argv[1] ?? "";
+export function expandBunTestCommand({ inv, cwd }: { inv: Invocation; cwd: string }): ExpandedBunTest | undefined {
+  const { argv, exe, sub } = inv;
+  if (exe !== "bun") return undefined;
+  const scriptName = plainScript(inv);
 
   let rawArgs: string[];
   const scriptEnv: Record<string, string> = {};
@@ -125,16 +125,15 @@ export function expandBunTestCommand({ argv, cwd }: { argv: string[]; cwd: strin
 
   if (sub === "test") {
     rawArgs = argv.slice(2);
-  } else if (sub === "run") {
-    const script = testScriptOf(cwd, argv[2] ?? "");
+  } else if (scriptName !== undefined) {
+    const script = testScriptOf(cwd, scriptName);
     if (!script) return undefined;
     Object.assign(scriptEnv, script.env);
-    const command = script.words;
-    runner = testRunnerOf(script.pkg, command);
+    runner = testRunnerOf(script.pkg, script.inv.argv);
     const prefix = runner ? runner.command.length : 2;
-    if (!runner && (path.basename(command[0] ?? "") !== "bun" || command[1] !== "test")) return undefined;
+    if (!runner && (script.inv.exe !== "bun" || script.inv.sub !== "test")) return undefined;
     const forwarded = forwardedAfter(argv, 3);
-    rawArgs = [...command.slice(prefix), ...forwarded];
+    rawArgs = [...script.inv.argv.slice(prefix), ...forwarded];
   } else {
     return undefined;
   }
@@ -210,7 +209,7 @@ export function expandBunTestCommand({ argv, cwd }: { argv: string[]; cwd: strin
   return {
     bunBin: argv[0] ?? "bun",
     runner,
-    expandedFromScript: sub === "run" ? argv[2] : undefined,
+    expandedFromScript: scriptName,
     scriptEnv,
     passThroughFlags,
     keyFlags: keyFlags.sort(),
@@ -240,12 +239,12 @@ function testRunnerOf(pkg: PackageJson, command: string[]): TestRunner | undefin
  * targets so each workspace package gets full per-file Ekstazi RTS and shares verdicts
  * with package-local runs.
  */
-export function expandBunWorkspaceTestCommand({ argv, cwd }: { argv: string[]; cwd: string }): WorkspaceTestTarget[] | undefined {
-  const run = workspaceScriptOf({ argv, cwd, pnpm: false });
+export function expandBunWorkspaceTestCommand({ inv, cwd }: { inv: Invocation; cwd: string }): WorkspaceTestTarget[] | undefined {
+  const run = workspaceScriptOf({ inv, cwd, pnpm: false });
   if (!run) return undefined;
   const targets: WorkspaceTestTarget[] = [];
   for (const pkg of run.packages) {
-    const expanded = expandBunTestCommand({ argv: [argv[0] ?? "bun", "run", run.script, ...run.forwarded], cwd: pkg.absDir });
+    const expanded = expandBunTestCommand({ inv: invocationOf([inv.argv[0] ?? "bun", "run", run.script, ...run.forwarded]), cwd: pkg.absDir });
     if (!expanded) return undefined; // Any non-RTS package script falls back safely to plain Bun.
     targets.push({ name: pkg.name, cwd: pkg.absDir, expanded: { ...expanded, scriptEnv: { ...run.rootEnv, ...expanded.scriptEnv } } });
   }

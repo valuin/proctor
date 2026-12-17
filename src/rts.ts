@@ -25,6 +25,7 @@ import * as v from "valibot";
 import type { TestRunner } from "./bun-test.ts";
 import { computeCasKey, envForKey, VerdictKey, verdictKeyOf } from "./cas.ts";
 import { configOf, type GateTier } from "./config.ts";
+import type { Invocation } from "./invocation.ts";
 import type { GitPlace } from "./runs.ts";
 import { readJson, updateJson, writeAtomic } from "./store.ts";
 
@@ -438,13 +439,13 @@ export function parseJunitReport(xmlText: string): Map<string, JunitFileResult> 
  * that spawn subprocesses or call fetch), reusing proctor's v3 git working-tree key.
  */
 export function makeWholeTreeKeyFactory({
-  argv,
+  inv,
   cwd,
   place,
   tier,
   env,
 }: {
-  argv: string[];
+  inv: Invocation;
   cwd: string;
   place: GitPlace;
   tier: GateTier;
@@ -452,7 +453,7 @@ export function makeWholeTreeKeyFactory({
 }): (relFile: string) => Promise<VerdictKey | undefined> {
   let pending: Promise<VerdictKey | undefined> | undefined;
   return async (relFile) => {
-    if (!pending) pending = computeCasKey({ argv, cwd, place, tier, env });
+    if (!pending) pending = computeCasKey({ inv, cwd, place, tier, env });
     const base = await pending;
     if (!base) return undefined;
     return verdictKeyOf(createHash("sha256").update(`proctor-rts-untraceable:v1\n${base}\n${relFile}`));

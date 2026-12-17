@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { invocationOf } from "../src/invocation.ts";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -60,30 +61,46 @@ afterEach(() => {
 });
 
 test("casEligible enforces merge-gate / e2e bypass invariant", () => {
-  expect(casEligible(["bun", "test", "test/math.test.ts"], {})).toBe(true);
-  expect(casEligible(["bun", "run", "check"], {})).toBe(true);
-  expect(casEligible(["bun", "run", "e2e"], {})).toBe(false);
-  expect(casEligible(["bun", "run", "test"], { PROCTOR_TIER: "gate" })).toBe(false);
-  expect(casEligible(["bun", "run", "test"], { PROCTOR_TIER: "gate", PROCTOR_CAS: "force" })).toBe(true);
-  expect(casEligible(["bun", "test"], { PROCTOR_CAS: "off" })).toBe(false);
-  expect(tierOf(["bun", "run", "land"], {})).toBe("gate");
+  expect(casEligible(invocationOf(["bun", "test", "test/math.test.ts"]), {})).toBe(true);
+  expect(casEligible(invocationOf(["bun", "run", "check"]), {})).toBe(true);
+  expect(casEligible(invocationOf(["bun", "run", "e2e"]), {})).toBe(false);
+  expect(casEligible(invocationOf(["bun", "run", "test"]), { PROCTOR_TIER: "gate" })).toBe(false);
+  expect(casEligible(invocationOf(["bun", "run", "test"]), { PROCTOR_TIER: "gate", PROCTOR_CAS: "force" })).toBe(true);
+  expect(casEligible(invocationOf(["bun", "test"]), { PROCTOR_CAS: "off" })).toBe(false);
+  expect(tierOf(invocationOf(["bun", "run", "land"]), {})).toBe("gate");
 });
 
 test("casEligible never caches a command that leaves files behind", () => {
   // A build is run for its output, and tsc emits unless told not to: replaying either pass writes nothing.
-  expect(casEligible(["bun", "run", "build"], {})).toBe(false);
-  expect(casEligible(["bun", "run", "--filter", "web", "build"], {})).toBe(false);
-  expect(casEligible(["tsc", "-p", "tsconfig.json"], {})).toBe(false);
-  expect(casEligible(["bunx", "tsc", "-p", "tsconfig.json"], {})).toBe(false);
-  expect(casEligible(["tsc", "-p", "tsconfig.json", "--noEmit"], {})).toBe(true);
-  expect(casEligible(["npx", "--yes", "tsgo", "--noEmit"], {})).toBe(true);
-  expect(casEligible(["bun", "run", "knip"], {})).toBe(true);
-  expect(casEligible(["bunx", "knip"], {})).toBe(true);
-  expect(casEligible(["bunx", "playwright", "test"], {})).toBe(false);
+  expect(casEligible(invocationOf(["bun", "run", "build"]), {})).toBe(false);
+  expect(casEligible(invocationOf(["bun", "run", "--filter", "web", "build"]), {})).toBe(false);
+  expect(casEligible(invocationOf(["tsc", "-p", "tsconfig.json"]), {})).toBe(false);
+  expect(casEligible(invocationOf(["bunx", "tsc", "-p", "tsconfig.json"]), {})).toBe(false);
+  expect(casEligible(invocationOf(["tsc", "-p", "tsconfig.json", "--noEmit"]), {})).toBe(true);
+  expect(casEligible(invocationOf(["npx", "--yes", "tsgo", "--noEmit"]), {})).toBe(true);
+  expect(casEligible(invocationOf(["bun", "run", "knip"]), {})).toBe(true);
+  expect(casEligible(invocationOf(["bunx", "knip"]), {})).toBe(true);
+  expect(casEligible(invocationOf(["bunx", "playwright", "test"]), {})).toBe(false);
+  // On Windows the extension and case don't change what is cached.
+  expect(casEligible(invocationOf(["C:\\x\\TSC.cmd", "--noEmit"], "win32"), {})).toBe(true);
+  expect(casEligible(invocationOf(["C:\\x\\tsc.cmd"], "win32"), {})).toBe(false);
+  expect(casEligible(invocationOf(["C:\\x\\bun.exe", "run", "check"], "win32"), {})).toBe(true);
+  expect(casEligible(invocationOf(["npx.cmd", "--yes", "Tsgo.exe", "--noEmit"], "win32"), {})).toBe(true);
+  expect(tierOf(invocationOf(["C:\\x\\playwright.cmd", "test"], "win32"), {})).toBe("gate");
+  // Elsewhere they name other files, which proctor doesn't know.
+  expect(casEligible(invocationOf(["/x/TSC", "--noEmit"], "linux"), {})).toBe(false);
+  expect(casEligible(invocationOf(["/x/bun.exe", "run", "check"], "darwin"), {})).toBe(false);
+  expect(casEligible(invocationOf(["npx", "--yes", "tsgo.exe", "--noEmit"], "linux"), {})).toBe(false);
 });
 
 const keyIn = async (cwd: string, argv = ["bun", "test", "test/math.test.ts"], env: NodeJS.ProcessEnv = process.env) =>
-  computeCasKey({ argv, cwd, place: gitPlace(cwd), tier: "inner", env });
+  computeCasKey({ inv: invocationOf(argv), cwd, place: gitPlace(cwd), tier: "inner", env });
+
+test.skipIf(process.platform === "win32")("computeCasKey keeps executables apart that differ only in case or extension", async () => {
+  const keys = await Promise.all([["bun", "run", "check"], ["BUN", "run", "check"], ["bun.exe", "run", "check"]].map((argv) => keyIn(repo, argv)));
+  expect(keys.every(Boolean)).toBe(true);
+  expect(new Set(keys).size).toBe(3);
+});
 
 test("computeCasKey is identical across worktrees and invariant to --parallel=N", async () => {
   // tmpdir() is under the /var symlink on macOS, while git reports /private/var.

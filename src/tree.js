@@ -1,0 +1,339 @@
+// The process tree (tree.d.ts holds the contract): starting a command with everything it
+// starts, stopping all of it, letting it outlive proctor, telling whether it still runs and
+// measuring what it uses. This is the only module that knows how a platform groups processes.
+//
+// POSIX: the command leads its own process group (`detached`), so a signal to `-pid` reaches
+// every process it starts that stays in the group, the group outlives proctor, and `ps` reads
+// its usage by pgid and any process's start time.
+//
+// Windows: `proctor-helper run` (docs/helper-protocol.md) holds the tree in a Job Object that
+// ends when the helper does. The helper is the keeper; stop requests and the exit event travel
+// over its control channel. `PROCTOR_HELPER` set on POSIX selects this adapter too, which is
+// how the stand-in helper (native/fake-helper.mjs) exercises it off Windows.
+//
+// Plain JS, checked by tsc: lease.js imports it, and Node runs lease.js from node_modules,
+// where it does not strip types.
+import { execFile, execFileSync, spawn } from "node:child_process";
+import net from "node:net";
+import { createInterface } from "node:readline";
+
+import { controlPath, helperPath } from "./helper.js";
+
+/** @typedef {import("./tree.js").Keeper} Keeper */
+/** @typedef {import("./tree.js").Tree} Tree */
+/** @typedef {import("./tree.js").TreeExit} TreeExit */
+/** @typedef {import("./tree.js").TreeOptions} TreeOptions */
+/** @typedef {import("./tree.js").TreeUsage} TreeUsage */
+
+/** How long a process's start time, once checked, is trusted without asking `ps` again. */
+const CHECKED_TTL_MS = 10_000;
+/** `ps` prints whole seconds, so a process's start can read up to this much later than it was. */
+const PS_ROUNDING_MS = 1_000;
+const MONTHS = "JanFebMarAprMayJunJulAugSepOctNovDec";
+/** How long a stop request lets a helper's tree exit by itself before the helper ends it. */
+const STOP_GRACE_MS = 5_000;
+/** How long a finished helper's exit event may trail its process exit. */
+const EXIT_EVENT_WAIT_MS = 1_000;
+
+const viaHelper = () => process.platform === "win32" || Boolean(process.env.PROCTOR_HELPER);
+
+/**
+ * @param {string[]} argv
+ * @param {TreeOptions} options
+ * @returns {Tree}
+ */
+export function spawnTree(argv, options) {
+  return viaHelper() ? helperTree(argv, options) : groupTree(argv, options);
+}
+
+/** @param {TreeOptions["stdio"]} stdio @returns {import("node:child_process").StdioOptions} */
+const stdioOf = (stdio) => (stdio === "pipe" ? ["inherit", "pipe", "pipe"] : stdio);
+
+/**
+ * Settles `child`'s exit as a tree's: 127 when it could not start, else its code once it has
+ * exited and, when piped, its output has closed. `usage` gives the usage at that moment.
+ * @param {import("node:child_process").ChildProcess} child
+ * @param {TreeOptions["stdio"]} stdio
+ * @param {() => Promise<TreeUsage> | TreeUsage} usage
+ * @returns {Promise<TreeExit>}
+ */
+function exitOf(child, stdio, usage) {
+  return new Promise((resolve) => {
+    let settled = false;
+    /** @param {number | null} code @param {NodeJS.Signals | null} signal */
+    const done = async (code, signal) => {
+      if (settled) return;
+      settled = true;
+      resolve({ code, signal, usage: await usage() });
+    };
+    child.on("error", (error) => {
+      console.error(`proctor: ${error.message}`);
+      done(127, null);
+    });
+    child.on(stdio === "pipe" ? "close" : "exit", done);
+  });
+}
+
+/**
+ * POSIX: the command leads its own process group.
+ * @param {string[]} argv
+ * @param {TreeOptions} options
+ * @returns {Tree}
+ */
+function groupTree(argv, { cwd, env, stdio, usage = false, priority = "normal" }) {
+  const command = priority === "background" && process.platform === "darwin" ? ["taskpolicy", "-c", "utility", ...argv] : argv;
+  const child = spawn(command[0] ?? "", command.slice(1), { cwd, env, stdio: stdioOf(stdio), detached: true });
+  const group = child.pid;
+  const measure = usage && group ? watchUsage(group) : () => ({});
+  return {
+    keeper: group ? { group } : undefined,
+    stdout: child.stdout,
+    stderr: child.stderr,
+    exited: exitOf(child, stdio, measure),
+    stop(signal = "SIGTERM") {
+      if (!group) return;
+      try {
+        process.kill(-group, signal);
+      } catch {
+        // The group has already exited.
+      }
+    },
+  };
+}
+
+/**
+ * Windows: `proctor-helper run` holds the command in a Job Object, and its control channel
+ * carries stop requests one way and the exit event the other. The channel closing never stops
+ * the tree, so proctor can die while its job runs.
+ * @param {string[]} argv
+ * @param {TreeOptions} options
+ * @returns {Tree}
+ */
+function helperTree(argv, { cwd, env, stdio, usage = false, priority = "normal" }) {
+  const helper = helperPath();
+  if (!helper) {
+    console.error(`proctor: no proctor-helper for ${process.platform}-${process.arch}: install @valuinn/proctor-${process.platform}-${process.arch} or set PROCTOR_HELPER`);
+    return { keeper: undefined, stdout: null, stderr: null, exited: Promise.resolve({ code: 127, signal: null, usage: {} }), stop() {} };
+  }
+  const name = `proctor-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+  const options = [...(usage ? ["--usage"] : []), ...(priority === "background" ? ["--background"] : [])];
+  const child = spawn(helper, ["run", ...options, "--control", name, "--", ...argv], {
+    cwd,
+    env,
+    stdio: stdioOf(stdio),
+    // Outside this console's control events: the tree stops only when asked or when the helper dies.
+    detached: true,
+    windowsHide: true,
+  });
+  // Taken after the helper started, so a process that later reuses its pid started later still.
+  const keeper = child.pid ? { pid: child.pid, start: Date.now() } : undefined;
+  const channel = keeper ? controlChannel(controlPath(name), child) : undefined;
+  return {
+    keeper,
+    stdout: child.stdout,
+    stderr: child.stderr,
+    exited: exitOf(child, stdio, async () => {
+      if (!usage) return {};
+      // The helper reports its usage in the exit event, just before it exits.
+      const exit = await channel?.exit;
+      if (exit?.cpuMs === undefined || !(exit.wallMs > 0)) return {};
+      return { peakRssMb: exit.peakMemMb, avgCores: Number((exit.cpuMs / exit.wallMs).toFixed(1)) };
+    }),
+    stop(signal = "SIGTERM") {
+      channel?.stop(signal === "SIGKILL" ? 0 : STOP_GRACE_MS);
+    },
+  };
+}
+
+/** @typedef {{ code: number, peakMemMb?: number, cpuMs?: number, wallMs: number }} ExitEvent */
+
+/**
+ * Connects to a helper's control channel at `at`, retrying until the helper listens or exits.
+ * `stop` sends a stop request, held until the channel connects. `exit` settles with the
+ * helper's exit event, or undefined when the helper exited without connecting, the channel
+ * closed without one, or it stayed open a second past the helper's exit.
+ * @param {string} at
+ * @param {import("node:child_process").ChildProcess} helper
+ */
+function controlChannel(at, helper) {
+  /** @type {net.Socket | undefined} */
+  let socket;
+  /** @type {number | undefined} */
+  let pendingGraceMs;
+  /** @type {NodeJS.Timeout | undefined} */
+  let deadline;
+  /** @type {(event: ExitEvent | undefined) => void} */
+  let resolveExit = () => {};
+  /** @type {Promise<ExitEvent | undefined>} */
+  const exit = new Promise((resolve) => {
+    resolveExit = resolve;
+  });
+  /** @param {ExitEvent | undefined} event */
+  const settle = (event) => {
+    clearTimeout(deadline);
+    resolveExit(event);
+  };
+  let gone = false;
+  helper.on("exit", () => {
+    gone = true;
+    // Kept referenced: a caller awaiting `exit` must not see the event loop drain first.
+    if (socket) deadline = setTimeout(() => settle(undefined), EXIT_EVENT_WAIT_MS);
+    else settle(undefined);
+  });
+  /** @param {number} graceMs */
+  const send = (graceMs) => socket?.write(`${JSON.stringify({ op: "stop", graceMs })}\n`);
+  const connect = () => {
+    if (gone) return;
+    const attempt = net.connect(at);
+    attempt.on("connect", () => {
+      socket = attempt;
+      if (pendingGraceMs !== undefined) send(pendingGraceMs);
+      const lines = createInterface({ input: attempt });
+      // The socket's own error handler below covers it; readline passes the error on too.
+      lines.on("error", () => {});
+      lines.on("line", (line) => {
+        try {
+          const message = JSON.parse(line);
+          if (message?.event === "exit" && typeof message.code === "number") settle(message);
+        } catch {
+          // Not a message.
+        }
+      });
+    });
+    attempt.on("error", () => {
+      // Not listening yet; once connected, a broken channel only loses the exit event.
+      if (!socket) setTimeout(connect, 20);
+    });
+    attempt.on("close", () => {
+      if (socket === attempt) settle(undefined);
+    });
+  };
+  connect();
+  return {
+    exit,
+    /** @param {number} graceMs */
+    stop(graceMs) {
+      pendingGraceMs = Math.min(pendingGraceMs ?? graceMs, graceMs);
+      send(graceMs);
+    },
+  };
+}
+
+/** @type {Map<string, number>} */
+const checked = new Map();
+
+/**
+ * A process keeper is alive while a process with its pid runs and started no later than it
+ * says, so a reused pid never keeps it alive. A start of 0 falls back to the pid alone.
+ * @param {Keeper} keeper
+ * @returns {boolean}
+ */
+export function keeperAlive(keeper) {
+  return "group" in keeper ? groupAlive(keeper.group) : pidAlive(keeper.pid, keeper.start);
+}
+
+/** Whether any process in process group `group` runs. @param {number} group */
+function groupAlive(group) {
+  if (!(group > 0)) return false;
+  try {
+    process.kill(-group, 0);
+    return true;
+  } catch (error) {
+    // EPERM: a process of the group exists but belongs to another user.
+    return /** @type {NodeJS.ErrnoException} */ (error).code === "EPERM";
+  }
+}
+
+/** @param {number} pid @param {number} start */
+function pidAlive(pid, start) {
+  if (!(pid > 0)) return false;
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    // EPERM: the process exists but belongs to another user.
+    if (/** @type {NodeJS.ErrnoException} */ (error).code !== "EPERM") return false;
+  }
+  if (!start) return true;
+  const key = `${pid}\0${start}`;
+  const until = checked.get(key);
+  if (until !== undefined && until > Date.now()) return true;
+  // A process that reused the pid started after the one the keeper names.
+  const began = startOf(pid);
+  if (began > start + PS_ROUNDING_MS) return false;
+  checked.set(key, Date.now() + CHECKED_TTL_MS);
+  return true;
+}
+
+/**
+ * When process `pid` started, in epoch ms, or 0 when it is gone or cannot be read. `ps` prints
+ * whole seconds; the helper reads the exact creation time.
+ * @param {number} pid
+ * @returns {number}
+ */
+export function startOf(pid) {
+  const helper = viaHelper() ? helperPath() : undefined;
+  if (helper) {
+    try {
+      return Number(execFileSync(helper, ["start-time", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true }).trim()) || 0;
+    } catch {
+      return 0;
+    }
+  }
+  let out;
+  try {
+    out = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      env: { ...process.env, TZ: "UTC", LC_ALL: "C" },
+    });
+  } catch {
+    return 0;
+  }
+  // "Fri Dec 11 09:36:23 2026"
+  const m = /^\w{3} (\w{3}) +(\d+) (\d+):(\d+):(\d+) (\d+)$/.exec(out.trim());
+  if (!m) return 0;
+  const [, month = "", day, hour, minute, second, year] = m;
+  return Date.UTC(Number(year), MONTHS.indexOf(month) / 3, Number(day), Number(hour), Number(minute), Number(second));
+}
+
+/**
+ * Samples process group `pgid` while it runs (after a second, then every `everyMs`). The
+ * returned function stops sampling and gives the group's peak resident memory and its mean
+ * CPU use in cores (ps's recent-use average, 1.0 per busy core), or `{}` for a group that
+ * ended before the first sample. Processes the job starts outside its group (a Docker
+ * container, a daemon) are not counted.
+ * @param {number} pgid
+ * @param {number} [everyMs]
+ * @returns {() => TreeUsage}
+ */
+function watchUsage(pgid, everyMs = 5_000) {
+  let peakRssKb = 0;
+  let coresSum = 0;
+  let samples = 0;
+  const sample = () =>
+    execFile("ps", ["-A", "-o", "pgid=,rss=,pcpu="], { timeout: 2_000 }, (error, stdout) => {
+      if (error) return;
+      let rssKb = 0;
+      let cores = 0;
+      for (const line of stdout.split("\n")) {
+        const [group, rss, pcpu] = line.trim().split(/\s+/).map(Number);
+        if (group !== pgid) continue;
+        rssKb += rss || 0;
+        cores += (pcpu || 0) / 100;
+      }
+      if (rssKb === 0) return;
+      peakRssKb = Math.max(peakRssKb, rssKb);
+      coresSum += cores;
+      samples++;
+    });
+  // The first look comes early, so a job of a few seconds still gets one.
+  const first = setTimeout(sample, Math.min(1_000, everyMs));
+  const timer = setInterval(sample, everyMs);
+  first.unref();
+  timer.unref();
+  return () => {
+    clearTimeout(first);
+    clearInterval(timer);
+    return samples === 0 ? {} : { peakRssMb: Math.round(peakRssKb / 1024), avgCores: Number((coresSum / samples).toFixed(1)) };
+  };
+}

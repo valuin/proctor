@@ -34,8 +34,8 @@ export type Tree = {
 export type TreeOptions = {
   cwd?: string;
   env: NodeJS.ProcessEnv;
-  /** "inherit" passes this process's stdio through; "pipe" exposes stdout and stderr (stdin stays inherited). */
-  stdio: "inherit" | "pipe";
+  /** "inherit" passes this process's stdio through; "pipe" exposes stdout and stderr (stdin stays inherited); "ignore" connects all three to nothing. */
+  stdio: "inherit" | "pipe" | "ignore";
   /** Report peak memory and mean cores in `exited`. */
   usage?: boolean;
   /** "background" runs the tree at lower CPU priority (macOS taskpolicy utility, Windows below normal). */

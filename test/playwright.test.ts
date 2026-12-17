@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { invocationOf } from "../src/invocation.ts";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 import {
+  appendPlaywrightArgs,
   applyE2eFailFast,
   discoverPlaywrightSpecs,
   expandPlaywrightCommand,
@@ -16,6 +18,7 @@ import {
   type E2eTraceManifest,
 } from "../src/playwright.ts";
 import { runRows } from "../src/runs.ts";
+import { countHeldSlots } from "../src/slots.js";
 
 const cli = path.join(import.meta.dir, "..", "src", "proctor.js");
 
@@ -78,16 +81,16 @@ afterEach(() => {
 
 describe("Playwright expansion, fail-first, and --max-failures", () => {
   test("expands direct playwright test and bun run e2e scripts while detecting user overrides", () => {
-    const direct = expandPlaywrightCommand({ argv: ["playwright", "test", "--workers=4"], cwd: repo });
+    const direct = expandPlaywrightCommand({ inv: invocationOf(["playwright", "test", "--workers=4"]), cwd: repo });
     expect(direct?.hasMaxFailures).toBe(false);
     expect(direct?.hasShard).toBe(false);
     expect(direct?.explicitSpecs).toEqual([]);
 
-    const script = expandPlaywrightCommand({ argv: ["bun", "run", "e2e", "--shard=1/2", "e2e/auth.e2e.ts"], cwd: repo });
+    const script = expandPlaywrightCommand({ inv: invocationOf(["bun", "run", "e2e", "--shard=1/2", "e2e/auth.e2e.ts"]), cwd: repo });
     expect(script?.hasShard).toBe(true);
     expect(script?.explicitSpecs).toEqual(["e2e/auth.e2e.ts"]);
 
-    const listed = expandPlaywrightCommand({ argv: ["bunx", "playwright", "test", "--list"], cwd: repo });
+    const listed = expandPlaywrightCommand({ inv: invocationOf(["bunx", "playwright", "test", "--list"]), cwd: repo });
     expect(listed?.isInteractiveOrList).toBe(true);
   });
 
@@ -111,7 +114,7 @@ describe("Playwright expansion, fail-first, and --max-failures", () => {
       `${JSON.stringify({ at: "2026-12-16T01:00:00Z", worktree: repo, cmd: "playwright test", exit: 1, ms: 5000, logPath })}\n`,
     );
 
-    const expanded = expandPlaywrightCommand({ argv: ["playwright", "test"], cwd: repo })!;
+    const expanded = expandPlaywrightCommand({ inv: invocationOf(["playwright", "test"]), cwd: repo })!;
     const plan = applyE2eFailFast({ expanded, explicitGate: false, logFile, worktree: repo, env: envFor() });
     expect(plan.extraArgs).toEqual(["--max-failures=2"]);
     expect(plan.prioritized).toEqual(["e2e/checkout.e2e.ts"]);
@@ -154,6 +157,40 @@ describe("Playwright expansion, fail-first, and --max-failures", () => {
     });
     expect(gate.status).toBe(0);
     expect(gate.stdout).not.toContain("--max-failures");
+  });
+
+  test("npm run and npm exec get the added flags after --, so npm passes them on", () => {
+    const shard = ["--shard=1/2"];
+    expect(appendPlaywrightArgs(invocationOf(["npm", "exec", "playwright", "test"]), shard)).toEqual(["npm", "exec", "playwright", "test", "--", "--shard=1/2"]);
+    expect(appendPlaywrightArgs(invocationOf(["npm", "x", "playwright", "test"]), shard)).toEqual(["npm", "x", "playwright", "test", "--", "--shard=1/2"]);
+    expect(appendPlaywrightArgs(invocationOf(["npm", "run", "e2e"]), shard)).toEqual(["npm", "run", "e2e", "--", "--shard=1/2"]);
+    expect(appendPlaywrightArgs(invocationOf(["npm", "exec", "--", "playwright", "test"]), shard)).toEqual(["npm", "exec", "--", "playwright", "test", "--shard=1/2"]);
+    expect(appendPlaywrightArgs(invocationOf(["pnpm", "exec", "playwright", "test"]), shard)).toEqual(["pnpm", "exec", "playwright", "test", "--shard=1/2"]);
+  });
+
+  test("a remote run after a failure gets every spec, since only a local run has a second phase", () => {
+    const pathWithFake = `${path.join(repo, "bin")}:${process.env.PATH ?? ""}`;
+    const first = spawnSync("node", [cli, "run", "--", "playwright", "test"], {
+      cwd: repo,
+      encoding: "utf8",
+      env: { ...envFor(), PATH: pathWithFake, FAKE_PW_FAIL: "1" },
+    });
+    expect(first.status).toBe(1);
+
+    const record = path.join(home, "record.json");
+    const program = path.join(home, "fake-remote");
+    writeFileSync(program, `#!/bin/sh\nnode -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify(process.argv.slice(2)))' "${record}" "$@"\n`);
+    chmodSync(program, 0o755);
+    for (const argv of [["playwright", "test"], ["npx", "--yes", "playwright", "test"]]) {
+      const remote = spawnSync("node", [cli, "run", "--", ...argv], {
+        cwd: repo,
+        encoding: "utf8",
+        env: { ...envFor({ PROCTOR_REMOTE: program, PROCTOR_REMOTE_FORCE: "1" }), PATH: pathWithFake },
+      });
+      expect(remote.status).toBe(0);
+      const args: string[] = JSON.parse(readFileSync(record, "utf8"));
+      expect(args.slice(args.indexOf("--") + 1)).toEqual([...argv, "--max-failures=2"]);
+    }
   });
 });
 
@@ -290,4 +327,38 @@ exit 0
     expect(fallback.stderr).toContain("remote did not start, running locally");
     expect(fallback.stdout).toContain("[fallback ");
   });
+});
+
+test("a hybrid run's local shard keeps its slot held after the scheduler is killed", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "proctor-hybrid-slot-"));
+  const slots = path.join(dir, "slots");
+  const nap = "sleep 32.3";
+  const src = path.join(import.meta.dir, "..", "src");
+  const script = path.join(dir, "hybrid.ts");
+  writeFileSync(
+    script,
+    `import { takeSlot } from ${JSON.stringify(path.join(src, "slots.js"))};
+import { runHybridPlaywright } from ${JSON.stringify(path.join(src, "playwright.ts"))};
+import { invocationOf } from ${JSON.stringify(path.join(src, "invocation.ts"))};
+const slot = await takeSlot({ root: ${JSON.stringify(slots)}, count: 1 });
+setTimeout(() => process.kill(process.pid, "SIGKILL"), 500);
+await runHybridPlaywright({
+  inv: invocationOf(["sh", "-c", ${JSON.stringify(nap)}]),
+  cwd: ${JSON.stringify(dir)},
+  place: { worktree: ${JSON.stringify(dir)}, repo: ${JSON.stringify(dir)} },
+  program: "false",
+  cacheDir: ${JSON.stringify(dir)},
+  plan: { totalShards: 1, localShards: [1], remoteShards: [] },
+  slot,
+});`,
+  );
+  try {
+    spawnSync(process.execPath, [script], { stdio: "ignore", env: { ...process.env, PROCTOR_HOME: dir } });
+    expect(countHeldSlots(slots)).toBe(1);
+  } finally {
+    spawnSync("pkill", ["-f", nap]);
+  }
+  for (let i = 0; i < 100 && countHeldSlots(slots) > 0; i++) await Bun.sleep(20);
+  expect(countHeldSlots(slots)).toBe(0);
+  rmSync(dir, { recursive: true, force: true });
 });

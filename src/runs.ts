@@ -16,6 +16,7 @@ import * as v from "valibot";
 
 import { lenient, type PackageJson, readPackage } from "./command.ts";
 import { type Cap, configOf, Lane, Role } from "./config.ts";
+import type { Invocation } from "./invocation.ts";
 import type { PressureTier } from "./pressure.ts";
 import { jsonLines } from "./store.ts";
 
@@ -81,10 +82,6 @@ export interface SlotPolicy {
   max: number;
 }
 
-const FAST_BINARIES = new Set(["oxlint", "tsrs", "tsgo", "tsc", "eslint", "biome", "prettier", "knip"]);
-const FAST_SCRIPTS = new Set(["check", "lint", "typecheck", "format", "oxlint", "tsrs", "tsgo", "tsc", "knip"]);
-const HEAVY_BINARIES = new Set(["playwright", "vitest", "jest"]);
-
 /** Where the run log and the registry of running jobs live: `PROCTOR_HOME`, else a fixed per-user cache folder. */
 export function proctorHome(env: NodeJS.ProcessEnv = process.env): string {
   const set = configOf(env).PROCTOR_HOME;
@@ -116,76 +113,8 @@ export function roleOf(place: GitPlace | undefined, env: NodeJS.ProcessEnv = pro
   return configOf(env).PROCTOR_ROLE ?? (place?.linked ? "bg" : "fg");
 }
 
-/** The package script `bun|npm|pnpm|yarn run [--filter x] <script>` runs, or undefined. */
-export function scriptOf(argv: string[]): string | undefined {
-  const bin = path.basename(argv[0] ?? "");
-  const sub = argv[1] ?? "";
-  if (!(bin === "bun" || bin === "npm" || bin === "pnpm" || bin === "yarn")) return undefined;
-  if (!(sub === "run" || sub === "--filter" || sub === "-F" || sub.startsWith("--filter="))) return undefined;
-  let i = sub === "run" ? 2 : 1;
-  while (i < argv.length) {
-    const a = argv[i] ?? "";
-    if (a === "--filter" || a === "-F") {
-      i += 2;
-      continue;
-    }
-    if (a.startsWith("--filter=") || (a === "run" && i > 1)) {
-      i++;
-      continue;
-    }
-    return a || undefined;
-  }
-  return undefined;
-}
-
-/**
- * Whether the command runs an end-to-end suite: an `e2e` or `e2e:*` package script, or
- * `playwright test`. An `e2e:serve` script only starts the servers, so it is not one.
- */
-export function isE2eRun(argv: string[]): boolean {
-  const script = scriptOf(argv);
-  if (script !== undefined) return (script === "e2e" || script.startsWith("e2e:")) && !script.endsWith(":serve");
-  const [bin, ...rest] = argv.map((word) => path.basename(word)).filter((word) => !word.startsWith("-"));
-  const tool = bin === "bunx" || bin === "npx" ? rest : bin === "bun" && (rest[0] === "x" || rest[0] === "exec") ? rest.slice(1) : [bin, ...rest];
-  return tool[0] === "playwright" && tool[1] === "test";
-}
-
 /** A run whose recent middle time is past this is heavy whatever its name says. */
 const HEAVY_AFTER_MS = 60_000;
-
-/** The lane a command's name implies. */
-function laneByName(argv: string[]): Lane {
-  const bin = path.basename(argv[0] ?? "");
-  const sub = argv[1] ?? "";
-  const arg2 = argv[2] ?? "";
-
-  if (FAST_BINARIES.has(bin)) return "fast";
-  if (HEAVY_BINARIES.has(bin)) return "heavy";
-
-  if (bin === "npx" || bin === "bunx") {
-    let i = 1;
-    while (i < argv.length && (argv[i] ?? "").startsWith("-")) i++;
-    const target = path.basename(argv[i] ?? "");
-    if (FAST_BINARIES.has(target)) return "fast";
-    if (HEAVY_BINARIES.has(target)) return "heavy";
-  }
-
-  if (bin === "bun" || bin === "npm" || bin === "pnpm" || bin === "yarn") {
-    if (sub === "test") return "heavy";
-    const scriptArg = scriptOf(argv) ?? "";
-    if (FAST_SCRIPTS.has(scriptArg) || scriptArg.startsWith("check:") || scriptArg.startsWith("lint:") || scriptArg.startsWith("typecheck:")) {
-      return "fast";
-    }
-    if (scriptArg === "test" || scriptArg.startsWith("test:") || scriptArg === "e2e" || scriptArg.startsWith("e2e:")) {
-      return "heavy";
-    }
-    if (sub === "x" || sub === "exec") {
-      if (FAST_BINARIES.has(arg2)) return "fast";
-      if (HEAVY_BINARIES.has(arg2)) return "heavy";
-    }
-  }
-  return "heavy";
-}
 
 /**
  * Classifies a verification command into `"fast"` (`check`, `lint`, `typecheck`,
@@ -194,13 +123,13 @@ function laneByName(argv: string[]): Lane {
  * the script. A fast-named command whose recent runs took over a minute is heavy,
  * except a diff-scoped `*:affected` script.
  */
-export function laneOf(argv: string[], env: NodeJS.ProcessEnv = process.env, hints: LaneHints = {}): Lane {
+export function laneOf(inv: Invocation, env: NodeJS.ProcessEnv = process.env, hints: LaneHints = {}): Lane {
   const set = configOf(env).PROCTOR_LANE;
   if (set) return set;
-  const script = scriptOf(argv);
+  const script = inv.script?.name;
   const declared = script === undefined ? undefined : hints.lanes?.[script];
   if (declared) return declared;
-  const byName = laneByName(argv);
+  const byName = inv.namedLane;
   // A diff-scoped `*:affected` script is the fast path by design, however long a
   // large diff once made it run; anything else a fast name hides is heavy once its
   // recent runs say so (a whole-repo `check` that runs the test suite).
@@ -345,9 +274,9 @@ export function slotCountFor(
 }
 
 /** Injects `--parallel=<N>` into a `bun test` invocation unless already specified or `--help` is passed. */
-export function injectBunParallel(argv: string[], parallel: number | undefined): string[] {
+export function injectBunParallel({ argv, tool, sub }: Invocation, parallel: number | undefined): string[] {
   if (!parallel || parallel < 1) return argv;
-  if (path.basename(argv[0] ?? "") !== "bun" || argv[1] !== "test") return argv;
+  if (tool !== "bun" || sub !== "test") return argv;
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i] ?? "";
     if (a === "--parallel" || a.startsWith("--parallel=") || a === "--help" || a === "-h" || a === "--version") {

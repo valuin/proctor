@@ -11,7 +11,7 @@
 // 3. Hybrid Local + Remote LPT Sharding: splits Playwright across local workers
 //    and `PROCTOR_REMOTE` concurrently (`--shard=1/N` locally, remaining shards
 //    remotely) with automatic local fallback when the remote exits `NOT_STARTED`.
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, type ChildProcess } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
@@ -19,9 +19,12 @@ import * as v from "valibot";
 
 import { forwardedAfter, globToRegExp, readPackage, tokenizeSimpleCommand, toPosix, workspacePackages } from "./command.ts";
 import { configOf } from "./config.ts";
+import { spawnJob } from "./job.ts";
 import { NOT_STARTED, remoteArgvOf, runRemote } from "./remote.ts";
-import { type GitPlace, lastFailOf, scriptOf } from "./runs.ts";
+import { type Invocation, invocationOf, toolName } from "./invocation.ts";
+import { type GitPlace, lastFailOf } from "./runs.ts";
 import { readJson, writeAtomic } from "./store.ts";
+import type { Keeper } from "./tree.js";
 
 /** One spec's traced runtime dependencies and typical duration. */
 export const E2eSpecTrace = v.object({
@@ -115,76 +118,55 @@ const SKIP_DIRS = new Set([".git", "node_modules", "dist", "build", "out", ".nex
  * Expands a `playwright test` or `bun run [--filter <pkg>] e2e*` invocation into structured
  * Playwright arguments. Returns undefined for non-Playwright commands or complex shell scripts.
  */
-export function expandPlaywrightCommand({ argv, cwd }: { argv: string[]; cwd: string }): ExpandedPlaywright | undefined {
-  const bin = path.basename(argv[0] ?? "");
+export function expandPlaywrightCommand({ inv, cwd }: { inv: Invocation; cwd: string }): ExpandedPlaywright | undefined {
+  const { argv, launches, script } = inv;
+  if (!inv.e2e) return undefined;
+  if (!script) {
+    // `playwright test` run directly or through `bunx`, `npx` or `bun x`.
+    if (!launches) return undefined;
+    return parsePlaywrightArgs({ cwd, prefix: argv.slice(0, launches.at + 2), args: argv.slice(launches.at + 2) });
+  }
+  const { name, at } = script;
   let targetCwd = cwd;
-  let prefix: string[] = [];
-  let rawArgs: string[] = [];
-
-  const script = scriptOf(argv);
-  if (script !== undefined) {
-    if (!(script === "e2e" || script.startsWith("e2e:")) || script.endsWith(":serve")) return undefined;
-    // Resolve `--filter <pkg>` when invoked from workspace root.
-    let filterName: string | undefined;
-    let scriptIdx = -1;
-    for (let i = 1; i < argv.length; i++) {
-      const a = argv[i] ?? "";
-      if (a === "--filter" || a === "-F") {
-        filterName = argv[i + 1];
-        i++;
-        continue;
-      }
-      if (a.startsWith("--filter=")) {
-        filterName = a.slice("--filter=".length);
-        continue;
-      }
-      if (a === "run") continue;
-      scriptIdx = i;
-      break;
-    }
-    if (scriptIdx < 0) return undefined;
-
-    if (filterName && filterName !== "*") {
-      const pkgInfo = workspacePackages(cwd).find((p) => p.name === filterName || p.relDir === filterName);
-      if (!pkgInfo) return undefined;
-      targetCwd = pkgInfo.absDir;
-    } else {
-      const rootPkg = readPackage(cwd);
-      const rootScript = typeof rootPkg?.scripts?.[script] === "string" ? tokenizeSimpleCommand(rootPkg.scripts[script]) : undefined;
-      if (rootScript) {
-        // Follow simple `bun run --filter web e2e` delegation one level.
-        const nested = expandPlaywrightCommand({ argv: rootScript, cwd });
-        if (nested) {
-          return parsePlaywrightArgs({
-            cwd: nested.cwd,
-            prefix: argv.slice(0, scriptIdx + 1),
-            args: [...nested.args, ...forwardedAfter(argv, scriptIdx + 1)],
-          });
-        }
-      }
-    }
-
-    const pkg = readPackage(targetCwd);
-    const scriptBody = pkg?.scripts?.[script];
-    const tokens = typeof scriptBody === "string" ? tokenizeSimpleCommand(scriptBody) : undefined;
-    if (!tokens) return undefined;
-    const pwAt = tokens.findIndex((t) => path.basename(t) === "playwright");
-    if (pwAt < 0 || tokens[pwAt + 1] !== "test") return undefined;
-
-    prefix = argv.slice(0, scriptIdx + 1);
-    rawArgs = [...tokens.slice(pwAt + 2), ...forwardedAfter(argv, scriptIdx + 1)];
-  } else {
-    // Direct `playwright test`, `bunx playwright test`, `npx playwright test`, `bun x playwright test`.
-    let testIdx = -1;
-    if (bin === "playwright" && argv[1] === "test") testIdx = 1;
-    else if ((bin === "bunx" || bin === "npx") && path.basename(argv[1] ?? "") === "playwright" && argv[2] === "test") testIdx = 2;
-    else if (bin === "bun" && (argv[1] === "x" || argv[1] === "exec") && path.basename(argv[2] ?? "") === "playwright" && argv[3] === "test") testIdx = 3;
-    if (testIdx < 0) return undefined;
-    prefix = argv.slice(0, testIdx + 1);
-    rawArgs = argv.slice(testIdx + 1);
+  // Resolve `--filter <pkg>` when invoked from workspace root.
+  let filterName: string | undefined;
+  for (let i = 1; i < at; i++) {
+    const a = argv[i] ?? "";
+    if (a === "--filter" || a === "-F") filterName = argv[++i];
+    else if (a.startsWith("--filter=")) filterName = a.slice("--filter=".length);
   }
 
-  return parsePlaywrightArgs({ cwd: targetCwd, prefix, args: rawArgs });
+  if (filterName && filterName !== "*") {
+    const pkgInfo = workspacePackages(cwd).find((p) => p.name === filterName || p.relDir === filterName);
+    if (!pkgInfo) return undefined;
+    targetCwd = pkgInfo.absDir;
+  } else {
+    const rootPkg = readPackage(cwd);
+    const rootScript = typeof rootPkg?.scripts?.[name] === "string" ? tokenizeSimpleCommand(rootPkg.scripts[name]) : undefined;
+    if (rootScript) {
+      // Follow simple `bun run --filter web e2e` delegation one level.
+      const nested = expandPlaywrightCommand({ inv: invocationOf(rootScript), cwd });
+      if (nested) {
+        return parsePlaywrightArgs({
+          cwd: nested.cwd,
+          prefix: argv.slice(0, at + 1),
+          args: [...nested.args, ...forwardedAfter(argv, at + 1)],
+        });
+      }
+    }
+  }
+
+  const pkg = readPackage(targetCwd);
+  const scriptBody = pkg?.scripts?.[name];
+  const tokens = typeof scriptBody === "string" ? tokenizeSimpleCommand(scriptBody) : undefined;
+  if (!tokens) return undefined;
+  const pwAt = tokens.findIndex((t) => toolName(t) === "playwright");
+  if (pwAt < 0 || tokens[pwAt + 1] !== "test") return undefined;
+  return parsePlaywrightArgs({
+    cwd: targetCwd,
+    prefix: argv.slice(0, at + 1),
+    args: [...tokens.slice(pwAt + 2), ...forwardedAfter(argv, at + 1)],
+  });
 }
 
 function parsePlaywrightArgs({ cwd, prefix, args }: { cwd: string; prefix: string[]; args: string[] }): ExpandedPlaywright {
@@ -529,39 +511,45 @@ function prefixStream(stream: NodeJS.ReadableStream | null, target: NodeJS.Write
   });
 }
 
-function spawnLocalShard(argv: string[], cwd: string, label: string): Promise<{ exit: number; signal: NodeJS.Signals | null; ms: number }> {
+/** Runs one shard here as a job: its tree keeps `slot` held should this process die first. */
+async function spawnLocalShard(
+  argv: string[],
+  cwd: string,
+  label: string,
+  slot: { adopt(keeper: Keeper): void },
+): Promise<{ exit: number; signal: NodeJS.Signals | null; ms: number }> {
   const started = Date.now();
-  const child = spawn(argv[0]!, argv.slice(1), {
-    cwd,
-    stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, PROCTOR_JOB: "1" },
-  });
-  prefixStream(child.stdout, process.stdout, label);
-  prefixStream(child.stderr, process.stderr, label);
-  return new Promise((resolve) => {
-    child.on("error", () => resolve({ exit: 127, signal: null, ms: Date.now() - started }));
-    child.on("close", (code, signal) => resolve({ exit: code ?? 1, signal, ms: Date.now() - started }));
-  });
+  const prefixed = {
+    attach({ stdout, stderr }: { stdout: NodeJS.ReadableStream | null; stderr: NodeJS.ReadableStream | null }) {
+      prefixStream(stdout, process.stdout, label);
+      prefixStream(stderr, process.stderr, label);
+    },
+  };
+  const { code, signal } = await spawnJob(argv, { cwd, env: { ...process.env, PROCTOR_JOB: "1" }, tee: prefixed, slot });
+  return { exit: code ?? 1, signal, ms: Date.now() - started };
 }
 
 /**
  * Executes a Playwright command across local and remote shards in parallel.
  * If any remote shard cannot start (`NOT_STARTED`), that shard falls back locally.
+ * Each local shard's tree adopts `slot`, one at a time, as the shards run one after another.
  */
 export async function runHybridPlaywright({
-  argv,
+  inv,
   cwd,
   place,
   program,
   cacheDir,
   plan,
+  slot,
 }: {
-  argv: string[];
+  inv: Invocation;
   cwd: string;
   place: GitPlace;
   program: string;
   cacheDir: string;
   plan: HybridShardPlan;
+  slot: { adopt(keeper: Keeper): void };
 }): Promise<{
   exit: number;
   ms: number;
@@ -571,8 +559,8 @@ export async function runHybridPlaywright({
   shards: Array<{ shard: string; where: "local" | "remote" | "fallback-local"; exit: number; ms: number }>;
 }> {
   const started = Date.now();
-  const withShard = (base: string[], idx: number) => appendPlaywrightArgs(base, [`--shard=${idx}/${plan.totalShards}`]);
-  const remoteBase = remoteArgvOf(argv);
+  const withShard = (base: Invocation, idx: number) => appendPlaywrightArgs(base, [`--shard=${idx}/${plan.totalShards}`]);
+  const remoteBase = invocationOf(remoteArgvOf(inv));
 
   const shardResults: Array<{ shard: string; where: "local" | "remote" | "fallback-local"; exit: number; ms: number }> = [];
   let fallbacks = 0;
@@ -582,7 +570,7 @@ export async function runHybridPlaywright({
     const t0 = Date.now();
     for (const idx of plan.localShards) {
       const tag = `local ${idx}/${plan.totalShards}`;
-      const res = await spawnLocalShard(withShard(argv, idx), cwd, tag);
+      const res = await spawnLocalShard(withShard(inv, idx), cwd, tag, slot);
       shardResults.push({ shard: `${idx}/${plan.totalShards}`, where: "local", exit: res.exit, ms: res.ms });
     }
     return Date.now() - t0;
@@ -620,7 +608,7 @@ export async function runHybridPlaywright({
 
   for (const idx of remote.fallbackQueue) {
     process.stderr.write(`[proctor] hybrid shard ${idx}/${plan.totalShards}: remote did not start, running locally\n`);
-    const res = await spawnLocalShard(withShard(argv, idx), cwd, `fallback ${idx}/${plan.totalShards}`);
+    const res = await spawnLocalShard(withShard(inv, idx), cwd, `fallback ${idx}/${plan.totalShards}`, slot);
     shardResults.push({ shard: `${idx}/${plan.totalShards}`, where: "fallback-local", exit: res.exit, ms: res.ms });
   }
 
@@ -628,11 +616,13 @@ export async function runHybridPlaywright({
   return { exit, ms: Date.now() - started, localMs, remoteMs: remote.ms, fallbacks, shards: shardResults };
 }
 
-/** Appends Playwright CLI arguments, inserting `--` for `npm run` so npm forwards flags to the script. */
-export function appendPlaywrightArgs(argv: string[], extra: string[]): string[] {
+/**
+ * Appends Playwright CLI arguments. `npm run` and `npm exec` (`npm x`) read flags as their own
+ * unless they come after `--`, so for them a `--` goes first.
+ */
+export function appendPlaywrightArgs({ argv, tool, sub }: Invocation, extra: string[]): string[] {
   if (extra.length === 0) return argv;
-  const bin = path.basename(argv[0] ?? "");
-  const needsDashDash = bin === "npm" && argv[1] === "run" && !argv.includes("--");
+  const needsDashDash = tool === "npm" && (sub === "run" || sub === "exec" || sub === "x") && !argv.includes("--");
   return needsDashDash ? [...argv, "--", ...extra] : [...argv, ...extra];
 }
 

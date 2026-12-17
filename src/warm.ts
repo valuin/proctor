@@ -12,7 +12,7 @@
 //   <home>/warm/<id>/users/<pid>-<n>  one lease (lease.js) per registration using it now
 //   <home>/warm/<id>.lock         held while a run registers or the service stops, so a
 //                                 run never registers on a service being stopped; the stop
-//                                 command's process group keeps it held, should the stopper die
+//                                 command's process tree keeps it held, should the stopper die
 // A detached reaper (`proctor warm reap`) stops a service whose users are gone and whose
 // last use is older than its idle time, then exits once no lease is left.
 //
@@ -27,6 +27,7 @@ import * as v from "valibot";
 import { configOf } from "./config.ts";
 import * as leases from "./lease.js";
 import { readJson, writeAtomic } from "./store.ts";
+import { type Keeper, spawnTree } from "./tree.js";
 
 /** One `proctor.warm` entry of a repository's package.json. */
 const WarmService = v.object({
@@ -217,33 +218,16 @@ async function stopIfUnused(
   }
 }
 
-/** Runs the service's stop command in its own process group, which `adopt` hands the stop lock to. */
-function runStop(lease: WarmLease, adopt: (group: number) => void): Promise<StopOutcome> {
-  if (!existsSync(lease.cwd)) return Promise.resolve({ outcome: "failed", detail: `${lease.cwd} is gone` });
-  return new Promise((resolve) => {
-    const child = spawn("/bin/sh", ["-c", lease.stop], {
-      cwd: lease.cwd,
-      stdio: "ignore",
-      detached: true,
-      env: { ...process.env, PROCTOR_JOB: "1" },
-    });
-    if (child.pid) adopt(child.pid);
-    const timer = setTimeout(() => {
-      try {
-        if (child.pid) process.kill(-child.pid, "SIGKILL");
-      } catch {
-        // The group has already exited.
-      }
-    }, STOP_TIMEOUT_MS);
-    const done = (outcome: StopOutcome) => {
-      clearTimeout(timer);
-      resolve(outcome);
-    };
-    child.on("error", (error) => done({ outcome: "failed", detail: error.message }));
-    child.on("exit", (code, signal) =>
-      done(code === 0 ? { outcome: "stopped" } : { outcome: "failed", detail: signal ? `killed by ${signal}` : `exit code ${code}` }),
-    );
-  });
+/** Runs the service's stop command as a process tree, which `adopt` hands the stop lock to. */
+async function runStop(lease: WarmLease, adopt: (keeper: Keeper) => void): Promise<StopOutcome> {
+  if (!existsSync(lease.cwd)) return { outcome: "failed", detail: `${lease.cwd} is gone` };
+  const shell = process.platform === "win32" ? [process.env.ComSpec ?? "cmd.exe", "/d", "/s", "/c"] : ["/bin/sh", "-c"];
+  const tree = spawnTree([...shell, lease.stop], { cwd: lease.cwd, stdio: "ignore", env: { ...process.env, PROCTOR_JOB: "1" } });
+  if (tree.keeper) adopt(tree.keeper);
+  const timer = setTimeout(() => tree.stop("SIGKILL"), STOP_TIMEOUT_MS);
+  const { code, signal } = await tree.exited;
+  clearTimeout(timer);
+  return code === 0 ? { outcome: "stopped" } : { outcome: "failed", detail: signal ? `killed by ${signal}` : `exit code ${code}` };
 }
 
 function leaseDir(home: string, repo: string, name: string): string {

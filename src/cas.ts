@@ -21,6 +21,7 @@ import { promisify } from "node:util";
 import * as v from "valibot";
 
 import { type CasMode, configOf, GateTier } from "./config.ts";
+import { inFamily, type Invocation, isPackageManager } from "./invocation.ts";
 import { decode, writeAtomic } from "./store.ts";
 import type { GitPlace } from "./runs.ts";
 
@@ -64,17 +65,12 @@ export function verdictsDir(env: NodeJS.ProcessEnv = process.env): string {
   return path.join(env.XDG_CACHE_HOME || path.join(homedir(), ".cache"), "proctor", "verdicts");
 }
 
-export function tierOf(argv: string[], env: NodeJS.ProcessEnv = process.env): GateTier {
+export function tierOf(inv: Invocation, env: NodeJS.ProcessEnv = process.env): GateTier {
   const set = configOf(env).PROCTOR_TIER;
   if (set) return set;
-  const bin = path.basename(argv[0] ?? "");
-  const sub = argv[1] ?? "";
-  const arg2 = argv[2] ?? "";
-  if (bin === "playwright") return "gate";
-  if (bin === "bun" && sub === "run" && (arg2 === "land" || arg2 === "e2e" || arg2.startsWith("e2e:"))) {
-    return "gate";
-  }
-  return "inner";
+  if (inv.tool === "playwright") return "gate";
+  const script = inv.tool === "bun" ? inv.script?.name : undefined;
+  return script !== undefined && (script === "land" || inFamily(script, "e2e")) ? "gate" : "inner";
 }
 
 function isVitestRunEligible(args: string[]): boolean {
@@ -105,82 +101,51 @@ function isEligiblePackageScript(scriptArg: string, mode: CasMode): boolean {
   );
 }
 
-export function casEligible(argv: string[], env: NodeJS.ProcessEnv = process.env): boolean {
+export function casEligible(inv: Invocation, env: NodeJS.ProcessEnv = process.env): boolean {
   const mode = configOf(env).PROCTOR_CAS;
   if (mode === "off") return false;
+  // The cache goes by the file the OS runs: on macOS and Linux `TSC` and `tsc.exe` are not `tsc`.
+  const { argv, exe, sub, script, launches } = inv;
   if (argv.some((a) => a === "--watch" || a === "--hot" || a === "--help" || a === "-h" || a === "--version")) {
     return false;
   }
-  const tier = tierOf(argv, env);
+  const tier = tierOf(inv, env);
   // Hard invariant: merge gate / e2e runs are never short-circuited unless explicitly forced.
   if (tier === "gate" && mode !== "force") return false;
 
-  const bin = path.basename(argv[0] ?? "");
-  const sub = argv[1] ?? "";
-  const arg2 = argv[2] ?? "";
-  if (!CAS_ELIGIBLE_BINS.has(bin)) return false;
-  if (bin === "vitest") return isVitestRunEligible(argv.slice(1));
-  if (bin === "npx" || bin === "bunx") {
-    let i = 1;
-    while (i < argv.length && (argv[i] ?? "").startsWith("-")) i++;
-    const target = path.basename(argv[i] ?? "");
-    if (target === "vitest") return isVitestRunEligible(argv.slice(i + 1));
-    if (mayEmit(target, argv.slice(i + 1))) return false;
-    return target !== "" && CAS_ELIGIBLE_BINS.has(target) && target !== "npx" && target !== "bunx";
+  if (!CAS_ELIGIBLE_BINS.has(exe)) return false;
+  if (exe === "vitest") return isVitestRunEligible(argv.slice(1));
+  if (exe === "npx" || exe === "bunx") {
+    if (!launches) return false;
+    const args = argv.slice(launches.at + 1);
+    if (launches.exe === "vitest") return isVitestRunEligible(args);
+    if (mayEmit(launches.exe, args)) return false;
+    return CAS_ELIGIBLE_BINS.has(launches.exe) && launches.exe !== "npx" && launches.exe !== "bunx";
   }
-  if (bin === "bun" || bin === "npm" || bin === "pnpm" || bin === "yarn") {
+  if (isPackageManager(exe)) {
     if (sub === "test") return true;
-    if ((sub === "x" || sub === "exec") && path.basename(arg2) === "vitest") {
-      return isVitestRunEligible(argv.slice(3));
-    }
-    if (bin === "yarn" && path.basename(sub) === "vitest") {
-      return isVitestRunEligible(argv.slice(2));
-    }
-    if (sub === "run" || sub === "--filter" || sub === "-F" || sub.startsWith("--filter=")) {
-      let i = sub === "run" ? 2 : 1;
-      let scriptArg = "";
-      while (i < argv.length) {
-        const a = argv[i] ?? "";
-        if (a === "--filter" || a === "-F") {
-          i += 2;
-          continue;
-        }
-        if (a.startsWith("--filter=")) {
-          i++;
-          continue;
-        }
-        if (a === "run" && i > 1) {
-          i++;
-          continue;
-        }
-        scriptArg = a;
-        break;
-      }
-      if (!scriptArg) return false;
-      return isEligiblePackageScript(scriptArg, mode);
-    }
-    return false;
+    if (launches?.exe === "vitest") return isVitestRunEligible(argv.slice(launches.at + 1));
+    return script !== undefined && isEligiblePackageScript(script.name, mode);
   }
-  return !mayEmit(bin, argv.slice(1));
+  return !mayEmit(exe, argv.slice(1));
 }
 
-async function runtimeVersion(bin: string): Promise<string> {
-  const base = path.basename(bin);
-  const cached = versionCache.get(base);
+async function runtimeVersion({ argv, exe }: Invocation): Promise<string> {
+  const cached = versionCache.get(exe);
   if (cached !== undefined) return cached;
   let ver = "";
   try {
-    if (base === "node") ver = process.version;
-    else ver = (await execFileAsync(bin, ["--version"], { encoding: "utf8", timeout: 1_500 })).stdout.trim().split("\n")[0] ?? "";
+    if (exe === "node") ver = process.version;
+    else ver = (await execFileAsync(argv[0] ?? "", ["--version"], { encoding: "utf8", timeout: 1_500 })).stdout.trim().split("\n")[0] ?? "";
   } catch {
     ver = "unknown";
   }
-  versionCache.set(base, ver);
+  versionCache.set(exe, ver);
   return ver;
 }
 
-function normalizeCommandForKey(argv: string[]): string[] {
-  const out = [path.basename(argv[0] ?? "")];
+function normalizeCommandForKey({ argv, exe }: Invocation): string[] {
+  const out = [exe];
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i] ?? "";
     // Worker concurrency does not change deterministic test semantics.
@@ -341,14 +306,14 @@ async function headCommit(worktree: string): Promise<string> {
 }
 
 export async function computeCasKey({
-  argv,
+  inv,
   cwd,
   place,
   tier = "inner",
   env = process.env,
   remote,
 }: {
-  argv: string[];
+  inv: Invocation;
   cwd: string;
   place: GitPlace | undefined;
   tier?: GateTier;
@@ -374,7 +339,7 @@ export async function computeCasKey({
       ignoredInputsHash(worktree),
       // A remote run keys on the machine and runtime its program reports, never on this one's,
       // so a pass there replays only for another remote run that reports the same.
-      remote === undefined ? runtimeVersion(argv[0] ?? "") : `remote ${remote}`,
+      remote === undefined ? runtimeVersion(inv) : `remote ${remote}`,
     ]);
   } catch {
     return undefined;
@@ -388,7 +353,7 @@ export async function computeCasKey({
   h.update(`cwd:${relCwd}\n`);
   h.update(`tier:${tier}\n`);
   h.update(`runtime:${runtime}\n`);
-  h.update(`cmd:${JSON.stringify(normalizeCommandForKey(argv))}\n`);
+  h.update(`cmd:${JSON.stringify(normalizeCommandForKey(inv))}\n`);
   h.update(`tree:${treeHash}\n`);
   // Tests that spawn git (log, rev-parse, diff against HEAD) read the commit, not just files.
   // The branch name is left out: every worktree has its own, and keying on it would end

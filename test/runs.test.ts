@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { invocationOf } from "../src/invocation.ts";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,11 +12,9 @@ import {
   gitPlace,
   goThreadsFor,
   injectBunParallel,
-  isE2eRun,
   laneOf,
   repoConfigOf,
   roleOf,
-  scriptOf,
   slotCountFor,
   slotPolicyForLane,
   typicalMsOf,
@@ -62,41 +61,76 @@ test("PROCTOR_CLAMP defaults to off, and hourly opt-in shares an arm per hour", 
 });
 
 test("2-lane classification separates fast checks from heavy test/e2e runs", () => {
-  expect(laneOf(["bun", "run", "check"], {})).toBe("fast");
-  expect(laneOf(["/opt/homebrew/bin/bun", "run", "lint"], {})).toBe("fast");
-  expect(laneOf(["bun", "run", "typecheck"], {})).toBe("fast");
-  expect(laneOf(["oxlint", "src"], {})).toBe("fast");
-  expect(laneOf(["tsrs"], {})).toBe("fast");
-  expect(laneOf(["tsgo", "--noEmit"], {})).toBe("fast");
-  expect(laneOf(["bun", "run", "knip"], {})).toBe("fast");
-  expect(laneOf(["bunx", "knip"], {})).toBe("fast");
-  expect(laneOf(["bun", "run", "build"], {})).toBe("heavy");
+  expect(laneOf(invocationOf(["bun", "run", "check"]), {})).toBe("fast");
+  expect(laneOf(invocationOf(["/opt/homebrew/bin/bun", "run", "lint"]), {})).toBe("fast");
+  expect(laneOf(invocationOf(["bun", "run", "typecheck"]), {})).toBe("fast");
+  expect(laneOf(invocationOf(["oxlint", "src"]), {})).toBe("fast");
+  expect(laneOf(invocationOf(["tsrs"]), {})).toBe("fast");
+  expect(laneOf(invocationOf(["tsgo", "--noEmit"]), {})).toBe("fast");
+  expect(laneOf(invocationOf(["bun", "run", "knip"]), {})).toBe("fast");
+  expect(laneOf(invocationOf(["bunx", "knip"]), {})).toBe("fast");
+  expect(laneOf(invocationOf(["bun", "run", "build"]), {})).toBe("heavy");
 
-  expect(laneOf(["bun", "test"], {})).toBe("heavy");
-  expect(laneOf(["bun", "test", "foo.test.ts"], {})).toBe("heavy");
-  expect(laneOf(["bun", "run", "test"], {})).toBe("heavy");
-  expect(laneOf(["bun", "run", "test:affected"], {})).toBe("heavy");
-  expect(laneOf(["bun", "run", "e2e"], {})).toBe("heavy");
-  expect(laneOf(["bun", "run", "e2e:smoke"], {})).toBe("heavy");
-  expect(laneOf(["bun", "test"], { PROCTOR_LANE: "fast" })).toBe("fast");
+  expect(laneOf(invocationOf(["bun", "test"]), {})).toBe("heavy");
+  expect(laneOf(invocationOf(["bun", "test", "foo.test.ts"]), {})).toBe("heavy");
+  expect(laneOf(invocationOf(["bun", "run", "test"]), {})).toBe("heavy");
+  expect(laneOf(invocationOf(["bun", "run", "test:affected"]), {})).toBe("heavy");
+  expect(laneOf(invocationOf(["bun", "run", "e2e"]), {})).toBe("heavy");
+  expect(laneOf(invocationOf(["bun", "run", "e2e:smoke"]), {})).toBe("heavy");
+  expect(laneOf(invocationOf(["bun", "test"]), { PROCTOR_LANE: "fast" })).toBe("fast");
+});
+
+test.each([
+  // [argv, tool, script, launched tool, lane]
+  [["C:\\Program Files\\bun\\bun.exe", "run", "typecheck"], "bun", "typecheck", undefined, "fast"],
+  [["C:\\x\\Bun.EXE", "test"], "bun", undefined, undefined, "heavy"],
+  [["D:\\repo\\node_modules\\.bin\\tsc.cmd", "--noEmit"], "tsc", undefined, "tsc", "fast"],
+  [["TSC.CMD", "-p", "."], "tsc", undefined, "tsc", "fast"],
+  [["C:/tools/npx.cmd", "--yes", "eslint.cmd", "."], "npx", undefined, "eslint", "fast"],
+  [["bunx.exe", "--bun", "Vitest.ps1", "run"], "bunx", undefined, "vitest", "heavy"],
+  [["C:\\pnpm.bat", "exec", "biome", "check"], "pnpm", undefined, "biome", "fast"],
+  [["C:\\bun.exe", "--filter", "web", "run", "lint:css"], "bun", "lint:css", undefined, "fast"],
+  [["yarn.cmd", "oxlint"], "yarn", undefined, "oxlint", "fast"],
+  [["/usr/local/bin/bun", "run", "dev"], "bun", "dev", undefined, "heavy"],
+  [["C:\\x\\bun.exe", "install"], "bun", undefined, undefined, "heavy"],
+] as const)("%j reads as tool %s, script %s, launching %s, in the %s lane", (argv, tool, script, launched, lane) => {
+  const inv = invocationOf([...argv]);
+  expect(inv.argv[0]).toBe(argv[0]);
+  expect(inv.tool).toBe(tool);
+  expect(inv.script?.name).toBe(script);
+  expect(inv.launches?.tool).toBe(launched);
+  expect(laneOf(inv, {})).toBe(lane);
+});
+
+test("Windows paths route, cache and expand like their POSIX names", () => {
+  const routed = (argv: string[]) => invocationOf(argv, "win32").routed;
+  expect(routed(["C:\\x\\bun.exe", "test"])).toBe(true);
+  expect(routed(["C:\\x\\bunx.cmd", "playwright", "test"])).toBe(true);
+  expect(routed(["C:\\x\\bunx.cmd", "playwright", "install"])).toBe(false);
+  expect(routed(["C:\\x\\npx.cmd", "--yes", "knip"])).toBe(true);
+  expect(routed(["C:\\x\\bun.exe", "run", "test:pg:up"])).toBe(false);
+  expect(routed(["C:\\x\\npx.cmd", "TSC.cmd"])).toBe(true);
+  expect(invocationOf(["npx", "TSC.cmd"], "darwin").routed).toBe(false);
+  expect(invocationOf(["C:\\x\\npx.cmd", "playwright", "test"]).e2e).toBe(true);
+  expect(injectBunParallel(invocationOf(["C:\\x\\bun.exe", "test"]), 4)).toEqual(["C:\\x\\bun.exe", "test", "--parallel=4"]);
 });
 
 test("a repo's declared lane and a slow run history override a fast script name", () => {
-  expect(scriptOf(["bun", "run", "check"])).toBe("check");
-  expect(scriptOf(["bun", "run", "--filter", "x", "check:affected"])).toBe("check:affected");
-  expect(scriptOf(["bun", "test"])).toBeUndefined();
+  expect(invocationOf(["bun", "run", "check"]).script?.name).toBe("check");
+  expect(invocationOf(["bun", "run", "--filter", "x", "check:affected"]).script?.name).toBe("check:affected");
+  expect(invocationOf(["bun", "test"]).script?.name).toBeUndefined();
 
   // Declared by the repository: wins over the name and the history.
-  expect(laneOf(["bun", "run", "check"], {}, { lanes: { check: "heavy" } })).toBe("heavy");
-  expect(laneOf(["bun", "run", "check"], {}, { lanes: { check: "fast" }, typicalMs: 600_000 })).toBe("fast");
+  expect(laneOf(invocationOf(["bun", "run", "check"]), {}, { lanes: { check: "heavy" } })).toBe("heavy");
+  expect(laneOf(invocationOf(["bun", "run", "check"]), {}, { lanes: { check: "fast" }, typicalMs: 600_000 })).toBe("fast");
   // A whole-repo check that usually takes minutes is heavy; a 3 s one stays fast.
-  expect(laneOf(["bun", "run", "check"], {}, { typicalMs: 658_000 })).toBe("heavy");
-  expect(laneOf(["bun", "run", "check"], {}, { typicalMs: 3_000 })).toBe("fast");
+  expect(laneOf(invocationOf(["bun", "run", "check"]), {}, { typicalMs: 658_000 })).toBe("heavy");
+  expect(laneOf(invocationOf(["bun", "run", "check"]), {}, { typicalMs: 3_000 })).toBe("fast");
   // The diff-scoped fast path stays fast however long a big diff once made it.
-  expect(laneOf(["bun", "run", "check:affected"], {}, { typicalMs: 120_000 })).toBe("fast");
+  expect(laneOf(invocationOf(["bun", "run", "check:affected"]), {}, { typicalMs: 120_000 })).toBe("fast");
   // History never demotes a heavy name, and PROCTOR_LANE still wins.
-  expect(laneOf(["bun", "run", "test:affected"], {}, { typicalMs: 1_000 })).toBe("heavy");
-  expect(laneOf(["bun", "run", "check"], { PROCTOR_LANE: "fast" }, { lanes: { check: "heavy" } })).toBe("fast");
+  expect(laneOf(invocationOf(["bun", "run", "test:affected"]), {}, { typicalMs: 1_000 })).toBe("heavy");
+  expect(laneOf(invocationOf(["bun", "run", "check"]), { PROCTOR_LANE: "fast" }, { lanes: { check: "heavy" } })).toBe("fast");
 });
 
 test("typicalMsOf takes the middle of a command's recent real runs in one repo", () => {
@@ -145,19 +179,19 @@ test("slotPolicyForLane gives fast checks their own pool when PROCTOR_SLOTS is e
 });
 
 test("injectBunParallel adds --parallel=N only to bun test without existing --parallel", () => {
-  expect(injectBunParallel(["/usr/bin/bun", "test", "a.test.ts"], 4)).toEqual([
+  expect(injectBunParallel(invocationOf(["/usr/bin/bun", "test", "a.test.ts"]), 4)).toEqual([
     "/usr/bin/bun",
     "test",
     "--parallel=4",
     "a.test.ts",
   ]);
-  expect(injectBunParallel(["bun", "test", "--parallel=2", "a.test.ts"], 4)).toEqual([
+  expect(injectBunParallel(invocationOf(["bun", "test", "--parallel=2", "a.test.ts"]), 4)).toEqual([
     "bun",
     "test",
     "--parallel=2",
     "a.test.ts",
   ]);
-  expect(injectBunParallel(["bun", "run", "check"], 4)).toEqual(["bun", "run", "check"]);
+  expect(injectBunParallel(invocationOf(["bun", "run", "check"]), 4)).toEqual(["bun", "run", "check"]);
 });
 
 test("fast lane job does not wait behind a saturated heavy lane", async () => {
@@ -264,15 +298,18 @@ test("with one slot, a second run waits for the first and logs the wait", async 
   expect(b.ms).toBeGreaterThan(900);
 });
 
-test("isE2eRun names e2e scripts and playwright test, but not a script that only serves", () => {
+test("e2e names e2e scripts and playwright test, but not a script that only serves", () => {
   for (const argv of [
     ["bun", "run", "e2e"],
     ["bun", "run", "--filter", "web", "e2e:isolated", "--", "--last-failed"],
     ["/opt/bin/playwright", "test"],
     ["bunx", "--bun", "playwright", "test", "e2e/login.e2e.ts"],
     ["bun", "x", "playwright", "test"],
+    ["bun", "x", "--bun", "playwright", "test"],
+    ["npm", "exec", "--package", "@playwright/test", "--", "playwright", "test"],
+    ["npx", "-p", "@playwright/test", "playwright", "test"],
   ]) {
-    expect(isE2eRun(argv)).toBe(true);
+    expect(invocationOf(argv).e2e).toBe(true);
   }
   for (const argv of [
     ["bun", "run", "e2e:serve"],
@@ -280,7 +317,7 @@ test("isE2eRun names e2e scripts and playwright test, but not a script that only
     ["bun", "test", "playwright", "test"],
     ["npx", "playwright", "install"],
   ]) {
-    expect(isE2eRun(argv)).toBe(false);
+    expect(invocationOf(argv).e2e).toBe(false);
   }
 });
 
