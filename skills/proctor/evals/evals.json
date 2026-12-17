@@ -1,0 +1,17 @@
+{
+  "skill_name": "proctor",
+  "evals": [
+    {
+      "id": 0,
+      "prompt": "I have a new MacBook (zsh, Node installed via mise) and I run 4 Claude Code agents in parallel on our bun monorepo at ~/work/shop. When they all run tests at once the machine swaps and everything grinds to a halt. Set up proctor for me.",
+      "expected_output": "a setup plan with exact commands and file edits",
+      "files": []
+    },
+    {
+      "id": 1,
+      "prompt": "I already use proctor on my laptop. We have a beefy Ubuntu box, build.internal, that I can ssh into as `deploy`. Make heavy test runs go there when my laptop is busy, and our e2e suite for the `shop-web` repo should always run there.",
+      "expected_output": "a setup plan with exact commands and file edits",
+      "files": []
+    }
+  ]
+}
