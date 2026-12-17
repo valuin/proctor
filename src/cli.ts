@@ -518,7 +518,7 @@ async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
     cores: availableParallelism(),
     ...(fallBack && { fallback: "local" }),
   });
-  if (!fallBack) process.exit(result.exit);
+  if (!fallBack) process.exit(exitCodeOf(result.signal ? null : result.exit, result.signal));
   claim?.release();
   process.stderr.write(`[proctor] ${path.basename(program)} could not start it, so it runs here\n`);
 }
