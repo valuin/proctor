@@ -631,7 +631,7 @@ async function runRts(
   { preHasher: sharedHasher, exitOnDone = true }: { preHasher?: FileHasher; exitOnDone?: boolean } = {},
 ): Promise<RtsResult> {
   const [
-    { discoverTestFiles },
+    { canShardTestFile, discoverTestFiles },
     {
       computeBaseContextHash,
       computeTraceVerdictKey,
@@ -642,6 +642,7 @@ async function runRts(
       loadFileTimings,
       loadLastFailed,
       makeWholeTreeKeyFactory,
+      mergeFileTraces,
       parseJunitReport,
       readFileTrace,
       readFileVerdict,
@@ -683,10 +684,11 @@ async function runRts(
   type Miss = { file: string; verdictKey?: VerdictKey | undefined; claimKey?: VerdictKey | undefined };
 
   const useSemantic = tier !== "gate" && configOf().PROCTOR_SEMANTIC_RTS;
+  const traceScope = expanded.namePattern ? `t:${expanded.namePattern}` : undefined;
 
   /** One file against the current trace and verdict cache. */
   const evalFile = async (file: string, hasher: FileHasher) => {
-    const trace = readFileTrace(casDir, repoId, file);
+    const trace = readFileTrace(casDir, repoId, file, traceScope);
     let verdictKey: VerdictKey | undefined;
     if (trace) {
       verdictKey = trace.untraceable
@@ -818,6 +820,21 @@ async function runRts(
     const { pressure, goThreads, goMemLimit } = slot;
     const rawParallel = bunParallelFor({ cores: slot.cores, activeHeavy: slot.activeHeavy, tier: pressure.tier, totalMemBytes: pressure.totalMemBytes });
     const wanted = rawParallel ?? expanded.requestedParallel;
+    const shardMinMs = configOf().PROCTOR_SHARD_MIN_MS;
+    const singleFile = batch.length === 1 ? batch[0]! : undefined;
+    const singleEstMs = singleFile ? (timings[singleFile.file] ?? 0) : 0;
+    const shardBudget = wanted ? Math.min(wanted, expanded.requestedParallel ?? wanted) : Math.max(2, Math.floor(availableParallelism() / 2));
+    const shardCount =
+      tier !== "gate" &&
+      singleFile &&
+      !expanded.runner &&
+      !expanded.namePattern &&
+      shardMinMs > 0 &&
+      singleEstMs >= shardMinMs &&
+      shardBudget >= 2 &&
+      canShardTestFile(path.join(worktree, singleFile.file))
+        ? Math.min(shardBudget, 6, Math.max(2, Math.floor(singleEstMs / 400)))
+        : 1;
     const parallel = wanted ? Math.max(1, Math.min(wanted, expanded.requestedParallel ?? wanted, batch.length)) : undefined;
     firstBefore ??= slot.before();
     tee ??= startTee({ capture: false });
@@ -827,36 +844,101 @@ async function runRts(
     const junitPath = path.join(scratchDir, "junit.xml");
     mkdirSync(traceDir, { recursive: true });
     const cwdRelOf = (file: string) => path.relative(realCwd, path.join(worktree, file)).split(path.sep).join("/");
-    // Always pass `--parallel=<N>` (even `=1`) for multi-file batches so Bun isolates
-    // each file's preload state and `require.cache` into its own worker VM.
-    const bunArgv = [
-      ...(expanded.runner?.command ?? [expanded.bunBin, "test"]),
-      ...(batch.length > 1 ? [`--parallel=${parallel ?? 1}`] : []),
-      `--preload=${preloadFile}`,
-      "--reporter=junit",
-      `--reporter-outfile=${junitPath}`,
-      ...expanded.passThroughFlags,
-      ...batch.map((item) => {
-        const rel = cwdRelOf(item.file);
-        return rel.startsWith(".") ? rel : `./${rel}`;
-      }),
-    ];
-    const command = commandFor(bunArgv, role, slot.arm);
-    last = { slot, parallel, clamped: command !== bunArgv };
+    const baseSpawnEnv = {
+      ...effectiveEnv,
+      ...jobEnv({ lane: batchLane, tier, goThreads, goMemLimit, workers: shardCount > 1 ? shardCount : parallel }),
+      PROCTOR_HOME: home,
+      PROCTOR_TRACE_DIR: traceDir,
+      PROCTOR_WORKTREE: worktree,
+      PROCTOR_PGLITE_SNAP: pgliteSnapEnabled({ totalMemBytes: pressure.totalMemBytes, tier: pressure.tier, env: effectiveEnv }) ? "on" : "off",
+    };
 
-    const { code, signal } = await spawnJob(command, {
-      slot,
-      cwd: realCwd,
-      tee,
-      env: {
-        ...effectiveEnv,
-        ...jobEnv({ lane: batchLane, tier, goThreads, goMemLimit, workers: parallel }),
-        PROCTOR_HOME: home,
-        PROCTOR_TRACE_DIR: traceDir,
-        PROCTOR_WORKTREE: worktree,
-        PROCTOR_PGLITE_SNAP: pgliteSnapEnabled({ totalMemBytes: pressure.totalMemBytes, tier: pressure.tier, env: effectiveEnv }) ? "on" : "off",
-      },
-    });
+    let code: number | null = 0;
+    let signal: NodeJS.Signals | null = null;
+    let shardedResult: { passed: boolean; tests: number; assertions: number; skipped: number; serialMs: number; trace?: import("./rts.ts").FileTrace } | undefined;
+
+    if (shardCount > 1 && singleFile) {
+      const rel = cwdRelOf(singleFile.file);
+      const argRel = rel.startsWith(".") ? rel : `./${rel}`;
+      const shardRuns = await Promise.all(
+        Array.from({ length: shardCount }, async (_, sIdx) => {
+          const sTrace = path.join(scratchDir, `traces-${sIdx}`);
+          const sJunit = path.join(scratchDir, `junit-${sIdx}.xml`);
+          mkdirSync(sTrace, { recursive: true });
+          const bunArgv = [
+            expanded.bunBin,
+            "test",
+            `--preload=${preloadFile}`,
+            "--reporter=junit",
+            `--reporter-outfile=${sJunit}`,
+            ...expanded.passThroughFlags,
+            argRel,
+          ];
+          const command = commandFor(bunArgv, role, slot.arm);
+          if (sIdx === 0) last = { slot, parallel: shardCount, clamped: command !== bunArgv };
+          const res = await spawnJob(command, {
+            slot,
+            cwd: realCwd,
+            tee,
+            env: { ...baseSpawnEnv, PROCTOR_TRACE_DIR: sTrace, PROCTOR_FILE_SHARD: `${sIdx}/${shardCount}` },
+          });
+          return { sIdx, sTrace, sJunit, ...res };
+        }),
+      );
+      let tests = 0, assertions = 0, skipped = 0, serialMs = 0, allPassed = true;
+      const shardTraces: import("./rts.ts").FileTrace[] = [];
+      const traceKey = createHash("sha256").update(singleFile.file).digest("hex").slice(0, 24);
+      for (const sr of shardRuns) {
+        if (sr.signal) signal ??= sr.signal;
+        if (sr.code !== 0 && code === 0) code = sr.code;
+        const jMap = existsSync(sr.sJunit) ? parseJunitReport(readFileSync(sr.sJunit, "utf8")) : new Map<string, JunitFileResult>();
+        const j = jMap.get(singleFile.file) ?? jMap.get(rel) ?? jMap.get(argRel);
+        if (j) {
+          tests += j.tests;
+          assertions += j.assertions;
+          skipped += j.skipped;
+          serialMs += j.ms;
+          if (!j.passed) allPassed = false;
+        }
+        if (sr.code !== 0 || sr.signal) allPassed = false;
+        const t = readJson(path.join(sr.sTrace, `${traceKey}.json`), FileTrace);
+        if (t?.file === singleFile.file) shardTraces.push(t);
+      }
+      shardedResult = {
+        passed: allPassed,
+        tests,
+        assertions,
+        skipped,
+        serialMs: Math.max(serialMs, singleEstMs),
+        trace: shardTraces.length === shardCount ? mergeFileTraces(singleFile.file, shardTraces) : undefined,
+      };
+    } else {
+      // Always pass `--parallel=<N>` (even `=1`) for multi-file batches so Bun isolates
+      // each file's preload state and `require.cache` into its own worker VM.
+      const bunArgv = [
+        ...(expanded.runner?.command ?? [expanded.bunBin, "test"]),
+        ...(batch.length > 1 ? [`--parallel=${parallel ?? 1}`] : []),
+        `--preload=${preloadFile}`,
+        "--reporter=junit",
+        `--reporter-outfile=${junitPath}`,
+        ...expanded.passThroughFlags,
+        ...batch.map((item) => {
+          const rel = cwdRelOf(item.file);
+          return rel.startsWith(".") ? rel : `./${rel}`;
+        }),
+      ];
+      const command = commandFor(bunArgv, role, slot.arm);
+      last = { slot, parallel, clamped: command !== bunArgv };
+
+      const spawned = await spawnJob(command, {
+        slot,
+        cwd: realCwd,
+        tee,
+        env: baseSpawnEnv,
+      });
+      code = spawned.code;
+      signal = spawned.signal;
+    }
     slot.release();
 
     const ms = Date.now() - slot.started.getTime();
@@ -865,7 +947,7 @@ async function runRts(
     if (signal) finalSignal = signal;
     if (code !== 0 && finalExit === 0) finalExit = code;
 
-    const junitMap = existsSync(junitPath) ? parseJunitReport(readFileSync(junitPath, "utf8")) : new Map<string, JunitFileResult>();
+    const junitMap = !shardedResult && existsSync(junitPath) ? parseJunitReport(readFileSync(junitPath, "utf8")) : new Map<string, JunitFileResult>();
     const postHasher = new FileHasherCtor(worktree);
     const postWholeTreeKeyFor = makeWholeTreeKeyFactory({ inv, cwd: realCwd, place, tier, env: effectiveEnv });
     const timingUpdates: Record<string, number> = {};
@@ -873,7 +955,7 @@ async function runRts(
     for (const item of batch) {
       const cwdRel = cwdRelOf(item.file);
       const j = junitMap.get(item.file) ?? junitMap.get(cwdRel) ?? junitMap.get(`./${cwdRel}`);
-      const filePassed = Boolean(j ? j.passed : code === 0 && junitMap.size === 0);
+      const filePassed = shardedResult ? shardedResult.passed : Boolean(j ? j.passed : code === 0 && junitMap.size === 0);
 
       const verifiedHit = verifySet.get(item.file);
       if (verifiedHit && code !== null) {
@@ -888,11 +970,12 @@ async function runRts(
         continue;
       }
       passedFiles.push(item.file);
-      if (j) timingUpdates[item.file] = j.ms;
+      if (shardedResult) timingUpdates[item.file] = shardedResult.serialMs;
+      else if (j) timingUpdates[item.file] = j.ms;
 
       const traceKey = createHash("sha256").update(item.file).digest("hex").slice(0, 24);
       const emittedPath = path.join(traceDir, `${traceKey}.json`);
-      const trace = casMode === "off" ? undefined : readJson(emittedPath, FileTrace);
+      const trace = casMode === "off" ? undefined : shardedResult ? shardedResult.trace : readJson(emittedPath, FileTrace);
       if (trace?.file !== item.file) continue;
       try {
         let finalKey: VerdictKey | undefined;
@@ -906,15 +989,15 @@ async function runRts(
           totals.changed++;
           continue;
         }
-        writeFileTrace(casDir, repoId, trace);
+        writeFileTrace(casDir, repoId, trace, traceScope);
         writeFileVerdict(casDir, finalKey, {
           file: item.file,
           repo: place.repo,
           exit: 0,
-          ms: j?.ms ?? ms,
-          tests: j?.tests ?? 0,
-          assertions: j?.assertions ?? 0,
-          skipped: j?.skipped ?? 0,
+          ms: shardedResult ? shardedResult.serialMs : j?.ms ?? ms,
+          tests: shardedResult ? shardedResult.tests : j?.tests ?? 0,
+          assertions: shardedResult ? shardedResult.assertions : j?.assertions ?? 0,
+          skipped: shardedResult ? shardedResult.skipped : j?.skipped ?? 0,
         });
         totals.stored++;
       } catch {
@@ -1240,15 +1323,60 @@ async function runVitest(
   });
   const command = commandFor(vitestArgv, role, arm);
   const before = slot.before();
-  const tee = teeFor(Boolean(casKey) || inv.e2e);
-  const { code, signal } = await spawnJob(command, {
-    slot,
-    cwd: realCwd,
-    tee,
-    env: { ...env, ...jobEnv({ lane, tier, goThreads, goMemLimit, workers: maxWorkers }) },
-  });
+  let code: number | null = null;
+  let signal: NodeJS.Signals | null = null;
+  let output: { stdout: Buffer; stderr: Buffer; overflowed: boolean } | undefined;
+  let tee: Tee | undefined;
+  let usedDaemon = false;
+
+  const canUseDaemon =
+    tier !== "gate" &&
+    configOf().PROCTOR_VITEST_DAEMON &&
+    expanded.runtime === "node" &&
+    vitestVer.major >= 3 &&
+    Boolean(selection.snapshot) &&
+    expanded.passThroughFlags.every((f) => f === "--passWithNoTests" || f.startsWith("--maxWorkers=") || f.startsWith("--max-workers="));
+
+  if (canUseDaemon && selection.snapshot) {
+    const { runViaVitestDaemon } = await import("./vitest-daemon.ts");
+    const daemonRes = await runViaVitestDaemon({
+      home,
+      cliFile,
+      worktree,
+      cwd: realCwd,
+      configHash: selection.snapshot.configHash,
+      maxWorkers,
+      req: {
+        mode: selection.mode === "related" ? "related" : expanded.positionals.length > 0 ? "files" : "full",
+        changedFiles: selection.changedFiles?.map((rel) => path.join(worktree, rel)),
+        dirtyFiles: Object.keys(selection.snapshot.dirtyFiles).map((rel) => path.join(worktree, rel)),
+        files: expanded.positionals.length > 0 ? expanded.positionals : undefined,
+        passWithNoTests: expanded.passThroughFlags.includes("--passWithNoTests") || selection.mode === "related",
+      },
+      env: { ...env, ...jobEnv({ lane, tier, goThreads, goMemLimit, workers: maxWorkers }) },
+    });
+    if (daemonRes) {
+      usedDaemon = true;
+      code = daemonRes.exit;
+      if (daemonRes.stdout) process.stdout.write(daemonRes.stdout);
+      if (daemonRes.stderr) process.stderr.write(daemonRes.stderr);
+      output = { stdout: Buffer.from(daemonRes.stdout), stderr: Buffer.from(daemonRes.stderr), overflowed: false };
+    }
+  }
+
+  if (!usedDaemon) {
+    tee = teeFor(Boolean(casKey) || inv.e2e);
+    const spawned = await spawnJob(command, {
+      slot,
+      cwd: realCwd,
+      tee,
+      env: { ...env, ...jobEnv({ lane, tier, goThreads, goMemLimit, workers: maxWorkers }) },
+    });
+    code = spawned.code;
+    signal = spawned.signal;
+    output = tee?.end();
+  }
   slot.release();
-  const output = tee?.end();
   const ms = Date.now() - slot.started.getTime();
 
   // The passing baseline is saved only for full or related suites, and only if the tree held still.
@@ -1498,9 +1626,14 @@ async function warmCmd(argv: string[]) {
     return;
   }
   if (sub === "stop") {
-    const results = await stopWarm(home, { name: argv.slice(1).find((a) => !a.startsWith("-")), force: argv.includes("--force") });
-    if (!results.length) return console.log("No warm services.");
+    const [{ stopVitestDaemons }, results] = await Promise.all([
+      import("./vitest-daemon.ts"),
+      stopWarm(home, { name: argv.slice(1).find((a) => !a.startsWith("-")), force: argv.includes("--force") }),
+    ]);
+    const stoppedDaemons = stopVitestDaemons(home);
+    if (!results.length && stoppedDaemons === 0) return console.log("No warm services.");
     for (const r of results) console.log(`${r.repo}/${r.name}: ${r.outcome}${r.detail ? ` (${r.detail})` : ""}`);
+    if (stoppedDaemons > 0) console.log(`vitest-daemon: stopped ${stoppedDaemons}`);
     return;
   }
   if (sub === "reap") return reapWarm(home);
@@ -1551,6 +1684,7 @@ else if (command === "report") report(rest);
 else if (command === "sweep") await sweepCmd(rest);
 else if (command === "cas") casCmd(rest);
 else if (command === "warm") await warmCmd(rest);
+else if (command === "vitest-daemon") await (await import("./vitest-daemon.ts")).runVitestDaemonServer(rest);
 else if (command === "last-fail") lastFailCmd();
 else {
   console.error(

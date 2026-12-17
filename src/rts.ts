@@ -215,16 +215,46 @@ export function computeTraceVerdictKey({ baseContextHash, trace, hasher, semanti
   return verdictKeyOf(h);
 }
 
-const tracePath = (casDir: string, repoId: string, relFile: string) => path.join(casDir, "rts-traces", shortHash(repoId), `${shortHash(relFile)}.json`);
+const tracePath = (casDir: string, repoId: string, relFile: string, scope?: string) =>
+  path.join(casDir, "rts-traces", shortHash(repoId), `${shortHash(scope ? `${scope}\0${relFile}` : relFile)}.json`);
 const verdictPath = (casDir: string, verdictKey: VerdictKey) => path.join(casDir, "rts-verdicts", `${verdictKey}.json`);
 export const fileClaimFile = (casDir: string, verdictKey: VerdictKey): string => path.join(casDir, "rts-claims", `${verdictKey}.running`);
 
-export function readFileTrace(casDir: string, repoId: string, relFile: string): FileTrace | undefined {
-  const trace = readJson(tracePath(casDir, repoId, relFile), FileTrace);
+export function readFileTrace(casDir: string, repoId: string, relFile: string, scope?: string): FileTrace | undefined {
+  const trace = readJson(tracePath(casDir, repoId, relFile, scope), FileTrace);
   return trace?.file === relFile ? trace : undefined;
 }
-export function writeFileTrace(casDir: string, repoId: string, trace: FileTrace): boolean {
-  try { writeAtomic(tracePath(casDir, repoId, trace.file), JSON.stringify(trace)); return true; } catch { return false; }
+export function writeFileTrace(casDir: string, repoId: string, trace: FileTrace, scope?: string): boolean {
+  try { writeAtomic(tracePath(casDir, repoId, trace.file, scope), JSON.stringify(trace)); return true; } catch { return false; }
+}
+
+/** Merges traces collected across concurrent intra-file shards into one sound file trace. */
+export function mergeFileTraces(file: string, traces: FileTrace[]): FileTrace {
+  const files = new Set<string>();
+  const fsFiles = new Set<string>();
+  const missing = new Set<string>();
+  const absent = new Set<string>();
+  const dirs = new Set<string>();
+  let untraceable: string | null = null;
+  for (const t of traces) {
+    if (t.untraceable && !untraceable) untraceable = t.untraceable;
+    for (const f of t.files) files.add(f);
+    for (const f of t.fsFiles ?? []) fsFiles.add(f);
+    for (const m of t.missing) missing.add(m);
+    for (const a of t.absent) absent.add(a);
+    for (const d of t.dirs) dirs.add(d);
+  }
+  for (const f of files) missing.delete(f);
+  return {
+    v: 1,
+    file,
+    files: [...files].sort(),
+    fsFiles: [...fsFiles].sort(),
+    missing: [...missing].sort(),
+    absent: [...absent].sort(),
+    dirs: [...dirs].sort(),
+    untraceable,
+  };
 }
 export const readFileVerdict = (casDir: string, verdictKey: VerdictKey): FileVerdict | undefined => readJson(verdictPath(casDir, verdictKey), FileVerdict);
 export function writeFileVerdict(casDir: string, verdictKey: VerdictKey, verdict: Omit<FileVerdict, "v" | "key" | "at"> & { at?: string }): boolean {
