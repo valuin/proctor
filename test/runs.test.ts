@@ -103,12 +103,14 @@ test.each([
 });
 
 test("Windows paths route, cache and expand like their POSIX names", () => {
-  const routed = (argv: string[]) => routes(invocationOf(argv));
+  const routed = (argv: string[]) => routes(invocationOf(argv, "win32"));
   expect(routed(["C:\\x\\bun.exe", "test"])).toBe(true);
   expect(routed(["C:\\x\\bunx.cmd", "playwright", "test"])).toBe(true);
   expect(routed(["C:\\x\\bunx.cmd", "playwright", "install"])).toBe(false);
   expect(routed(["C:\\x\\npx.cmd", "--yes", "knip"])).toBe(true);
   expect(routed(["C:\\x\\bun.exe", "run", "test:pg:up"])).toBe(false);
+  expect(routed(["C:\\x\\npx.cmd", "TSC.cmd"])).toBe(true);
+  expect(routes(invocationOf(["npx", "TSC.cmd"], "darwin"))).toBe(false);
   expect(invocationOf(["C:\\x\\npx.cmd", "playwright", "test"]).e2e).toBe(true);
   expect(injectBunParallel(invocationOf(["C:\\x\\bun.exe", "test"]), 4)).toEqual(["C:\\x\\bun.exe", "test", "--parallel=4"]);
 });
@@ -303,6 +305,7 @@ test("e2e names e2e scripts and playwright test, but not a script that only serv
     ["/opt/bin/playwright", "test"],
     ["bunx", "--bun", "playwright", "test", "e2e/login.e2e.ts"],
     ["bun", "x", "playwright", "test"],
+    ["bun", "x", "--bun", "playwright", "test"],
   ]) {
     expect(invocationOf(argv).e2e).toBe(true);
   }

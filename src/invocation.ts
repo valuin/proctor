@@ -3,6 +3,9 @@
 // reads the fields. The tables below are the only list of the tools and scripts proctor
 // knows by name, and the `bun` shim routes exactly what `routes` says (test/shim.test.ts
 // runs the shim against them).
+//
+// Lanes go by `tool`, the same name on every OS (`tsc.cmd` is `tsc`). Routing and the pass
+// cache go by `exe`, the file the OS runs: only Windows ignores case and extension.
 import path from "node:path";
 
 import type { Lane } from "./config.ts";
@@ -12,16 +15,18 @@ export type Invocation = {
   argv: string[];
   /** `argv[0]`'s name: its last path segment, lowercased, without `.exe`, `.cmd`, `.bat` or `.ps1`. */
   tool: string;
+  /** The file `argv[0]` names, as the OS tells files apart: `tool` on Windows, the exact file name elsewhere. */
+  exe: string;
   /** `argv[1]`, or "". */
   sub: string;
   /** The package script `bun|npm|pnpm|yarn [--filter x] run [--filter x] <script>` runs, and its index in `argv`. */
   script: { name: string; at: number } | undefined;
   /**
-   * The tool the command starts and its index in `argv`: `argv[0]` itself, the first word after
-   * `bunx`/`npx` flags, the word after `bun|npm|pnpm|yarn x|exec`, or `yarn <tool>`. Undefined for
-   * a package manager's own commands.
+   * The tool the command starts, as `tool` and `exe` name it, and its index in `argv`: `argv[0]`
+   * itself, the first word after the flags of `bunx`, `npx` or `bun|npm|pnpm|yarn x|exec`, or
+   * `yarn <tool>`. Undefined for a package manager's own commands.
    */
-  launches: { tool: string; at: number } | undefined;
+  launches: { tool: string; exe: string; at: number } | undefined;
   /** The lane the command's name implies, before `PROCTOR_LANE`, the repository's lanes and run history. */
   namedLane: Lane;
   /** An end-to-end suite: an `e2e` or `e2e:*` script (not `*:serve`, which only starts servers), or `playwright test`. */
@@ -86,15 +91,15 @@ const ENDLESS_FLAGS = new Set(["--watch", "--watchAll", "--hot", "--ui"]);
 const PACKAGE_MANAGERS = new Set(["bun", "npm", "pnpm", "yarn"]);
 const LAUNCHERS = new Set(["bunx", "npx"]);
 
-export function invocationOf(argv: string[]): Invocation {
+export function invocationOf(argv: string[], platform: NodeJS.Platform = process.platform): Invocation {
   const tool = toolName(argv[0] ?? "");
   const sub = argv[1] ?? "";
   const script = PACKAGE_MANAGERS.has(tool) ? scriptOf(argv) : undefined;
-  const launches = launchesOf(tool, argv);
+  const launches = launchesOf(tool, argv, platform);
   const e2e = script
     ? inFamily(script.name, "e2e") && !script.name.endsWith(":serve")
     : launches?.tool === "playwright" && argv[launches.at + 1] === "test";
-  return { argv, tool, sub, script, launches, namedLane: namedLaneOf(tool, sub, script, launches), e2e };
+  return { argv, tool, exe: exeName(argv[0] ?? "", platform), sub, script, launches, namedLane: namedLaneOf(tool, sub, script, launches), e2e };
 }
 
 /**
@@ -104,10 +109,11 @@ export function invocationOf(argv: string[]): Invocation {
  */
 export function routes(inv: Invocation): boolean {
   if (inv.argv.slice(1).some((word) => ENDLESS_FLAGS.has(word))) return false;
-  if (LAUNCHERS.has(inv.tool)) return verifies(inv.argv, inv.launches);
-  if (inv.tool !== "bun") return false;
+  if (LAUNCHERS.has(inv.exe)) return verifies(inv.argv, inv.launches);
+  if (inv.exe !== "bun") return false;
   if (inv.sub === "test") return true;
-  if (inv.sub === "x" || inv.sub === "exec") return verifies(inv.argv, inv.launches);
+  // The shim reads only the word right after `x`: `bun x --bun tsc` goes straight to bun.
+  if (inv.sub === "x" || inv.sub === "exec") return inv.launches?.at === 2 && verifies(inv.argv, inv.launches);
   if (!inv.script) return false;
   const { name } = inv.script;
   return Boolean(scriptRule(name)?.routed) && !SERVICE_SUFFIXES.some((suffix) => name.endsWith(suffix));
@@ -119,6 +125,9 @@ export const toolName = (word: string): string =>
     .basename(word)
     .toLowerCase()
     .replace(/\.(exe|cmd|bat|ps1)$/, "");
+
+/** A command word as the OS tells files apart: case and extension don't matter on Windows, and do elsewhere. */
+const exeName = (word: string, platform: NodeJS.Platform): string => (platform === "win32" ? toolName(word) : path.posix.basename(word));
 
 export const isPackageManager = (tool: string): boolean => PACKAGE_MANAGERS.has(tool);
 
@@ -147,20 +156,19 @@ function scriptOf(argv: string[]): Invocation["script"] {
   return undefined;
 }
 
-function launchesOf(tool: string, argv: string[]): Invocation["launches"] {
+function launchesOf(tool: string, argv: string[], platform: NodeJS.Platform): Invocation["launches"] {
   const sub = argv[1] ?? "";
   let at = 0;
-  if (LAUNCHERS.has(tool)) {
-    // Flags come before the tool: `npx --yes tsc`, `bunx --bun vitest run`.
-    at = 1;
-    while (at < argv.length && (argv[at] ?? "").startsWith("-")) at++;
-  } else if (PACKAGE_MANAGERS.has(tool)) {
+  if (LAUNCHERS.has(tool)) at = 1;
+  else if (PACKAGE_MANAGERS.has(tool)) {
     if (sub === "x" || sub === "exec") at = 2;
     else if (tool === "yarn" && sub !== "" && !sub.startsWith("-") && sub !== "run" && sub !== "test") at = 1;
     else return undefined;
   }
+  // Flags come before the tool: `npx --yes tsc`, `bun x --bun vitest run`.
+  if (at > 0) while (at < argv.length && (argv[at] ?? "").startsWith("-")) at++;
   const word = argv[at];
-  return word ? { tool: toolName(word), at } : undefined;
+  return word ? { tool: toolName(word), exe: exeName(word, platform), at } : undefined;
 }
 
 function namedLaneOf(tool: string, sub: string, script: Invocation["script"], launches: Invocation["launches"]): Lane {
@@ -173,7 +181,7 @@ function namedLaneOf(tool: string, sub: string, script: Invocation["script"], la
 /** Whether `launches` is a tool the shim routes, given the word after it. */
 function verifies(argv: string[], launches: Invocation["launches"]): boolean {
   if (!launches) return false;
-  const rule = TOOLS.get(launches.tool);
+  const rule = TOOLS.get(launches.exe);
   return rule !== undefined && (rule.routedWith === undefined || argv[launches.at + 1] === rule.routedWith);
 }
 

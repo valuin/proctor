@@ -275,7 +275,9 @@ async function run(raw: string[]) {
   const expandedPw = place?.worktree ? expandPlaywrightCommand({ inv, cwd }) : undefined;
   let e2eRtsSelectedSpecs: string[] | undefined;
   let followUpArgv: string[] | undefined;
-  let hybridBase = inv;
+  // The whole command with proctor's flags, before fail-first splits it into two phases. Only a
+  // local run has a second phase, so a hybrid or remote run gets this one.
+  let unsplit = inv;
   if (expandedPw && place?.worktree) {
     const cfg = configOf();
     if (
@@ -334,9 +336,9 @@ async function run(raw: string[]) {
       worktree: place.worktree,
     });
     const base = inv;
-    hybridBase = invocationOf(appendPlaywrightArgs(base, [...failFast.extraArgs, ...(e2eRtsSelectedSpecs ?? [])]));
+    unsplit = invocationOf(appendPlaywrightArgs(base, [...failFast.extraArgs, ...(e2eRtsSelectedSpecs ?? [])]));
     if (e2eRtsSelectedSpecs) {
-      inv = hybridBase;
+      inv = unsplit;
     } else if (failFast.prioritized.length > 0 && failFast.remainingSpecs.length > 0) {
       // Playwright sorts positional file filters alphabetically, so run previously failing specs
       // in Phase 1 and the remaining specs in Phase 2 (zero coverage dropped when Phase 1 passes).
@@ -384,7 +386,7 @@ async function run(raw: string[]) {
     !expandedPw.isInteractiveOrList &&
     hybridEnabled({ asked: opts.hybrid, repo: place.repo })
   ) {
-    await runOnHybrid({ ...job, inv: hybridBase, place });
+    await runOnHybrid({ ...job, inv: unsplit, place });
   }
   if (opts.hybrid) {
     console.error(
@@ -412,7 +414,7 @@ async function run(raw: string[]) {
       },
       idle: () => remoteIsIdle(configOf().PROCTOR_REMOTE_IDLE),
     });
-    if (reason) await runOnRemote({ ...job, place }, reason);
+    if (reason) await runOnRemote({ ...job, inv: unsplit, place }, reason);
   }
   // An explicit --remote never falls back to running here.
   if (opts.remote) {
@@ -478,7 +480,7 @@ async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
   if (job.eligible && !remote && !quiet()) {
     process.stderr.write(`[proctor-cas] ${path.basename(program)} --runtime gave no answer, so this run is not cached\n`);
   }
-  const rekey = () => computeCasKey({ argv: job.inv.argv, cwd: job.cwd, place, tier, remote });
+  const rekey = () => computeCasKey({ inv: job.inv, cwd: job.cwd, place, tier, remote });
   const casKey = remote ? await rekey() : undefined;
   const claim = casKey ? await replayOrClaim({ casKey, casMode, casDir }) : undefined;
   if (claim?.replay) exitReplayed({ ...head, cas: claim.replay.joined ? "joined" : "hit", casKey }, claim.replay);
@@ -584,7 +586,7 @@ function exitReplayed(head: Record<string, unknown>, { waitMs, savedMs }: { wait
  */
 async function runWhole(job: Job) {
   const { inv, cwd, place, role, lane, tier, casMode, casDir } = job;
-  const rekey = () => computeCasKey({ argv: inv.argv, cwd, place, tier });
+  const rekey = () => computeCasKey({ inv, cwd, place, tier });
   const casKey = job.eligible ? await rekey() : undefined;
   const claim = casKey ? await replayOrClaim({ casKey, casMode, casDir }) : undefined;
   if (claim?.replay) exitReplayed({ ...headOf(job), cas: claim.replay.joined ? "joined" : "hit", casKey }, claim.replay);
@@ -703,7 +705,7 @@ async function runRts(
     env: effectiveEnv,
     hasher: preHasher,
   });
-  const wholeTreeKeyFor = makeWholeTreeKeyFactory({ argv: inv.argv, cwd: realCwd, place, tier, env: effectiveEnv });
+  const wholeTreeKeyFor = makeWholeTreeKeyFactory({ inv, cwd: realCwd, place, tier, env: effectiveEnv });
   const timings = { ...readRepoTimings(realCwd, expanded.timingsPath), ...loadFileTimings(home, repoId) };
 
   type Hit = { file: string; verdictKey: VerdictKey; verdict: FileVerdict };
@@ -878,7 +880,7 @@ async function runRts(
 
     const junitMap = existsSync(junitPath) ? parseJunitReport(readFileSync(junitPath, "utf8")) : new Map<string, JunitFileResult>();
     const postHasher = new FileHasher(worktree);
-    const postWholeTreeKeyFor = makeWholeTreeKeyFactory({ argv: inv.argv, cwd: realCwd, place, tier, env: effectiveEnv });
+    const postWholeTreeKeyFor = makeWholeTreeKeyFactory({ inv, cwd: realCwd, place, tier, env: effectiveEnv });
     const timingUpdates: Record<string, number> = {};
 
     for (const item of batch) {
@@ -1167,7 +1169,7 @@ async function runVitest(
     computeVitestPackageKey({ worktree, cwd: realCwd, repo: place.repo, expanded, env, vitestVersion: vitestVer.raw, workspaceCtx: ctx });
   const pkgKey = job.eligible ? await pkgKeyOf(workspaceCtx) : undefined;
   const casDir = pkgKey ? path.join(job.casDir, "vitest-pkg") : job.casDir;
-  const rekey = pkgKey ? () => pkgKeyOf(undefined) : () => computeCasKey({ argv: inv.argv, cwd: realCwd, place, tier, env });
+  const rekey = pkgKey ? () => pkgKeyOf(undefined) : () => computeCasKey({ inv, cwd: realCwd, place, tier, env });
   const casKey = job.eligible ? (pkgKey ?? (await rekey())) : undefined;
   const claim = casKey ? await replayOrClaim({ casKey, casMode, casDir }) : undefined;
   if (claim?.replay) {
@@ -1288,7 +1290,7 @@ async function runVitest(
  */
 async function runWorkspaceVitest(job: WorktreeJob, targets: WorkspaceVitestTarget[]) {
   const { inv, cwd, place, lane, tier, casMode, casDir } = job;
-  const rekey = () => computeCasKey({ argv: inv.argv, cwd, place, tier });
+  const rekey = () => computeCasKey({ inv, cwd, place, tier });
   const casKey = job.eligible ? await rekey() : undefined;
   const claim = casKey ? await replayOrClaim({ casKey, casMode, casDir }) : undefined;
   const n = targets.length;

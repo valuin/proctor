@@ -21,7 +21,7 @@ import { promisify } from "node:util";
 import * as v from "valibot";
 
 import { type CasMode, configOf, GateTier } from "./config.ts";
-import { inFamily, type Invocation, invocationOf, isPackageManager } from "./invocation.ts";
+import { inFamily, type Invocation, isPackageManager } from "./invocation.ts";
 import { decode, writeAtomic } from "./store.ts";
 import type { GitPlace } from "./runs.ts";
 
@@ -104,7 +104,8 @@ function isEligiblePackageScript(scriptArg: string, mode: CasMode): boolean {
 export function casEligible(inv: Invocation, env: NodeJS.ProcessEnv = process.env): boolean {
   const mode = configOf(env).PROCTOR_CAS;
   if (mode === "off") return false;
-  const { argv, tool, sub, script, launches } = inv;
+  // The cache goes by the file the OS runs: on macOS and Linux `TSC` and `tsc.exe` are not `tsc`.
+  const { argv, exe, sub, script, launches } = inv;
   if (argv.some((a) => a === "--watch" || a === "--hot" || a === "--help" || a === "-h" || a === "--version")) {
     return false;
   }
@@ -112,39 +113,39 @@ export function casEligible(inv: Invocation, env: NodeJS.ProcessEnv = process.en
   // Hard invariant: merge gate / e2e runs are never short-circuited unless explicitly forced.
   if (tier === "gate" && mode !== "force") return false;
 
-  if (!CAS_ELIGIBLE_BINS.has(tool)) return false;
-  if (tool === "vitest") return isVitestRunEligible(argv.slice(1));
-  if (tool === "npx" || tool === "bunx") {
+  if (!CAS_ELIGIBLE_BINS.has(exe)) return false;
+  if (exe === "vitest") return isVitestRunEligible(argv.slice(1));
+  if (exe === "npx" || exe === "bunx") {
     if (!launches) return false;
     const args = argv.slice(launches.at + 1);
-    if (launches.tool === "vitest") return isVitestRunEligible(args);
-    if (mayEmit(launches.tool, args)) return false;
-    return CAS_ELIGIBLE_BINS.has(launches.tool) && launches.tool !== "npx" && launches.tool !== "bunx";
+    if (launches.exe === "vitest") return isVitestRunEligible(args);
+    if (mayEmit(launches.exe, args)) return false;
+    return CAS_ELIGIBLE_BINS.has(launches.exe) && launches.exe !== "npx" && launches.exe !== "bunx";
   }
-  if (isPackageManager(tool)) {
+  if (isPackageManager(exe)) {
     if (sub === "test") return true;
-    if (launches?.tool === "vitest") return isVitestRunEligible(argv.slice(launches.at + 1));
+    if (launches?.exe === "vitest") return isVitestRunEligible(argv.slice(launches.at + 1));
     return script !== undefined && isEligiblePackageScript(script.name, mode);
   }
-  return !mayEmit(tool, argv.slice(1));
+  return !mayEmit(exe, argv.slice(1));
 }
 
-async function runtimeVersion({ argv, tool }: Invocation): Promise<string> {
-  const cached = versionCache.get(tool);
+async function runtimeVersion({ argv, exe }: Invocation): Promise<string> {
+  const cached = versionCache.get(exe);
   if (cached !== undefined) return cached;
   let ver = "";
   try {
-    if (tool === "node") ver = process.version;
+    if (exe === "node") ver = process.version;
     else ver = (await execFileAsync(argv[0] ?? "", ["--version"], { encoding: "utf8", timeout: 1_500 })).stdout.trim().split("\n")[0] ?? "";
   } catch {
     ver = "unknown";
   }
-  versionCache.set(tool, ver);
+  versionCache.set(exe, ver);
   return ver;
 }
 
-function normalizeCommandForKey({ argv, tool }: Invocation): string[] {
-  const out = [tool];
+function normalizeCommandForKey({ argv, exe }: Invocation): string[] {
+  const out = [exe];
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i] ?? "";
     // Worker concurrency does not change deterministic test semantics.
@@ -305,14 +306,14 @@ async function headCommit(worktree: string): Promise<string> {
 }
 
 export async function computeCasKey({
-  argv,
+  inv,
   cwd,
   place,
   tier = "inner",
   env = process.env,
   remote,
 }: {
-  argv: string[];
+  inv: Invocation;
   cwd: string;
   place: GitPlace | undefined;
   tier?: GateTier;
@@ -322,8 +323,6 @@ export async function computeCasKey({
   remote?: string;
 }): Promise<VerdictKey | undefined> {
   if (!place?.worktree) return undefined;
-  // rts.ts hands over the words, so they are read here, once.
-  const inv = invocationOf(argv);
   // Real paths, so a cwd reached through a symlink (macOS /var -> /private/var)
   // gives the same relative cwd as git's own toplevel.
   const worktree = realpathSync(place.worktree);

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { invocationOf } from "../src/invocation.ts";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -155,6 +155,31 @@ describe("Playwright expansion, fail-first, and --max-failures", () => {
     });
     expect(gate.status).toBe(0);
     expect(gate.stdout).not.toContain("--max-failures");
+  });
+
+  test("a remote run after a failure gets every spec, since only a local run has a second phase", () => {
+    const pathWithFake = `${path.join(repo, "bin")}:${process.env.PATH ?? ""}`;
+    const first = spawnSync("node", [cli, "run", "--", "playwright", "test"], {
+      cwd: repo,
+      encoding: "utf8",
+      env: { ...envFor(), PATH: pathWithFake, FAKE_PW_FAIL: "1" },
+    });
+    expect(first.status).toBe(1);
+
+    const record = path.join(home, "record.json");
+    const program = path.join(home, "fake-remote");
+    writeFileSync(program, `#!/bin/sh\nnode -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify(process.argv.slice(2)))' "${record}" "$@"\n`);
+    chmodSync(program, 0o755);
+    for (const argv of [["playwright", "test"], ["npx", "--yes", "playwright", "test"]]) {
+      const remote = spawnSync("node", [cli, "run", "--", ...argv], {
+        cwd: repo,
+        encoding: "utf8",
+        env: { ...envFor({ PROCTOR_REMOTE: program, PROCTOR_REMOTE_FORCE: "1" }), PATH: pathWithFake },
+      });
+      expect(remote.status).toBe(0);
+      const args: string[] = JSON.parse(readFileSync(record, "utf8"));
+      expect(args.slice(args.indexOf("--") + 1)).toEqual([...argv, "--max-failures=2"]);
+    }
   });
 });
 

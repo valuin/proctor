@@ -81,15 +81,26 @@ test("casEligible never caches a command that leaves files behind", () => {
   expect(casEligible(invocationOf(["bun", "run", "knip"]), {})).toBe(true);
   expect(casEligible(invocationOf(["bunx", "knip"]), {})).toBe(true);
   expect(casEligible(invocationOf(["bunx", "playwright", "test"]), {})).toBe(false);
-  // Windows names: the extension and case don't change what is cached.
-  expect(casEligible(invocationOf(["C:\\x\\TSC.cmd", "--noEmit"]), {})).toBe(true);
-  expect(casEligible(invocationOf(["C:\\x\\tsc.cmd"]), {})).toBe(false);
-  expect(casEligible(invocationOf(["C:\\x\\bun.exe", "run", "check"]), {})).toBe(true);
-  expect(tierOf(invocationOf(["C:\\x\\playwright.cmd", "test"]), {})).toBe("gate");
+  // On Windows the extension and case don't change what is cached.
+  expect(casEligible(invocationOf(["C:\\x\\TSC.cmd", "--noEmit"], "win32"), {})).toBe(true);
+  expect(casEligible(invocationOf(["C:\\x\\tsc.cmd"], "win32"), {})).toBe(false);
+  expect(casEligible(invocationOf(["C:\\x\\bun.exe", "run", "check"], "win32"), {})).toBe(true);
+  expect(casEligible(invocationOf(["npx.cmd", "--yes", "Tsgo.exe", "--noEmit"], "win32"), {})).toBe(true);
+  expect(tierOf(invocationOf(["C:\\x\\playwright.cmd", "test"], "win32"), {})).toBe("gate");
+  // Elsewhere they name other files, which proctor doesn't know.
+  expect(casEligible(invocationOf(["/x/TSC", "--noEmit"], "linux"), {})).toBe(false);
+  expect(casEligible(invocationOf(["/x/bun.exe", "run", "check"], "darwin"), {})).toBe(false);
+  expect(casEligible(invocationOf(["npx", "--yes", "tsgo.exe", "--noEmit"], "linux"), {})).toBe(false);
 });
 
 const keyIn = async (cwd: string, argv = ["bun", "test", "test/math.test.ts"], env: NodeJS.ProcessEnv = process.env) =>
-  computeCasKey({ argv, cwd, place: gitPlace(cwd), tier: "inner", env });
+  computeCasKey({ inv: invocationOf(argv), cwd, place: gitPlace(cwd), tier: "inner", env });
+
+test.skipIf(process.platform === "win32")("computeCasKey keeps executables apart that differ only in case or extension", async () => {
+  const keys = await Promise.all([["bun", "run", "check"], ["BUN", "run", "check"], ["bun.exe", "run", "check"]].map((argv) => keyIn(repo, argv)));
+  expect(keys.every(Boolean)).toBe(true);
+  expect(new Set(keys).size).toBe(3);
+});
 
 test("computeCasKey is identical across worktrees and invariant to --parallel=N", async () => {
   // tmpdir() is under the /var symlink on macOS, while git reports /private/var.

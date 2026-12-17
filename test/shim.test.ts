@@ -133,6 +133,20 @@ test("the shim routes exactly what the rule table says, for every tool and scrip
     chmodSync(path.join(root, "bin", "node"), 0o755);
     const env = { PROCTOR_JOB: "", PATH: `${path.join(root, "shims")}:${path.join(root, "bin")}:${tools}:/usr/bin:/bin` };
 
+    // Names from both sides, so an entry dropped from either one is still tried: every word
+    // the shim's `case` patterns name, and every tool and script in the table.
+    const patterns = readFileSync(path.join(shims, "bun"), "utf8")
+      .split("\n")
+      .flatMap((line) => /^\s*([^()#"]+)\)/.exec(line)?.[1]?.split("|").map((word) => word.trim()) ?? []);
+    const names = new Set([
+      ...patterns.filter((word) => /^[a-z][\w-]*$/.test(word)),
+      ...patterns.filter((word) => /^[a-z][\w-]*:\*$/.test(word)).map((word) => word.slice(0, -2)),
+      ...TOOLS.keys(),
+      ...SCRIPTS.keys(),
+    ]);
+    const suffixes = new Set([...patterns.filter((word) => /^\*:\w+$/.test(word)).map((word) => word.slice(1)), ...SERVICE_SUFFIXES]);
+    expect(names.has("knip") && names.has("playwright") && suffixes.has(":up")).toBe(true);
+
     const cases: [string, string[]][] = [
       ["bun", ["test"]],
       ["bun", ["test", "--watch"]],
@@ -141,15 +155,22 @@ test("the shim routes exactly what the rule table says, for every tool and scrip
       ["bun", ["run", "dev"]],
       ["bunx", ["cowsay"]],
       ["npx", ["--yes", "create-thing"]],
+      // The shim matches the exact file name after its last `/`.
+      ["npx", ["TSC.cmd"]],
+      ["npx", ["tsc.exe"]],
+      ["bunx", ["Vitest", "run"]],
+      ["bunx", ["/abs/node_modules/.bin/vitest", "run"]],
+      ["bun", ["x", "./node_modules/.bin/tsc"]],
+      ["bun", ["x", "--bun", "tsc"]],
+      ["bun", ["x", "--bun", "playwright", "test"]],
     ];
-    for (const tool of TOOLS.keys()) {
-      for (const args of [[tool], [tool, "test"], [tool, "install"], [tool, "run", "--ui"]]) {
+    for (const name of names) {
+      for (const args of [[name], [name, "test"], [name, "install"], [name, "run", "--ui"]]) {
         cases.push(["bunx", ["--bun", ...args]], ["npx", args], ["bun", ["x", ...args]]);
       }
-    }
-    for (const [name, rule] of SCRIPTS) {
-      const scripts = rule.family ? [name, `${name}:unit`, ...SERVICE_SUFFIXES.map((suffix) => `${name}${suffix}`)] : [name, `${name}:unit`];
-      for (const script of scripts) cases.push(["bun", ["run", script]], ["bun", ["--filter", "web", "run", script]]);
+      for (const script of [name, `${name}:unit`, ...[...suffixes].map((suffix) => `${name}${suffix}`)]) {
+        cases.push(["bun", ["run", script]], ["bun", ["--filter", "web", "run", script]]);
+      }
     }
 
     const shimSays = async ([name, args]: [string, string[]]) => {
