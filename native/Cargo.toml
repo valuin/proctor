@@ -1,0 +1,40 @@
+[package]
+name = "proctor-helper"
+version = "0.1.1"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT"
+description = "Holds a proctor job's process tree in a Windows Job Object; see docs/helper-protocol.md."
+publish = false
+
+[[bin]]
+name = "proctor-helper"
+path = "src/main.rs"
+
+# Test fixture for tests/windows.rs: grandchildren, exit codes, argv echo, ctrl-break handling.
+# Packaging builds only `--bin proctor-helper`.
+[[bin]]
+name = "proctor-fixture"
+path = "src/bin/proctor-fixture.rs"
+test = false
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Console",
+  "Win32_System_IO",
+  "Win32_System_JobObjects",
+  "Win32_System_Pipes",
+  "Win32_System_ProcessStatus",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
