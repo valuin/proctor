@@ -552,7 +552,7 @@ export async function runHybridPlaywright({
 }> {
   const started = Date.now();
   const withShard = (base: Invocation, idx: number) => appendPlaywrightArgs(base, [`--shard=${idx}/${plan.totalShards}`]);
-  const remoteBase = invocationOf(remoteArgvOf(inv.argv));
+  const remoteBase = invocationOf(remoteArgvOf(inv));
 
   const shardResults: Array<{ shard: string; where: "local" | "remote" | "fallback-local"; exit: number; ms: number }> = [];
   let fallbacks = 0;

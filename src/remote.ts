@@ -8,6 +8,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import path from "node:path";
 
 import { configOf, type Lane } from "./config.ts";
+import type { Invocation } from "./invocation.ts";
 import { countHeldSlots, hasQueuedWaiters } from "./slots.js";
 
 /**
@@ -83,11 +84,11 @@ export function remoteIsIdle(command: string | undefined): boolean {
 
 /**
  * The command as the remote machine runs it. The shims name the real tool by its path on this
- * machine, which the remote doesn't have, so a first word that is an absolute path goes by its name.
+ * machine, which the remote doesn't have, so a first word that is an absolute path (`/opt/bin/bun`,
+ * `C:\bun\bun.exe`) goes by the file it names: `bun`, since Windows drops case and extension.
  */
-export function remoteArgvOf(argv: string[]): string[] {
-  const bin = argv[0] ?? "";
-  return path.isAbsolute(bin) ? [path.basename(bin), ...argv.slice(1)] : argv;
+export function remoteArgvOf({ argv, exe }: Invocation): string[] {
+  return path.win32.isAbsolute(argv[0] ?? "") ? [exe, ...argv.slice(1)] : argv;
 }
 
 /**

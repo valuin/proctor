@@ -4,7 +4,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { remoteIsIdle, remoteReasonOf } from "../src/remote.ts";
+import { invocationOf } from "../src/invocation.ts";
+import { remoteArgvOf, remoteIsIdle, remoteReasonOf } from "../src/remote.ts";
 
 const cli = path.join(import.meta.dir, "..", "src", "proctor.js");
 
@@ -113,6 +114,15 @@ describe("remoteReasonOf", () => {
     expect(r).toBe("full");
     expect(asked).toBe(0);
   });
+});
+
+test("remoteArgvOf names the tool by a name the remote can run", () => {
+  expect(remoteArgvOf(invocationOf(["C:\\Program Files\\bun\\Bun.EXE", "test"], "win32"))).toEqual(["bun", "test"]);
+  expect(remoteArgvOf(invocationOf(["D:/tools/npx.cmd", "--yes", "tsc"], "win32"))).toEqual(["npx", "--yes", "tsc"]);
+  expect(remoteArgvOf(invocationOf(["/opt/tools/bin/bun", "test"], "linux"))).toEqual(["bun", "test"]);
+  // Elsewhere case and extension name another file, so they stay.
+  expect(remoteArgvOf(invocationOf(["/opt/x/MyTool.sh", "a"], "darwin"))).toEqual(["MyTool.sh", "a"]);
+  expect(remoteArgvOf(invocationOf(["./scripts/check.sh"], "linux"))).toEqual(["./scripts/check.sh"]);
 });
 
 describe("remoteIsIdle", () => {
