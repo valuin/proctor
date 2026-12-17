@@ -33,7 +33,9 @@ import { keeperAlive } from "./tree.js";
 /**
  * `start` is the holder's start in epoch ms, or 0 when unknown. A tree the holder adopted
  * keeps the lease live too: `group` names a process group, as every proctor version writes
- * it, and `keeper` a process (`{ pid, start }`).
+ * it, and `keeper` a process (`{ pid, start }`). Only the helper adapter (tree.js) writes a
+ * `keeper`: on Windows, where no older proctor ever ran to share a slot root and ignore it,
+ * and on POSIX only when `PROCTOR_HELPER` opts into the helper, a test and development setup.
  * @typedef {{ pid: number, start: number, nonce: string, group?: number, keeper?: unknown }} Owner
  */
 /** @typedef {Owner & Record<string, unknown>} Lease */

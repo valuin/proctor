@@ -133,3 +133,24 @@ test("each registration in one process holds the service on its own", () => {
   expect(listWarm(home)[0]?.users).toEqual([process.pid]);
   second.release();
 });
+
+test("a stop command that leaves a background child behind returns when the command exits", () => {
+  // The child keeps the stop command's stdout; with piped output the stop would wait for it.
+  const nap = "sleep 31.7";
+  writeFileSync(
+    path.join(repo, "package.json"),
+    JSON.stringify({
+      name: "warm-fixture",
+      proctor: { warm: { db: { env: { DB_REUSE: "1" }, stop: `${nap} & echo stopped >> ${marker}`, idleMinutes: 10 } } },
+    }),
+  );
+  try {
+    expect(proctor(["run", "--", "true"]).status).toBe(0);
+    const started = Date.now();
+    const res = proctor(["warm", "stop"]);
+    expect(res.stdout).toContain("/db: stopped");
+    expect(Date.now() - started).toBeLessThan(10_000);
+  } finally {
+    spawnSync("pkill", ["-f", nap]);
+  }
+}, 30_000);
