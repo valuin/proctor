@@ -57,22 +57,9 @@ if (traceDir && worktreeEnv) {
   const home = homedir();
   const proctorHome = process.env.PROCTOR_HOME ? safeRealpath(process.env.PROCTOR_HOME) : "";
   const allowedExternalPrefixes = [
-    realTmp,
-    "/tmp",
-    "/private/tmp",
-    "/var",
-    "/private/var",
-    "/dev",
-    "/System",
-    "/usr",
-    "/Library",
-    "/etc",
-    "/opt",
-    path.join(home, ".bun"),
-    path.join(home, ".cache"),
-    path.join(home, "Library", "Caches"),
-    ...(proctorHome ? [proctorHome] : []),
-    safeRealpath(traceDir),
+    realTmp, "/tmp", "/private/tmp", "/var", "/private/var", "/dev", "/System", "/usr", "/Library", "/etc", "/opt",
+    path.join(home, ".bun"), path.join(home, ".cache"), path.join(home, "Library", "Caches"),
+    ...(proctorHome ? [proctorHome] : []), safeRealpath(traceDir),
   ]
     // Reads are classified by real path, so /etc must also match as /private/etc on macOS.
     .flatMap((p) => [p, safeRealpath(p)])
@@ -306,44 +293,24 @@ if (traceDir && worktreeEnv) {
   const origBunSpawn = typeof Bun !== "undefined" ? Bun.spawn : undefined;
   if (typeof Bun !== "undefined") {
     const origBunFile = Bun.file;
-    Bun.file = function (this: unknown, p: unknown, opts?: unknown) {
-      recordRead(p);
-      return Reflect.apply(origBunFile, this, [p, opts]);
-    };
+    Bun.file = function (this: unknown, p: unknown, opts?: unknown) { recordRead(p); return Reflect.apply(origBunFile, this, [p, opts]); };
     const origBunWrite = Bun.write;
     Bun.write = function (this: unknown, dest: unknown, ...rest: unknown[]) {
-      if (dest && typeof dest === "object" && "name" in dest && typeof dest.name === "string") {
-        recordWrite(dest.name);
-      } else {
-        recordWrite(dest);
-      }
+      recordWrite(dest && typeof dest === "object" && "name" in dest && typeof dest.name === "string" ? dest.name : dest);
       return Reflect.apply(origBunWrite, this, [dest, ...rest]);
     };
-    Bun.spawn = function (this: unknown, ...args: unknown[]) {
-      markUntraceable("subprocess:Bun.spawn");
-      return Reflect.apply(origBunSpawn!, this, args);
-    };
-    const origBunSpawnSync = Bun.spawnSync;
-    Bun.spawnSync = function (this: unknown, ...args: unknown[]) {
-      markUntraceable("subprocess:Bun.spawnSync");
-      return Reflect.apply(origBunSpawnSync, this, args);
-    };
+    Bun.spawn = untraced(origBunSpawn!, "Bun.spawn") as typeof Bun.spawn;
+    Bun.spawnSync = untraced(Bun.spawnSync, "Bun.spawnSync") as typeof Bun.spawnSync;
     if (Bun.Glob?.prototype) {
-      const origScan = Bun.Glob.prototype.scan;
-      Bun.Glob.prototype.scan = function (this: unknown, opts?: string | { cwd?: string }) {
-        const cwd = typeof opts === "string" ? opts : opts?.cwd ?? process.cwd();
-        markUntraceable(`glob:${cwd}`);
-        return Reflect.apply(origScan, this, [opts]);
-      };
-      const origScanSync = Bun.Glob.prototype.scanSync;
-      Bun.Glob.prototype.scanSync = function (this: unknown, opts?: string | { cwd?: string }) {
-        const cwd = typeof opts === "string" ? opts : opts?.cwd ?? process.cwd();
-        markUntraceable(`glob:${cwd}`);
-        return Reflect.apply(origScanSync, this, [opts]);
-      };
+      const wrapScan = <F extends Function>(fn: F): F =>
+        function (this: unknown, opts?: string | { cwd?: string }) {
+          markUntraceable(`glob:${typeof opts === "string" ? opts : opts?.cwd ?? process.cwd()}`);
+          return Reflect.apply(fn, this, [opts]);
+        } as unknown as F;
+      Bun.Glob.prototype.scan = wrapScan(Bun.Glob.prototype.scan);
+      Bun.Glob.prototype.scanSync = wrapScan(Bun.Glob.prototype.scanSync);
     }
   }
-
   if (typeof globalThis.fetch === "function") {
     const origFetch = globalThis.fetch;
     globalThis.fetch = function (this: unknown, ...args: unknown[]) {
@@ -436,48 +403,26 @@ if (traceDir && worktreeEnv) {
         origMkdirSync(snapRoot, { recursive: true });
         origWriteFileSync(lockPath, String(process.pid), { flag: "wx" });
       } catch {
-        // Another worker is building it; check if stale (>60s).
         const st = origStatSync(lockPath, { throwIfNoEntry: false });
-        if (st && Date.now() - st.mtimeMs > 60_000) {
-          try {
-            origRmSync(lockPath, { force: true });
-          } catch {
-            // Ignore.
-          }
-        }
+        if (st && Date.now() - st.mtimeMs > 60_000) try { origRmSync(lockPath, { force: true }); } catch { /* ignore */ }
         return;
       }
-      const script = [
-        `import { PGlite } from ${JSON.stringify(realPath)};`,
-        `import { writeFileSync, renameSync, rmSync } from "node:fs";`,
-        `try {`,
-        `  const pg = new PGlite();`,
-        `  await pg.waitReady;`,
-        `  const snap = await pg.dumpDataDir("none");`,
-        `  const buf = Buffer.from(await snap.arrayBuffer());`,
-        `  await pg.close();`,
-        `  const tmp = ${JSON.stringify(snapPath)} + "." + process.pid + ".tmp";`,
-        `  writeFileSync(tmp, buf);`,
-        `  renameSync(tmp, ${JSON.stringify(snapPath)});`,
-        `} finally {`,
-        `  rmSync(${JSON.stringify(lockPath)}, { force: true });`,
-        `}`,
-      ].join("\n");
+      const script = `import { PGlite } from ${JSON.stringify(realPath)};
+import { writeFileSync, renameSync, rmSync } from "node:fs";
+try {
+  const pg = new PGlite(); await pg.waitReady;
+  const buf = Buffer.from(await (await pg.dumpDataDir("none")).arrayBuffer()); await pg.close();
+  const tmp = ${JSON.stringify(snapPath)} + "." + process.pid + ".tmp";
+  writeFileSync(tmp, buf); renameSync(tmp, ${JSON.stringify(snapPath)});
+} finally { rmSync(${JSON.stringify(lockPath)}, { force: true }); }`;
       try {
         // Call saved unwrapped Bun.spawn directly so warming the snapshot never marks this test untraceable.
-        const builder = origBunSpawn!([process.execPath, "-e", script], {
-          stdin: "ignore",
-          stdout: "ignore",
-          stderr: "ignore",
+        origBunSpawn!([process.execPath, "-e", script], {
+          stdin: "ignore", stdout: "ignore", stderr: "ignore",
           env: { ...process.env, PROCTOR_JOB: "1", PROCTOR_TRACE_DIR: "", PROCTOR_PGLITE_SNAP: "off" },
-        });
-        builder.unref();
+        }).unref();
       } catch {
-        try {
-          origRmSync(lockPath, { force: true });
-        } catch {
-          // Ignore.
-        }
+        try { origRmSync(lockPath, { force: true }); } catch { /* ignore */ }
       }
     };
 

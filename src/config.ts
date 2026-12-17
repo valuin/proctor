@@ -82,6 +82,8 @@ const Env = v.object({
   PROCTOR_CAS_VERIFY: v.optional(WholeNumber, "10"),
   PROCTOR_CAS_QUIET: v.optional(Switch, "off"),
   PROCTOR_RTS: v.optional(Switch, "on"),
+  /** Decompose pure read-only `&&` check scripts to run independent steps in parallel with per-step CAS. */
+  PROCTOR_COMPOUND: v.optional(Switch, "on"),
   /** Playwright inner-loop fail-fast cap (0/off disables); never applied to `--tier gate`. */
   PROCTOR_E2E_MAX_FAILURES: v.optional(Limit, "2"),
   /** Order previously failing Playwright specs first on inner-loop runs. */
@@ -133,18 +135,36 @@ const Env = v.object({
 export type Config = v.InferOutput<typeof Env>;
 type Key = keyof v.InferInput<typeof Env>;
 
+const ENV_KEYS = Object.keys(Env.entries) as Key[];
+let cachedEnvRef: NodeJS.ProcessEnv | undefined;
+let cachedEnvSig: string | undefined;
+let cachedConfig: Config | undefined;
+
 /**
  * The PROCTOR_* settings in `env`, parsed. An empty value counts as unset, so `PROCTOR_X= cmd`
  * clears a setting. A value outside what a setting takes throws, naming every such setting.
  */
 export function configOf(env: NodeJS.ProcessEnv = process.env): Config {
+  let sig = "";
   const set: Partial<Record<Key, string>> = {};
-  for (const key of Object.keys(Env.entries) as Key[]) {
+  for (let i = 0; i < ENV_KEYS.length; i++) {
+    const key = ENV_KEYS[i]!;
     const value = env[key];
-    if (value) set[key] = value;
+    if (value) {
+      set[key] = value;
+      sig += `${i}=${value}\0`;
+    }
   }
+  if (env === cachedEnvRef && sig === cachedEnvSig && cachedConfig !== undefined) return cachedConfig;
   const result = v.safeParse(Env, set);
-  if (result.success) return result.output;
+  if (result.success) {
+    if (env === process.env) {
+      cachedEnvRef = env;
+      cachedEnvSig = sig;
+      cachedConfig = result.output;
+    }
+    return result.output;
+  }
   throw new Error(
     result.issues
       .map((issue) => {

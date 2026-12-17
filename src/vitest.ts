@@ -4,20 +4,18 @@
 // + per-worktree `--experimental.fsModuleCache` + dynamic `--maxWorkers`.
 //
 // Node + Bun compatible; Node runs this file through type stripping.
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
-import { promisify } from "node:util";
 
 import * as v from "valibot";
 
-import { type Invocation, invocationOf, isLauncher, isPackageManager, plainScript } from "./invocation.ts";
+import { envForKey, type VerdictKey, verdictKeyOf } from "./cas.ts";
 import { forwardedAfter, readPackage, testScriptOf, toPosix, type WorkspacePackageInfo, workspacePackages, workspaceScriptOf } from "./command.ts";
-import { envForKey, ignoredInputsHash, type VerdictKey, verdictKeyOf } from "./cas.ts";
-import { readJson, writeAtomic } from "./store.ts";
-
 import type { GateTier } from "./config.ts";
+import { git, ignoredInputsHash, LOCKFILES, runtimeVersionOf, sha256File, StatCache } from "./hash.ts";
+import { type Invocation, invocationOf, isLauncher, isPackageManager, plainScript } from "./invocation.ts";
+import { readJson, writeAtomic } from "./store.ts";
 
 export type ExpandedVitest = {
   binPrefix: string[];
@@ -76,97 +74,31 @@ export type VitestWorkspaceContext = {
 
 type GitState = { head: string; dirtyFiles: Record<string, string> };
 
-const execFileAsync = promisify(execFile);
-
-
 const CODE_EXT_RE = /\.(?:[cm]?[jt]sx?|vue|svelte|css|scss|less)$/i;
 const DOC_FILE_RE = /(?:^|\/)(?:README|CHANGELOG|CONTRIBUTING|LICENSE|AUTHORS|CODE_OF_CONDUCT|SECURITY)(?:\.[^/]+)?$|\.(?:md|mdx)$/i;
 const TEST_OR_FIXTURE_DIR_RE = /(?:^|\/)(?:tests?|__tests__|fixtures?|__fixtures__|__snapshots__|testdata)\//i;
 const CONFIG_FILE_RE =
   /(^|\/)(?:package\.json|bun\.lockb?|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|vitest\.config\.[^/]+|vite\.config\.[^/]+|tsconfig(?:\.[^/]+)?\.json|\.env(?:\.[^/]+)?)$/i;
 
-const REJECT_FLAGS = new Set([
-  "--watch",
-  "-w",
-  "--ui",
-  "--open",
-  "--standalone",
-  "--help",
-  "-h",
-  "--version",
-  "--clearCache",
-  "--listTags",
-]);
-
+const REJECT_FLAGS = new Set(["--watch", "-w", "--ui", "--open", "--standalone", "--help", "-h", "--version", "--clearCache", "--listTags"]);
 const NO_SELECT_FLAGS = new Set([
-  "--changed",
-  "--coverage",
-  "--bail",
-  "--shard",
-  "--only",
-  "-u",
-  "--update",
-  "-t",
-  "--testNamePattern",
-  "--reporter",
-  "--outputFile",
-  "--mergeReports",
-  "--typecheck",
-  "--browser",
-  "--inspect",
-  "--inspectBrk",
-  "--tagsFilter",
-  "--project",
+  "--changed", "--coverage", "--bail", "--shard", "--only", "-u", "--update", "-t", "--testNamePattern",
+  "--reporter", "--outputFile", "--mergeReports", "--typecheck", "--browser", "--inspect", "--inspectBrk", "--tagsFilter", "--project",
 ]);
-
 const VALUE_FLAGS = new Set([
-  "-r",
-  "--root",
-  "-c",
-  "--config",
-  "-u",
-  "--update",
-  "-t",
-  "--testNamePattern",
-  "--dir",
-  "--api",
-  "--silent",
-  "--reporter",
-  "--outputFile",
-  "--mode",
-  "--browser",
-  "--pool",
-  "--execArgv",
-  "--vmMemoryLimit",
-  "--maxWorkers",
-  "--max-workers",
-  "--environment",
-  "--shard",
-  "--changed",
-  "--testTimeout",
-  "--hookTimeout",
-  "--bail",
-  "--retry",
-  "--diff",
-  "--exclude",
-  "--project",
-  "--slowTestThreshold",
-  "--teardownTimeout",
-  "--maxConcurrency",
-  "--attachmentsDir",
-  "--configLoader",
-  "--mergeReports",
-  "--tagsFilter",
-  "--experimental.fsModuleCachePath",
-  "--experimental.vcsProvider",
+  "-r", "--root", "-c", "--config", "-u", "--update", "-t", "--testNamePattern", "--dir", "--api", "--silent",
+  "--reporter", "--outputFile", "--mode", "--browser", "--pool", "--execArgv", "--vmMemoryLimit", "--maxWorkers",
+  "--max-workers", "--environment", "--shard", "--changed", "--testTimeout", "--hookTimeout", "--bail", "--retry",
+  "--diff", "--exclude", "--project", "--slowTestThreshold", "--teardownTimeout", "--maxConcurrency",
+  "--attachmentsDir", "--configLoader", "--mergeReports", "--tagsFilter", "--experimental.fsModuleCachePath", "--experimental.vcsProvider",
 ]);
+const VITEST_CONFIG_FILES = [
+  "package.json", ...LOCKFILES, "tsconfig.json",
+  "vitest.config.ts", "vitest.config.mts", "vitest.config.cts", "vitest.config.js", "vitest.config.mjs", "vitest.config.cjs",
+  "vite.config.ts", "vite.config.mts", "vite.config.js", "vite.config.mjs",
+];
 
-const versionCache = new Map<string, { raw: string; major: number }>();
-
-/**
- * Walks up from `cwd` to locate a local `node_modules/.bin/vitest`.
- */
-export function resolveLocalVitestBin(cwd: string): string | undefined {
+function resolveLocalVitestBin(cwd: string): string | undefined {
   let dir = path.resolve(cwd);
   for (;;) {
     const candidate = path.join(dir, "node_modules", ".bin", "vitest");
@@ -334,26 +266,14 @@ export function expandVitestWorkspaceCommand({ inv, cwd }: { inv: Invocation; cw
  * Returns `{ raw, major }` for the given vitest binary prefix.
  */
 export async function vitestVersionOf(binPrefix: string[], cwd: string): Promise<{ raw: string; major: number }> {
-  const cacheKey = `${binPrefix.join("\0")}`;
-  const cached = versionCache.get(cacheKey);
-  if (cached) return cached;
-  try {
-    const { stdout } = await execFileAsync(binPrefix[0] ?? "vitest", [...binPrefix.slice(1), "--version"], {
+  const raw =
+    (await runtimeVersionOf(binPrefix[0] ?? "vitest", {
+      extraArgs: binPrefix.slice(1),
       cwd,
-      encoding: "utf8",
       timeout: 5_000,
-    });
-    const raw = stdout.trim().split("\n")[0] ?? "unknown";
-    const m = raw.match(/vitest\/(\d+)\./i) ?? raw.match(/(\d+)\.\d+/);
-    const major = m ? Number(m[1]) : 0;
-    const res = { raw, major };
-    versionCache.set(cacheKey, res);
-    return res;
-  } catch {
-    const res = { raw: "unknown", major: 0 };
-    versionCache.set(cacheKey, res);
-    return res;
-  }
+    })) || "unknown";
+  const m = raw.match(/vitest\/(\d+)\./i) ?? raw.match(/(\d+)\.\d+/);
+  return { raw, major: m ? Number(m[1]) : 0 };
 }
 
 /**
@@ -367,7 +287,7 @@ export function vitestCacheDir(home: string, worktree: string, relCwd: string): 
 /**
  * Per-worktree, per-package passing baseline state file path.
  */
-export function vitestStatePath(home: string, worktree: string, relCwd: string, keyFlags: string[]): string {
+function vitestStatePath(home: string, worktree: string, relCwd: string, keyFlags: string[]): string {
   const id = createHash("sha256")
     .update(`${worktree}\0${relCwd}\0${JSON.stringify(keyFlags)}`)
     .digest("hex")
@@ -375,37 +295,12 @@ export function vitestStatePath(home: string, worktree: string, relCwd: string, 
   return path.join(home, "vitest-state", `${id}.json`);
 }
 
-/**
- * Repo-level clean-HEAD passing baseline path so any worktree checked out at a
- * commit that already passed in another worktree gets `vitest related` on its
- * very first edited run (provided configHash matches).
- */
-export function vitestHeadStatePath(home: string, repo: string, relCwd: string, keyFlags: string[], head: string): string {
+function vitestHeadStatePath(home: string, repo: string, relCwd: string, keyFlags: string[], head: string): string {
   const id = createHash("sha256")
     .update(`${repo}\0${relCwd}\0${JSON.stringify(keyFlags)}\0${head}`)
     .digest("hex")
     .slice(0, 20);
   return path.join(home, "vitest-state", `head-${id}.json`);
-}
-
-function sha256File(file: string): string | undefined {
-  try {
-    const st = statSync(file);
-    if (!st.isFile()) return undefined;
-    return createHash("sha256").update(readFileSync(file)).digest("hex");
-  } catch {
-    return undefined;
-  }
-}
-
-async function gitOut(worktree: string, args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync("git", args, {
-    cwd: worktree,
-    encoding: "utf8",
-    maxBuffer: 32 * 1024 * 1024,
-    timeout: 10_000,
-  });
-  return stdout;
 }
 
 /**
@@ -414,16 +309,17 @@ async function gitOut(worktree: string, args: string[]): Promise<string> {
 async function snapshotGitState(worktree: string): Promise<GitState | undefined> {
   let head = "-";
   try {
-    head = (await gitOut(worktree, ["rev-parse", "-q", "--verify", "HEAD"])).trim();
+    head = (await git(worktree, ["rev-parse", "-q", "--verify", "HEAD"])).trim();
   } catch {
     return undefined;
   }
   let rawStatus: string;
   try {
-    rawStatus = await gitOut(worktree, ["status", "--porcelain=v1", "-z", "-uall"]);
+    rawStatus = await git(worktree, ["status", "--porcelain=v1", "-z", "-uall"]);
   } catch {
     return undefined;
   }
+  const cache = new StatCache(worktree);
   const dirtyFiles: Record<string, string> = {};
   const parts = rawStatus.split("\0");
   for (let i = 0; i < parts.length; i++) {
@@ -436,10 +332,10 @@ async function snapshotGitState(worktree: string): Promise<GitState | undefined>
       const oldRel = parts[++i];
       if (oldRel) dirtyFiles[oldRel] = "DELETED";
     }
-    const full = path.join(worktree, rel);
-    const hash = sha256File(full);
+    const hash = cache.hashFile(rel)?.sha256;
     dirtyFiles[rel] = hash ?? "DELETED";
   }
+  cache.save();
   return { head, dirtyFiles };
 }
 
@@ -507,30 +403,10 @@ async function computeConfigHash({
   }
 
   const dirs = worktree === cwd ? [worktree] : [worktree, cwd];
-  const candidateNames = [
-    "package.json",
-    "bun.lock",
-    "bun.lockb",
-    "pnpm-lock.yaml",
-    "package-lock.json",
-    "yarn.lock",
-    "tsconfig.json",
-    "vitest.config.ts",
-    "vitest.config.mts",
-    "vitest.config.cts",
-    "vitest.config.js",
-    "vitest.config.mjs",
-    "vitest.config.cjs",
-    "vite.config.ts",
-    "vite.config.mts",
-    "vite.config.js",
-    "vite.config.mjs",
-  ];
   for (const dir of dirs) {
     const relDir = toPosix(path.relative(worktree, dir)) || ".";
-    for (const name of candidateNames) {
-      const full = path.join(dir, name);
-      const hash = sha256File(full);
+    for (const name of VITEST_CONFIG_FILES) {
+      const hash = sha256File(path.join(dir, name));
       if (hash) h.update(`${relDir}/${name}:${hash}\n`);
     }
   }
@@ -605,7 +481,7 @@ export async function computeVitestPackageKey({
 
   let stageOut;
   try {
-    stageOut = await gitOut(realWorktree, ["ls-files", "--stage", "-z", "--", ...scopeDirs]);
+    stageOut = await git(realWorktree, ["ls-files", "--stage", "-z", "--", ...scopeDirs]);
   } catch {
     return undefined;
   }
@@ -621,24 +497,7 @@ export async function computeVitestPackageKey({
   h.update(`env:${createHash("sha256").update(envForKey(env)).digest("hex")}\n`);
 
   // Root config & lockfiles affect every workspace package.
-  const rootConfigs = [
-    "package.json",
-    "bun.lock",
-    "bun.lockb",
-    "pnpm-lock.yaml",
-    "package-lock.json",
-    "yarn.lock",
-    "tsconfig.json",
-    "vitest.config.ts",
-    "vitest.config.mts",
-    "vitest.config.js",
-    "vite.config.ts",
-    "vite.config.mts",
-    "vite.config.js",
-    ".env",
-    ".env.test",
-  ];
-  for (const name of rootConfigs) {
+  for (const name of [...VITEST_CONFIG_FILES, ".env", ".env.test"]) {
     const hash = sha256File(path.join(realWorktree, name));
     if (hash) h.update(`root:${name}:${hash}\n`);
   }
@@ -653,51 +512,12 @@ export async function computeVitestPackageKey({
     h.update(`dirty:${rel}:${gitState.dirtyFiles[rel]}\n`);
   }
 
-  // Gitignored build outputs (e.g. dist/, generated/, .env) inside scopeDirs, hashed by content.
+  // Gitignored build outputs (e.g. dist/, generated/, .env) inside scopeDirs, hashed via StatCache.
   try {
-    const ignoredDirs = (
-      await gitOut(realWorktree, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--", ...scopeDirs])
-    ).split("\0");
-    const expand: string[] = [];
-    const stamps: string[] = [];
-    const IGNORED_NOISE = /(^|\/)(\.DS_Store|\.eslintcache|[^/]*\.tsbuildinfo|[^/]*\.log|[^/]*\.sw[po])$/;
-    const CACHE_DIRS = new Set(["coverage", "_", "tmp", "playwright-report", "test-results"]);
-    for (const rel of ignoredDirs) {
-      if (!rel || IGNORED_NOISE.test(rel)) continue;
-      const parts = rel.replace(/\/$/, "").split("/");
-      if (parts.slice(0, -1).includes("node_modules")) continue;
-      if (!rel.endsWith("/")) {
-        const hash = sha256File(path.join(realWorktree, rel));
-        if (hash) stamps.push(`${rel}:${hash}`);
-        continue;
-      }
-      const base = parts.at(-1) ?? "";
-      if (base === "node_modules") {
-        stamps.push(`${rel}:installed`);
-      } else if (!base.startsWith(".") && !CACHE_DIRS.has(base)) {
-        expand.push(rel);
-      }
-    }
-    if (expand.length > 0) {
-      const files = (
-        await gitOut(realWorktree, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", ...expand])
-      ).split("\0");
-      for (const rel of files) {
-        if (!rel || rel.endsWith("/") || IGNORED_NOISE.test(rel) || rel.split("/").includes("node_modules")) continue;
-        const full = path.join(realWorktree, rel);
-        try {
-          const st = statSync(full, { bigint: true });
-          const stamp =
-            st.isFile() && st.size <= 2n * 1024n * 1024n
-              ? `${st.size}:${createHash("sha256").update(readFileSync(full)).digest("hex").slice(0, 16)}`
-              : `${st.size}:${st.mtimeNs}`;
-          stamps.push(`${rel}:${stamp}`);
-        } catch {
-          // Skip transient file.
-        }
-      }
-    }
-    h.update(`ignored:${stamps.sort().join("\n")}\n`);
+    const cache = new StatCache(realWorktree, env);
+    const scopedIgnored = await ignoredInputsHash(realWorktree, { scopeDirs, cache });
+    cache.save();
+    h.update(`ignored:${scopedIgnored}\n`);
   } catch {
     return undefined;
   }
@@ -781,7 +601,7 @@ export async function computeVitestSelection({
   if (prev.head !== snapshot.head) {
     let diffOut;
     try {
-      diffOut = await gitOut(realWorktree, ["diff", "--name-status", "-z", prev.head, snapshot.head]);
+      diffOut = await git(realWorktree, ["diff", "--name-status", "-z", prev.head, snapshot.head]);
     } catch {
       return { mode: "full", reason: "git-diff-failed", statePath, snapshot };
     }

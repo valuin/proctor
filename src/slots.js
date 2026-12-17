@@ -13,7 +13,7 @@ import path from "node:path";
 
 import * as v from "valibot";
 
-import { acquire, liveLeases } from "./lease.js";
+import { acquire, liveLeases, waitForDirChange } from "./lease.js";
 
 /**
  * Where every suite's slots live, so suites from different repositories share one budget.
@@ -158,7 +158,7 @@ export async function takeSlot({ count = defaultSlotCount(), root = SLOTS_ROOT, 
         process.once("exit", onExit);
       }
 
-      await new Promise((resolve) => setTimeout(resolve, 40 + Math.random() * 40));
+      await waitForDirChange(root, 40 + Math.random() * 40);
     }
   } finally {
     process.off("exit", onExit);

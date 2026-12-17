@@ -5,6 +5,7 @@ import { readdirSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 
 import { forwardedAfter, globToRegExp, type PackageJson, testScriptOf, tokenizeSimpleCommand, toPosix, workspaceScriptOf } from "./command.ts";
+import { SKIP_DIRS } from "./hash.ts";
 import { type Invocation, invocationOf, plainScript } from "./invocation.ts";
 
 /** A repo script that wraps `bun test`, declared in package.json `proctor.testRunner`. */
@@ -35,68 +36,17 @@ export type WorkspaceTestTarget = {
 
 // bun test's own rule: a bare test.ts or spec.ts is not a test file.
 const TEST_FILE_RE = /[^/]+[._](?:test|spec)\.(?:[cm]?[jt]sx?)$/;
-const SKIP_DIRS = new Set([
-  ".git",
-  "node_modules",
-  "dist",
-  "build",
-  "coverage",
-  "out",
-  ".output",
-  ".next",
-  ".nuxt",
-  ".svelte-kit",
-  ".turbo",
-  ".cache",
-  ".tanstack",
-  ".vite",
-  ".afk",
-  ".vercel",
-]);
 
 const INELIGIBLE_FLAGS = new Set([
-  "--watch",
-  "--hot",
-  "--only",
-  "--bail",
-  "--coverage",
-  "--update-snapshots",
-  "-u",
-  "--rerun-each",
-  "--dots",
-  "--todo",
-  "--help",
-  "-h",
-  "--version",
-  "--reporter",
-  "--reporter-outfile",
-  "--randomize",
-  "--seed",
-  "-t",
-  "--test-name-pattern",
-  "--only-failures",
+  "--watch", "--hot", "--only", "--bail", "--coverage", "--update-snapshots", "-u", "--rerun-each",
+  "--dots", "--todo", "--help", "-h", "--version", "--reporter", "--reporter-outfile",
+  "--randomize", "--seed", "-t", "--test-name-pattern", "--only-failures",
 ]);
 
 const VALUE_FLAGS = new Set([
-  "--parallel",
-  "--timings",
-  "--path-ignore-patterns",
-  "--timeout",
-  "--preload",
-  "-r",
-  "--max-concurrency",
-  "--tsconfig-override",
-  "--env-file",
-  "--cwd",
-  "--define",
-  "--conditions",
-  "--bail",
-  "--rerun-each",
-  "--reporter",
-  "--reporter-outfile",
-  "--seed",
-  "-t",
-  "--test-name-pattern",
+  "--parallel", "--timings", "--path-ignore-patterns", "--timeout", "--preload", "-r",
+  "--max-concurrency", "--tsconfig-override", "--env-file", "--cwd", "--define", "--conditions",
+  "--bail", "--rerun-each", "--reporter", "--reporter-outfile", "--seed", "-t", "--test-name-pattern",
 ]);
 
 /**

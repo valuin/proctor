@@ -10,11 +10,10 @@ import * as v from "valibot";
 
 import { dropVerdict, pruneLogs, readVerdict, runClaimFile, type VerdictKey, writeVerdict } from "./cas.ts";
 import { type CasMode, configOf, GateTier, Lane, Role } from "./config.ts";
-import { acquire, liveLeases, type Lease, stillHeld } from "./lease.js";
-import { goMemLimitFor, processSnapshot, sampleMemoryPressure } from "./pressure.ts";
-import { Arm, armOf, type GitPlace, goThreadsFor, proctorHome, slotCountFor, type SlotPolicy, slotPolicyForLane } from "./runs.ts";
+import { acquire, liveLeases, type Lease, stillHeld, waitForDirChange } from "./lease.js";
+import { goMemLimitFor, processSnapshotAsync, sampleMemoryPressure } from "./pressure.ts";
+import { Arm, armOf, type GitPlace, goThreadsFor, proctorHome, recordCmdDuration, slotCountFor, type SlotPolicy, slotPolicyForLane } from "./runs.ts";
 import { countHeldSlots, takeSlot } from "./slots.js";
-import { maybeAutoSweep } from "./sweeper.ts";
 import { type Keeper, spawnTree, type TreeExit } from "./tree.js";
 
 const MAX_CAPTURE_BYTES = 8 * 1024 * 1024;
@@ -115,7 +114,10 @@ export async function enterSlot({
     others.filter((job) => (job.lane ?? "heavy") === "heavy").length,
     Math.max(0, heldHeavy - (lane === "heavy" ? 1 : 0)),
   );
-  if (lane === "heavy") maybeAutoSweep(home, cliFile);
+  if (lane === "heavy" && configOf().PROCTOR_SWEEP) {
+    const { maybeAutoSweep } = await import("./sweeper.ts");
+    maybeAutoSweep(home, cliFile);
+  }
   return {
     lane,
     slotCount,
@@ -127,24 +129,25 @@ export async function enterSlot({
     activeHeavy,
     goThreads: goThreadsFor(role, cores),
     goMemLimit: goMemLimitFor(pressure.totalMemBytes, pressure.tier),
-    /** The machine as this job found it, for the run log. Costs one `ps` call. */
-    before() {
-      const snapshot = processSnapshot();
-      return {
+    /** The machine as this job found it, for the run log. Runs `ps` asynchronously alongside the child. */
+    before(): Promise<Record<string, unknown>> {
+      const base = {
         load1: loadavg()[0],
         load5: loadavg()[1],
-        machineCpu: snapshot.machineCpu,
         activeBg: others.filter((job) => job.role === "bg").length,
         activeFg: others.filter((job) => job.role === "fg").length,
         activeHeavy,
         activeFast: others.filter((job) => job.lane === "fast").length,
-        pri: snapshot.pri,
         memFree: pressure.memFree,
         pressureLevel: pressure.level,
         pressureTier: pressure.tier,
         compressedPct: Number((pressure.compressedRatio * 100).toFixed(1)),
         swapoutsPerSec: pressure.swapoutsPerSec,
       };
+      return processSnapshotAsync(home).then((snapshot) => ({
+        ...base,
+        pri: snapshot.pri,
+      }));
     },
     /** Keeps the slots and the active marker held while the job's tree runs, should this process die first. */
     adopt(keeper: Keeper) {
@@ -260,6 +263,16 @@ export function appendLog(line: Record<string, unknown>) {
   try {
     mkdirSync(home, { recursive: true });
     appendFileSync(logFile, `${JSON.stringify(line)}\n`);
+    if (
+      typeof line.repo === "string" &&
+      typeof line.cmd === "string" &&
+      typeof line.ms === "number" &&
+      line.ms > 0 &&
+      line.cas !== "hit" &&
+      line.cas !== "joined"
+    ) {
+      recordCmdDuration(logFile, { repo: line.repo, cmd: line.cmd, ms: line.ms });
+    }
   } catch (error) {
     console.error(`proctor: could not write ${logFile}: ${error}`);
   }
@@ -314,13 +327,14 @@ export const replayTail = (waitMs: number) => ({
  * The fields a run that executed logs last: the slot setting for the lane it was admitted
  * to, the machine before it started (`before`) and after it ended.
  */
-export function runTail(lane: Lane, before: Record<string, unknown> | undefined) {
+export async function runTail(lane: Lane, before: Promise<Record<string, unknown>> | Record<string, unknown> | undefined) {
   const config = configOf();
+  const resolvedBefore = before ? await before : undefined;
   const end = sampleMemoryPressure({ home });
   return {
     slots: (lane === "fast" ? config.PROCTOR_FAST_SLOTS : config.PROCTOR_HEAVY_SLOTS) ?? config.PROCTOR_SLOTS,
     cores: availableParallelism(),
-    ...before,
+    ...resolvedBefore,
     load1End: loadavg()[0],
     memFreeEnd: end.memFree,
     pressureTierEnd: end.tier,
@@ -387,7 +401,7 @@ export async function replayOrClaim({
     }
     joined = true;
     // Waits outside admission, so a follower never holds a slot.
-    while (stillHeld(claimFile, holder)) await new Promise((resolve) => setTimeout(resolve, 200));
+    while (stillHeld(claimFile, holder)) await waitForDirChange(casDir, 200);
   }
 }
 

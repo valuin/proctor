@@ -24,7 +24,7 @@
 //
 // Plain JS, checked by tsc: slots.js imports it, and Node runs slots.js from node_modules,
 // where it does not strip types.
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, watch, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import { keeperAlive } from "./tree.js";
@@ -392,4 +392,37 @@ export function liveLeases(dir, keep = () => true) {
     else clearIfStale(file, lease);
   }
   return live;
+}
+
+/**
+ * Waits until `dir` sees a filesystem event (e.g. a slot or claim released) or `fallbackMs`
+ * elapses, waking waiters in ~1–2 ms instead of sleeping for the full poll interval.
+ * @param {string} dir
+ * @param {number} fallbackMs
+ * @returns {Promise<void>}
+ */
+export function waitForDirChange(dir, fallbackMs) {
+  return new Promise((resolve) => {
+    let done = false;
+    /** @type {import("node:fs").FSWatcher | undefined} */
+    let watcher;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try {
+        watcher?.close();
+      } catch {
+        // Ignore close errors.
+      }
+      resolve();
+    };
+    const timer = setTimeout(finish, fallbackMs);
+    try {
+      watcher = watch(dir, { persistent: false }, finish);
+      watcher.on("error", () => {});
+    } catch {
+      // Directory missing or watcher unavailable: fall back to the timer.
+    }
+  });
 }

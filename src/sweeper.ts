@@ -15,11 +15,11 @@ import path from "node:path";
 import * as v from "valibot";
 
 import { configOf } from "./config.ts";
-import { updateJson } from "./store.ts";
+import { readJson, updateJson } from "./store.ts";
 
 const SweepStamp = v.object({ at: v.number() });
 
-export interface DockerContainer {
+interface DockerContainer {
   id: string;
   image: string;
   name: string;
@@ -27,7 +27,7 @@ export interface DockerContainer {
   labels?: string;
 }
 
-export interface SweepResult {
+interface SweepResult {
   scanned: number;
   candidates: DockerContainer[];
   reaped: DockerContainer[];
@@ -100,7 +100,7 @@ function hasActivePgConnections(id: string): boolean {
   }
 }
 
-export function listDockerContainers(): DockerContainer[] {
+function listDockerContainers(): DockerContainer[] {
   try {
     const out = execFileSync(
       "docker",
@@ -165,10 +165,18 @@ export function maybeAutoSweep(home: string, cliPath: string, env: NodeJS.Proces
   if (!configOf(env).PROCTOR_SWEEP) return false;
   const intervalMs = 30 * 60_000;
   const now = Date.now();
+  const stampFile = path.join(home, "last-sweep.json");
+  // Fast lock-free read: skip acquiring the directory lock on the 99.9% of runs where a sweep ran recently.
+  try {
+    const seen = readJson(stampFile, SweepStamp);
+    if (seen && now - seen.at < intervalMs) return false;
+  } catch {
+    // Fall through to locked update.
+  }
   // Under the stamp's lock, so one of several jobs starting together sweeps.
   let due = false;
   try {
-    updateJson(path.join(home, "last-sweep.json"), SweepStamp, (last) => {
+    updateJson(stampFile, SweepStamp, (last) => {
       due = !last || !(now - last.at < intervalMs);
       return due || !last ? { at: now } : last;
     });
