@@ -1,6 +1,6 @@
 {
   "name": "@valuinn/proctor-win32-x64",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "The Windows x64 proctor-helper binary for @valuinn/proctor.",
   "license": "MIT",
   "repository": {

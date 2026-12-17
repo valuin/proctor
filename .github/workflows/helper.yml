@@ -7,7 +7,6 @@ on:
   push:
     branches:
       - main
-      - lane/c-helper # temporary: lane CI
     paths: [native/**, npm/**, .github/workflows/helper.yml]
   pull_request:
     paths: [native/**, npm/**, .github/workflows/helper.yml]
