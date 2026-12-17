@@ -18,6 +18,7 @@ import {
   type E2eTraceManifest,
 } from "../src/playwright.ts";
 import { runRows } from "../src/runs.ts";
+import { countHeldSlots } from "../src/slots.js";
 
 const cli = path.join(import.meta.dir, "..", "src", "proctor.js");
 
@@ -326,4 +327,38 @@ exit 0
     expect(fallback.stderr).toContain("remote did not start, running locally");
     expect(fallback.stdout).toContain("[fallback ");
   });
+});
+
+test("a hybrid run's local shard keeps its slot held after the scheduler is killed", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "proctor-hybrid-slot-"));
+  const slots = path.join(dir, "slots");
+  const nap = "sleep 32.3";
+  const src = path.join(import.meta.dir, "..", "src");
+  const script = path.join(dir, "hybrid.ts");
+  writeFileSync(
+    script,
+    `import { takeSlot } from ${JSON.stringify(path.join(src, "slots.js"))};
+import { runHybridPlaywright } from ${JSON.stringify(path.join(src, "playwright.ts"))};
+import { invocationOf } from ${JSON.stringify(path.join(src, "invocation.ts"))};
+const slot = await takeSlot({ root: ${JSON.stringify(slots)}, count: 1 });
+setTimeout(() => process.kill(process.pid, "SIGKILL"), 500);
+await runHybridPlaywright({
+  inv: invocationOf(["sh", "-c", ${JSON.stringify(nap)}]),
+  cwd: ${JSON.stringify(dir)},
+  place: { worktree: ${JSON.stringify(dir)}, repo: ${JSON.stringify(dir)} },
+  program: "false",
+  cacheDir: ${JSON.stringify(dir)},
+  plan: { totalShards: 1, localShards: [1], remoteShards: [] },
+  slot,
+});`,
+  );
+  try {
+    spawnSync(process.execPath, [script], { stdio: "ignore", env: { ...process.env, PROCTOR_HOME: dir } });
+    expect(countHeldSlots(slots)).toBe(1);
+  } finally {
+    spawnSync("pkill", ["-f", nap]);
+  }
+  for (let i = 0; i < 100 && countHeldSlots(slots) > 0; i++) await Bun.sleep(20);
+  expect(countHeldSlots(slots)).toBe(0);
+  rmSync(dir, { recursive: true, force: true });
 });

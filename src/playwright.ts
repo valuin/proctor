@@ -11,7 +11,7 @@
 // 3. Hybrid Local + Remote LPT Sharding: splits Playwright across local workers
 //    and `PROCTOR_REMOTE` concurrently (`--shard=1/N` locally, remaining shards
 //    remotely) with automatic local fallback when the remote exits `NOT_STARTED`.
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, type ChildProcess } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
@@ -19,10 +19,12 @@ import * as v from "valibot";
 
 import { forwardedAfter, globToRegExp, readPackage, tokenizeSimpleCommand, toPosix, workspacePackages } from "./command.ts";
 import { configOf } from "./config.ts";
+import { spawnJob } from "./job.ts";
 import { NOT_STARTED, remoteArgvOf, runRemote } from "./remote.ts";
 import { type Invocation, invocationOf, toolName } from "./invocation.ts";
 import { type GitPlace, lastFailOf } from "./runs.ts";
 import { readJson, writeAtomic } from "./store.ts";
+import type { Keeper } from "./tree.js";
 
 /** One spec's traced runtime dependencies and typical duration. */
 export const E2eSpecTrace = v.object({
@@ -509,24 +511,28 @@ function prefixStream(stream: NodeJS.ReadableStream | null, target: NodeJS.Write
   });
 }
 
-function spawnLocalShard(argv: string[], cwd: string, label: string): Promise<{ exit: number; signal: NodeJS.Signals | null; ms: number }> {
+/** Runs one shard here as a job: its tree keeps `slot` held should this process die first. */
+async function spawnLocalShard(
+  argv: string[],
+  cwd: string,
+  label: string,
+  slot: { adopt(keeper: Keeper): void },
+): Promise<{ exit: number; signal: NodeJS.Signals | null; ms: number }> {
   const started = Date.now();
-  const child = spawn(argv[0]!, argv.slice(1), {
-    cwd,
-    stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, PROCTOR_JOB: "1" },
-  });
-  prefixStream(child.stdout, process.stdout, label);
-  prefixStream(child.stderr, process.stderr, label);
-  return new Promise((resolve) => {
-    child.on("error", () => resolve({ exit: 127, signal: null, ms: Date.now() - started }));
-    child.on("close", (code, signal) => resolve({ exit: code ?? 1, signal, ms: Date.now() - started }));
-  });
+  const prefixed = {
+    attach({ stdout, stderr }: { stdout: NodeJS.ReadableStream | null; stderr: NodeJS.ReadableStream | null }) {
+      prefixStream(stdout, process.stdout, label);
+      prefixStream(stderr, process.stderr, label);
+    },
+  };
+  const { code, signal } = await spawnJob(argv, { cwd, env: { ...process.env, PROCTOR_JOB: "1" }, tee: prefixed, slot });
+  return { exit: code ?? 1, signal, ms: Date.now() - started };
 }
 
 /**
  * Executes a Playwright command across local and remote shards in parallel.
  * If any remote shard cannot start (`NOT_STARTED`), that shard falls back locally.
+ * Each local shard's tree adopts `slot`, one at a time, as the shards run one after another.
  */
 export async function runHybridPlaywright({
   inv,
@@ -535,6 +541,7 @@ export async function runHybridPlaywright({
   program,
   cacheDir,
   plan,
+  slot,
 }: {
   inv: Invocation;
   cwd: string;
@@ -542,6 +549,7 @@ export async function runHybridPlaywright({
   program: string;
   cacheDir: string;
   plan: HybridShardPlan;
+  slot: { adopt(keeper: Keeper): void };
 }): Promise<{
   exit: number;
   ms: number;
@@ -562,7 +570,7 @@ export async function runHybridPlaywright({
     const t0 = Date.now();
     for (const idx of plan.localShards) {
       const tag = `local ${idx}/${plan.totalShards}`;
-      const res = await spawnLocalShard(withShard(inv, idx), cwd, tag);
+      const res = await spawnLocalShard(withShard(inv, idx), cwd, tag, slot);
       shardResults.push({ shard: `${idx}/${plan.totalShards}`, where: "local", exit: res.exit, ms: res.ms });
     }
     return Date.now() - t0;
@@ -600,7 +608,7 @@ export async function runHybridPlaywright({
 
   for (const idx of remote.fallbackQueue) {
     process.stderr.write(`[proctor] hybrid shard ${idx}/${plan.totalShards}: remote did not start, running locally\n`);
-    const res = await spawnLocalShard(withShard(inv, idx), cwd, `fallback ${idx}/${plan.totalShards}`);
+    const res = await spawnLocalShard(withShard(inv, idx), cwd, `fallback ${idx}/${plan.totalShards}`, slot);
     shardResults.push({ shard: `${idx}/${plan.totalShards}`, where: "fallback-local", exit: res.exit, ms: res.ms });
   }
 

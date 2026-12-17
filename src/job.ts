@@ -221,7 +221,8 @@ export type Tee = ReturnType<typeof startTee>;
 /**
  * Runs `command` as a process tree, so stopping the run stops everything it started, and
  * forwards SIGINT, SIGTERM and SIGHUP to the tree until it exits. `slot` adopts the tree, so
- * the job keeps its slot should this process be killed before the tree ends.
+ * the job keeps its slot should this process be killed before the tree ends. `tee` gets the
+ * output; without one it goes straight to this process's.
  */
 export async function spawnJob(
   command: string[],
@@ -231,7 +232,7 @@ export async function spawnJob(
     tee,
     usage = false,
     slot,
-  }: { cwd?: string; env: NodeJS.ProcessEnv; tee?: Tee; usage?: boolean; slot: { adopt(keeper: Keeper): void } },
+  }: { cwd?: string; env: NodeJS.ProcessEnv; tee?: Pick<Tee, "attach">; usage?: boolean; slot: { adopt(keeper: Keeper): void } },
 ): Promise<TreeExit> {
   const tree = spawnTree(command, { cwd, env, stdio: tee ? "pipe" : "inherit", usage });
   if (tree.keeper) slot.adopt(tree.keeper);

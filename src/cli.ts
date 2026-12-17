@@ -551,6 +551,7 @@ async function runOnHybrid(job: WorktreeJob): Promise<never> {
     program,
     cacheDir: path.join(home, "remote"),
     plan,
+    slot,
   });
   slot.release();
   appendLog({
