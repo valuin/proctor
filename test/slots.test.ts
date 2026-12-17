@@ -195,6 +195,22 @@ test("a late clear of a dead holder never removes the lease that replaced it, an
   expect(readdirSync(root)).toEqual([]);
 });
 
+test("a clear that read a lease before its holder handed it to a group keeps it while the group runs", () => {
+  const file = path.join(root, "lease");
+  mkdirSync(file);
+  writeFileSync(path.join(file, "dead"), deadLease);
+  const seenBeforeAdopt = readLease(file);
+  const child = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
+  try {
+    // The holder adopted its group, then died, after the clearer read its lease.
+    writeFileSync(path.join(file, "dead"), JSON.stringify({ ...JSON.parse(deadLease), group: child.pid }));
+    expect(clearIfStale(file, seenBeforeAdopt)).toBe(false);
+    expect(readLease(file)?.group).toBe(child.pid);
+  } finally {
+    if (child.pid) process.kill(-child.pid, "SIGKILL");
+  }
+});
+
 test("a release frees only its own acquisition, once", () => {
   const file = path.join(root, "lease");
   const first = acquire(file);

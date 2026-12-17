@@ -279,6 +279,10 @@ export function clearIfStale(file, seen) {
   const names = seen ? undefined : namesIn(file);
   if (seen) {
     if (ownerAlive(seen)) return !existsQuiet(file);
+    // `seen` may predate an `adopt`. Its holder is the only writer of this nonce file and is
+    // now dead, so what the file holds now is final: read it again before removing it.
+    const final = parse(path.join(file, seen.nonce));
+    if (final && ownerAlive(final)) return false;
     unlinkQuiet(path.join(file, seen.nonce));
     rmdirQuiet(file);
   } else if (names) {
