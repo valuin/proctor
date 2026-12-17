@@ -235,7 +235,14 @@ export async function spawnJob(
   }: { cwd?: string; env: NodeJS.ProcessEnv; tee?: Pick<Tee, "attach">; usage?: boolean; slot: { adopt(keeper: Keeper): void } },
 ): Promise<TreeExit> {
   const tree = spawnTree(command, { cwd, env, stdio: tee ? "pipe" : "inherit", usage });
-  if (tree.keeper) slot.adopt(tree.keeper);
+  try {
+    if (tree.keeper) slot.adopt(tree.keeper);
+  } catch (error) {
+    // A tree its slot does not know about would run on after this process dies, unbudgeted.
+    tree.stop("SIGKILL");
+    await tree.exited;
+    throw error;
+  }
   tee?.attach(tree);
   const forwarded: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
   const forward = (signal: NodeJS.Signals) => tree.stop(signal);
