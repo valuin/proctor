@@ -31,5 +31,12 @@ export function takeSlot(options?: {
   priority?: number;
 }): Promise<SlotRelease>;
 
-/** Lets go of a slot. `adopt(group)` keeps it held while process group `group` runs, after this process ends. */
-export type SlotRelease = (() => void) & { adopt(group: number): void };
+/**
+ * What keeps a slot held after the process that took it ends: a process group (`{ group }`, or
+ * the group's number) or one process (`{ pid, start }`, start in epoch ms). The same type as
+ * `Keeper` in tree.d.ts, written out because only this file ships as the package's types.
+ */
+export type SlotKeeper = number | { group: number } | { pid: number; start: number };
+
+/** Lets go of a slot. `adopt(keeper)` keeps it held while the tree `keeper` names runs, after this process ends. */
+export type SlotRelease = (() => void) & { adopt(keeper: SlotKeeper): void };

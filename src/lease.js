@@ -7,14 +7,14 @@
 //   place. A rename never replaces a directory that holds anything, so the lease appears
 //   whole or not at all and a held lease is never replaced.
 // - A lease is live while a process with its pid runs and started no later than the lease
-//   says, so a pid the system reused for a newer process never keeps a dead holder's lease
-//   alive. A holder states its start as its own clock origin, so only another process's
-//   lease costs a `ps` call. Threads of one process share its pid but not its clock origin
-//   (Bun gives each worker its own), so a lease of our pid with another start is checked
-//   with `ps` like anyone else's.
-// - A holder can hand its lease to a process group it started (`adopt`): the lease then also
-//   lives while any process of that group runs, so a job outlives a killed scheduler without
-//   its slot or lock being taken from under it.
+//   says (tree.js `keeperAlive`), so a pid the system reused for a newer process never keeps
+//   a dead holder's lease alive. A holder states its start as its own clock origin, so only
+//   another process's lease costs a start-time lookup. Threads of one process share its pid
+//   but not its clock origin (Bun gives each worker its own), so a lease of our pid with
+//   another start is looked up like anyone else's.
+// - A holder can hand its lease to a process tree it started (`adopt`, with the tree's
+//   keeper): the lease then also lives while that tree runs, so a job outlives a killed
+//   scheduler without its slot or lock being taken from under it.
 // - Letting go, and clearing a dead holder's lease, unlink only that holder's nonce file and
 //   then remove the directory if it is empty. Whoever took the lease since owns another
 //   nonce file, which keeps the directory and their lease in place. So a live lease is never
@@ -23,14 +23,17 @@
 //
 // Plain JS, checked by tsc: slots.js imports it, and Node runs slots.js from node_modules,
 // where it does not strip types.
-import { execFileSync } from "node:child_process";
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
+import { keeperAlive } from "./tree.js";
+
+/** @typedef {import("./tree.js").Keeper} Keeper */
 /**
- * `start` is the holder's start in epoch ms, or 0 when unknown; `group`, a process group it
- * started whose processes keep the lease live too.
- * @typedef {{ pid: number, start: number, nonce: string, group?: number }} Owner
+ * `start` is the holder's start in epoch ms, or 0 when unknown. A tree the holder adopted
+ * keeps the lease live too: `group` names a process group, as every proctor version writes
+ * it, and `keeper` a process (`{ pid, start }`).
+ * @typedef {{ pid: number, start: number, nonce: string, group?: number, keeper?: unknown }} Owner
  */
 /** @typedef {Owner & Record<string, unknown>} Lease */
 
@@ -42,81 +45,33 @@ const LEFTOVER = /\.\d+\.[0-9a-z]+\.[0-9a-z]+\.tmp$/;
 const TAKEN = new Set(["ENOTEMPTY", "EEXIST", "ENOTDIR"]);
 /** What reading an entry fails with when it is gone or is not the kind read. Any other failure is thrown. */
 const ABSENT = new Set(["ENOENT", "ENOTDIR", "EISDIR"]);
-/** How long a holder's start time, once checked, is trusted without asking `ps` again. */
-const CHECKED_TTL_MS = 10_000;
-/** `ps` prints whole seconds, so a holder's start can read up to this much later than it was. */
-const PS_ROUNDING_MS = 1_000;
-const MONTHS = "JanFebMarAprMayJunJulAugSepOctNovDec";
-
-/**
- * When the process with `pid` started, in epoch ms, or 0 when it is gone or `ps` is missing
- * or prints something else.
- * @param {number} pid
- */
-function startOf(pid) {
-  let out;
-  try {
-    out = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-      env: { ...process.env, TZ: "UTC", LC_ALL: "C" },
-    });
-  } catch {
-    return 0;
-  }
-  // "Fri Dec 11 09:36:23 2026"
-  const m = /^\w{3} (\w{3}) +(\d+) (\d+):(\d+):(\d+) (\d+)$/.exec(out.trim());
-  if (!m) return 0;
-  const [, month = "", day, hour, minute, second, year] = m;
-  return Date.UTC(Number(year), MONTHS.indexOf(month) / 3, Number(day), Number(hour), Number(minute), Number(second));
-}
-
 /** This process, with the clock origin it was started at; no later than `ps` would say. */
 const me = () => ({ pid: process.pid, start: Math.round(performance.timeOrigin) });
 const nonce = () => `${process.pid}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 10)}`;
 
-/** @type {Map<string, number>} */
-const checked = new Map();
-
 /**
- * Whether the process that holds `owner` still runs. A start time that cannot be read on
- * either side falls back to the pid alone.
+ * Whether the process that holds `owner`, or the tree it adopted, still runs. A start time
+ * that cannot be read on either side falls back to the pid alone.
  * @param {Owner} owner
  */
-export function ownerAlive({ pid, start, group }) {
-  return holderAlive(pid, start) || groupAlive(group);
-}
-
-/** @param {number} pid @param {number} start */
-function holderAlive(pid, start) {
-  if (!(pid > 0)) return false;
-  try {
-    process.kill(pid, 0);
-  } catch (error) {
-    // EPERM: the process exists but belongs to another user.
-    if (/** @type {NodeJS.ErrnoException} */ (error).code !== "EPERM") return false;
-  }
-  if (!start) return true;
+export function ownerAlive(owner) {
+  const { pid, start } = owner;
   if (pid === process.pid && start === me().start) return true;
-  const key = `${pid}\0${start}`;
-  const until = checked.get(key);
-  if (until !== undefined && until > Date.now()) return true;
-  // A process that reused the pid started after the holder wrote its lease.
-  const began = startOf(pid);
-  if (began > start + PS_ROUNDING_MS) return false;
-  checked.set(key, Date.now() + CHECKED_TTL_MS);
-  return true;
+  if (keeperAlive({ pid, start })) return true;
+  const adopted = adoptedOf(owner);
+  return adopted !== undefined && keeperAlive(adopted);
 }
 
-/** Whether any process in process group `group` runs. @param {number | undefined} group */
-function groupAlive(group) {
-  if (!group || group < 0) return false;
-  try {
-    process.kill(-group, 0);
-    return true;
-  } catch (error) {
-    return /** @type {NodeJS.ErrnoException} */ (error).code === "EPERM";
-  }
+/**
+ * The tree `owner` adopted, if any, as its lease file names it.
+ * @param {Owner} owner
+ * @returns {Keeper | undefined}
+ */
+function adoptedOf({ group, keeper }) {
+  if (typeof group === "number") return { group };
+  const named = /** @type {{ pid?: unknown, start?: unknown } | null | undefined} */ (keeper);
+  if (typeof named?.pid === "number" && typeof named.start === "number") return { pid: named.pid, start: named.start };
+  return undefined;
 }
 
 /**
@@ -167,8 +122,9 @@ export function readLease(file) {
 }
 
 /**
- * `adopt(group)` keeps a held lease live while process group `group` runs, after this process ends.
- * @typedef {{ held: true, release: () => void, adopt: (group: number) => void } | { held: false, holder: Lease | undefined }} Acquired
+ * `adopt(keeper)` keeps a held lease live while the tree `keeper` names runs, after this
+ * process ends. A number is a process group, as `{ group }` is.
+ * @typedef {{ held: true, release: () => void, adopt: (keeper: number | Keeper) => void } | { held: false, holder: Lease | undefined }} Acquired
  */
 
 /**
@@ -248,17 +204,19 @@ function releaseOf(file, nonce) {
 }
 
 /**
- * Rewrites the lease `lease` at `file` to name process group `group`, while it is still there.
- * The new file is renamed over the old one, so a reader sees either whole.
+ * Rewrites the lease `lease` at `file` to name the tree `keeper`, while it is still there.
+ * The new file is renamed over the old one, so a reader sees either whole. A process group
+ * is written as `group`, the field every proctor version reads.
  * @param {string} file
  * @param {Lease} lease
  */
 function adoptOf(file, lease) {
-  return (/** @type {number} */ group) => {
+  return (/** @type {number | Keeper} */ keeper) => {
     const own = path.join(file, lease.nonce);
     if (!existsQuiet(own)) return;
+    const adopted = typeof keeper === "number" ? { group: keeper } : "group" in keeper ? { group: keeper.group } : { keeper };
     const tmp = `${file}.${lease.nonce}.tmp`;
-    writeFileSync(tmp, JSON.stringify({ ...lease, group }));
+    writeFileSync(tmp, JSON.stringify({ ...lease, ...adopted }));
     try {
       renameSync(tmp, own);
     } catch (error) {

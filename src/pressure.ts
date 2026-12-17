@@ -5,7 +5,7 @@
 //   - `kern.memorystatus_vm_pressure_level` (1=normal, 2=warn, 4=critical)
 //   - `vm_stat` compressor occupancy ratio and swapout/compression delta rates
 //
-import { execFile, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { totalmem } from "node:os";
 import path from "node:path";
 
@@ -240,48 +240,22 @@ export function pgliteSnapEnabled({
 }
 
 /**
- * From `ps -A -o pgid=,rss=,pcpu=` output, what the processes of one process group use right
- * now: resident memory in KB and CPU in cores (ps's recent-use average, 1.0 per busy core).
+ * One `ps` call for both telemetry fields: the CPU% every process on the machine
+ * uses before a job starts, and this process's scheduling priority as `ps`
+ * shows it (31 normal, 20 utility, 4 background).
  */
-export function groupUsage(psOut: string, pgid: number): { rssKb: number; cores: number } {
-  let rssKb = 0;
-  let cores = 0;
-  for (const line of psOut.split("\n")) {
-    const [group, rss, pcpu] = line.trim().split(/\s+/).map(Number);
-    if (group !== pgid) continue;
-    rssKb += rss || 0;
-    cores += (pcpu || 0) / 100;
+export function processSnapshot(): { machineCpu?: number; pri?: number } {
+  try {
+    const out = execFileSync("ps", ["-Ao", "pid=,pri=,pcpu="], { encoding: "utf8", timeout: 1_500 });
+    let cpu = 0;
+    let pri: number | undefined;
+    for (const line of out.split("\n")) {
+      const [pid, p, pcpu] = line.trim().split(/\s+/).map(Number);
+      cpu += pcpu || 0;
+      if (pid === process.pid) pri = p;
+    }
+    return { machineCpu: Math.round(cpu), pri };
+  } catch {
+    return {};
   }
-  return { rssKb, cores };
-}
-
-/**
- * Samples a job's process group while it runs (after a second, then every `everyMs`, default
- * 5 s). The returned function stops sampling and gives the job's peak resident memory and its
- * mean CPU use in cores, or `{}` for a job that ended before the first sample. Processes the
- * job starts outside its group (a Docker container, a daemon) are not counted.
- */
-export function watchUsage(pgid: number, { everyMs = 5_000 }: { everyMs?: number } = {}): () => { peakRssMb?: number; avgCores?: number } {
-  let peakRssKb = 0;
-  let coresSum = 0;
-  let samples = 0;
-  const sample = () =>
-    execFile("ps", ["-A", "-o", "pgid=,rss=,pcpu="], { timeout: 2_000 }, (error, stdout) => {
-      if (error) return;
-      const { rssKb, cores } = groupUsage(stdout, pgid);
-      if (rssKb === 0) return;
-      peakRssKb = Math.max(peakRssKb, rssKb);
-      coresSum += cores;
-      samples++;
-    });
-  // The first look comes early, so a job of a few seconds still gets one.
-  const first = setTimeout(sample, Math.min(1_000, everyMs));
-  const timer = setInterval(sample, everyMs);
-  first.unref();
-  timer.unref();
-  return () => {
-    clearTimeout(first);
-    clearInterval(timer);
-    return samples === 0 ? {} : { peakRssMb: Math.round(peakRssKb / 1024), avgCores: Number((coresSum / samples).toFixed(1)) };
-  };
 }

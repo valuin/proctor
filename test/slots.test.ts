@@ -6,6 +6,7 @@ import path from "node:path";
 
 import { acquire, clearIfStale, ownerAlive, readLease } from "../src/lease.js";
 import { countHeldSlots, effectivePriority, takeSlot } from "../src/slots.js";
+import { type Keeper, keeperAlive, spawnTree, startOf } from "../src/tree.js";
 
 const src = path.join(import.meta.dir, "..", "src");
 
@@ -449,4 +450,52 @@ process.kill(process.pid, "SIGKILL");`,
   const after = acquire(file);
   expect(after.held).toBe(true);
   if (after.held) after.release();
+});
+
+test("a slot handed to a process tree outlives its killed scheduler until the tree ends", async () => {
+  const script = path.join(root, "adopt-tree.mjs");
+  writeFileSync(
+    script,
+    `import { writeSync } from "node:fs";
+import { takeSlot } from ${JSON.stringify(path.join(src, "slots.js"))};
+import { spawnTree } from ${JSON.stringify(path.join(src, "tree.js"))};
+const release = await takeSlot({ root: ${JSON.stringify(root)}, count: 1 });
+const tree = spawnTree(["sleep", "30"], { env: process.env, stdio: "pipe" });
+release.adopt(tree.keeper);
+writeSync(1, JSON.stringify(tree.keeper));
+process.kill(process.pid, "SIGKILL");`,
+  );
+  const keeper: Keeper = JSON.parse(spawnSync("node", [script], { encoding: "utf8" }).stdout);
+  if (!("group" in keeper)) throw new Error("expected a group keeper");
+  try {
+    expect(countHeldSlots(root)).toBe(1);
+    expect(await settled(takeSlot({ root, count: 1 }).then((release) => release()))).toBe(false);
+  } finally {
+    process.kill(-keeper.group, "SIGKILL");
+  }
+  for (let i = 0; i < 100 && keeperAlive(keeper); i++) await Bun.sleep(20);
+  (await takeSlot({ root, count: 1 }))();
+});
+
+test("a lease adopted by a process lives while that process runs, and not for a process that reused its pid", async () => {
+  const file = path.join(root, "lease");
+  const tree = spawnTree(["sleep", "30"], { env: process.env, stdio: "pipe" });
+  const pid = tree.keeper && "group" in tree.keeper ? tree.keeper.group : 0;
+  try {
+    await Bun.sleep(1_100);
+    const start = startOf(pid);
+    // The holder (no process has pid 2^22 + 1) adopted the process, then died.
+    writeLease(file, { pid: 4_194_305, start: 0 });
+    const adopted = (keeper: { pid: number; start: number }) =>
+      writeFileSync(path.join(file, "test"), JSON.stringify({ pid: 4_194_305, start: 0, nonce: "test", keeper }));
+    adopted({ pid, start });
+    expect(acquire(file).held).toBe(false);
+    adopted({ pid, start: start - 60_000 });
+    const taken = acquire(file);
+    expect(taken.held).toBe(true);
+    if (taken.held) taken.release();
+  } finally {
+    tree.stop("SIGKILL");
+  }
+  await tree.exited;
 });

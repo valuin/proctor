@@ -1,9 +1,9 @@
 // The order every run follows, written once: replay a stored pass or claim its key, wait for a
 // slot, spawn with output teed and signals forwarded, settle the verdict, log one line, exit.
-import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { appendFileSync, closeSync, mkdirSync, openSync, writeSync } from "node:fs";
 import { availableParallelism, constants, loadavg } from "node:os";
 import path from "node:path";
+import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
 import * as v from "valibot";
@@ -11,10 +11,11 @@ import * as v from "valibot";
 import { dropVerdict, pruneLogs, readVerdict, runClaimFile, type VerdictKey, writeVerdict } from "./cas.ts";
 import { type CasMode, configOf, GateTier, Lane, Role } from "./config.ts";
 import { acquire, liveLeases, type Lease, stillHeld } from "./lease.js";
-import { goMemLimitFor, sampleMemoryPressure, watchUsage } from "./pressure.ts";
+import { goMemLimitFor, processSnapshot, sampleMemoryPressure } from "./pressure.ts";
 import { Arm, armOf, type GitPlace, goThreadsFor, proctorHome, slotCountFor, type SlotPolicy, slotPolicyForLane } from "./runs.ts";
 import { countHeldSlots, takeSlot } from "./slots.js";
 import { maybeAutoSweep } from "./sweeper.ts";
+import { type Keeper, spawnTree, type TreeExit } from "./tree.js";
 
 const MAX_CAPTURE_BYTES = 8 * 1024 * 1024;
 // The published package runs compiled .js; a clone runs the .ts source. Same extension as this file.
@@ -55,27 +56,6 @@ export function slotCountNow(policy: SlotPolicy) {
 }
 
 /**
- * One `ps` call for both telemetry fields: the CPU% every process on the machine
- * uses before this job starts, and this process's scheduling priority as `ps`
- * shows it (31 normal, 20 utility, 4 background).
- */
-function processSnapshot(): { machineCpu?: number; pri?: number } {
-  try {
-    const out = execFileSync("ps", ["-Ao", "pid=,pri=,pcpu="], { encoding: "utf8", timeout: 1_500 });
-    let cpu = 0;
-    let pri: number | undefined;
-    for (const line of out.split("\n")) {
-      const [pid, p, pcpu] = line.trim().split(/\s+/).map(Number);
-      cpu += pcpu || 0;
-      if (pid === process.pid) pri = p;
-    }
-    return { machineCpu: Math.round(cpu), pri };
-  } catch {
-    return {};
-  }
-}
-
-/**
  * Waits for a slot in `lane` (and first an end-to-end slot for an e2e run), then marks this
  * process active and samples the machine. Pressure and load are sampled at most every 2 s
  * while waiting. `release()` frees the slots and the marker.
@@ -98,7 +78,7 @@ export async function enterSlot({
   const admitStart = Date.now();
   const policy = slotPolicyForLane(lane);
   let leave = () => {};
-  let adopt = (_group: number) => {};
+  let adopt = (_keeper: Keeper) => {};
   let slotCount: number | undefined;
   if (policy) {
     const leaveE2e = e2e ? await takeSlot({ count: configOf().PROCTOR_E2E_SLOTS, root: slotsRoot("e2e"), priority }) : undefined;
@@ -117,9 +97,9 @@ export async function enterSlot({
       leaveLane();
       leaveE2e?.();
     };
-    adopt = (group) => {
-      leaveLane.adopt(group);
-      leaveE2e?.adopt(group);
+    adopt = (keeper) => {
+      leaveLane.adopt(keeper);
+      leaveE2e?.adopt(keeper);
     };
   }
   const started = new Date();
@@ -166,10 +146,10 @@ export async function enterSlot({
         swapoutsPerSec: pressure.swapoutsPerSec,
       };
     },
-    /** Keeps the slots and the active marker held while the job's process group runs, should this process die first. */
-    adopt(group: number) {
-      adopt(group);
-      if (marked.held) marked.adopt(group);
+    /** Keeps the slots and the active marker held while the job's tree runs, should this process die first. */
+    adopt(keeper: Keeper) {
+      adopt(keeper);
+      if (marked.held) marked.adopt(keeper);
     },
     release() {
       leave();
@@ -218,9 +198,9 @@ export function startTee({ capture }: { capture: boolean }) {
   };
   return {
     logPath,
-    attach(child: ChildProcess) {
-      child.stdout?.on("data", sink("stdout", stdout));
-      child.stderr?.on("data", sink("stderr", stderr));
+    attach(source: { stdout: Readable | null; stderr: Readable | null }) {
+      source.stdout?.on("data", sink("stdout", stdout));
+      source.stderr?.on("data", sink("stderr", stderr));
     },
     end() {
       if (logFd !== undefined) {
@@ -239,11 +219,11 @@ export function startTee({ capture }: { capture: boolean }) {
 export type Tee = ReturnType<typeof startTee>;
 
 /**
- * Runs `command` in its own process group, so stopping the run stops everything it started,
- * and forwards SIGINT, SIGTERM and SIGHUP to that group until it exits. `slot` adopts the group,
- * so the job keeps its slot should this process be killed before the group ends.
+ * Runs `command` as a process tree, so stopping the run stops everything it started, and
+ * forwards SIGINT, SIGTERM and SIGHUP to the tree until it exits. `slot` adopts the tree, so
+ * the job keeps its slot should this process be killed before the tree ends.
  */
-export function spawnJob(
+export async function spawnJob(
   command: string[],
   {
     cwd,
@@ -251,40 +231,19 @@ export function spawnJob(
     tee,
     usage = false,
     slot,
-  }: { cwd?: string; env: NodeJS.ProcessEnv; tee?: Tee; usage?: boolean; slot: { adopt(group: number): void } },
-): Promise<{ code: number | null; signal: NodeJS.Signals | null; usage: { peakRssMb?: number; avgCores?: number } }> {
-  return new Promise((resolve) => {
-    const child = spawn(command[0] ?? "", command.slice(1), {
-      cwd,
-      stdio: tee ? ["inherit", "pipe", "pipe"] : "inherit",
-      detached: true,
-      env,
-    });
-    if (child.pid) slot.adopt(child.pid);
-    tee?.attach(child);
-    const measure = usage && child.pid ? watchUsage(child.pid) : () => ({});
-    const forwarded: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
-    const forward = (signal: NodeJS.Signals) => {
-      try {
-        if (child.pid) process.kill(-child.pid, signal);
-      } catch {
-        // The group has already exited.
-      }
-    };
-    for (const signal of forwarded) process.on(signal, forward);
-    let settled = false;
-    const done = (code: number | null, signal: NodeJS.Signals | null) => {
-      if (settled) return;
-      settled = true;
-      for (const s of forwarded) process.off(s, forward);
-      resolve({ code, signal, usage: measure() });
-    };
-    child.on("error", (error) => {
-      console.error(`proctor: ${error.message}`);
-      done(127, null);
-    });
-    child.on(tee ? "close" : "exit", done);
-  });
+  }: { cwd?: string; env: NodeJS.ProcessEnv; tee?: Tee; usage?: boolean; slot: { adopt(keeper: Keeper): void } },
+): Promise<TreeExit> {
+  const tree = spawnTree(command, { cwd, env, stdio: tee ? "pipe" : "inherit", usage });
+  if (tree.keeper) slot.adopt(tree.keeper);
+  tee?.attach(tree);
+  const forwarded: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
+  const forward = (signal: NodeJS.Signals) => tree.stop(signal);
+  for (const signal of forwarded) process.on(signal, forward);
+  try {
+    return await tree.exited;
+  } finally {
+    for (const signal of forwarded) process.off(signal, forward);
+  }
 }
 
 export const exitCodeOf = (code: number | null, signal: NodeJS.Signals | null) => code ?? 128 + (signal ? constants.signals[signal] : 1);
