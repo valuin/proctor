@@ -5,7 +5,8 @@
 //
 // - Taking one renames a prepared sibling directory, already holding its nonce file, into
 //   place. A rename never replaces a directory that holds anything, so the lease appears
-//   whole or not at all and a held lease is never replaced.
+//   whole or not at all and a held lease is never replaced. Windows refuses a rename onto
+//   any directory, so there an empty one is removed first (`renameDir`).
 // - A lease is live while a process with its pid runs and started no later than the lease
 //   says (tree.js `keeperAlive`), so a pid the system reused for a newer process never keeps
 //   a dead holder's lease alive. A holder states its start as its own clock origin, so only
@@ -43,6 +44,13 @@ const FOREIGN_GRACE_MS = 10_000;
 const LEFTOVER = /\.\d+\.[0-9a-z]+\.[0-9a-z]+\.tmp$/;
 /** What a rename onto a held lease fails with: a directory holding a nonce file, or a file that is no lease. */
 const TAKEN = new Set(["ENOTEMPTY", "EEXIST", "ENOTDIR"]);
+/**
+ * What a rename fails with on Windows while another process (an antivirus scanner, a reader)
+ * has the entry open, and what MoveFileExW gives for any directory at the target.
+ */
+const BUSY = new Set(["EPERM", "EBUSY", "EACCES"]);
+/** How many times a step that fails busy is tried, waiting 2, 4, 8... ms in between. */
+const BUSY_TRIES = 6;
 /** What reading an entry fails with when it is gone or is not the kind read. Any other failure is thrown. */
 const ABSENT = new Set(["ENOENT", "ENOTDIR", "EISDIR"]);
 /** This process, with the clock origin it was started at; no later than `ps` would say. */
@@ -173,20 +181,76 @@ export function acquireWithin(file, waitMs, data) {
 function place(file, lease) {
   const tmp = `${file}.${lease.nonce}.tmp`;
   mkdirSync(tmp);
+  let placed = false;
   try {
     writeFileSync(path.join(tmp, lease.nonce), JSON.stringify(lease));
-    renameSync(tmp, file);
-  } catch (error) {
-    unlinkQuiet(path.join(tmp, lease.nonce));
-    rmdirQuiet(tmp);
-    if (TAKEN.has(/** @type {NodeJS.ErrnoException} */ (error).code ?? "")) return false;
-    throw error;
+    placed = renameDir(tmp, file);
+  } finally {
+    if (!placed) {
+      unlinkQuiet(path.join(tmp, lease.nonce));
+      rmdirQuiet(tmp);
+    }
   }
+  if (!placed) return false;
   // A cleaner that took the prepared directory for a killed taker's may have emptied it.
   if (existsQuiet(path.join(file, lease.nonce))) return true;
   rmdirQuiet(file);
   return false;
 }
+
+/** What `renameDir` throws inside its retries when a lease is at the target. */
+const HELD = Symbol("held");
+
+/**
+ * Renames directory `from` to `to` unless something is there; returns whether it did. POSIX
+ * rename replaces an empty directory and refuses one that holds anything. Windows refuses any
+ * directory, even an empty one, with EPERM, and fails now and then while the entry is open.
+ * So a busy failure looks at `to`: anything in it, or a file there, is taken; an empty
+ * directory (a lease let go part way) is removed; then the rename is tried again.
+ * @param {string} from
+ * @param {string} to
+ * @param {(from: string, to: string) => void} [rename] tests pass one that fails as Windows does
+ */
+export function renameDir(from, to, rename = renameSync) {
+  try {
+    whileBusy(() => {
+      try {
+        rename(from, to);
+      } catch (error) {
+        if (BUSY.has(codeOf(error))) {
+          const names = namesIn(to);
+          if (names ? names.length > 0 : existsQuiet(to)) throw HELD;
+          if (names) rmdirQuiet(to);
+        }
+        throw error;
+      }
+    });
+    return true;
+  } catch (error) {
+    if (error === HELD || TAKEN.has(codeOf(error))) return false;
+    throw error;
+  }
+}
+
+/**
+ * `step()`, tried again after a short wait each time it fails busy, at most `BUSY_TRIES` times.
+ * @template T
+ * @param {() => T} step
+ * @returns {T}
+ */
+export function whileBusy(step) {
+  for (let tries = 1; ; tries++) {
+    try {
+      return step();
+    } catch (error) {
+      if (tries >= BUSY_TRIES || !BUSY.has(codeOf(error))) throw error;
+      Atomics.wait(pause, 0, 0, 2 ** tries);
+    }
+  }
+}
+
+/** @param {unknown} error */
+const codeOf = (error) => /** @type {NodeJS.ErrnoException} */ (error)?.code ?? "";
 
 /**
  * Lets go of the lease with `nonce` at `file`, once, and leaves any later lease there alone.
@@ -218,7 +282,7 @@ function adoptOf(file, lease) {
     const tmp = `${file}.${lease.nonce}.tmp`;
     writeFileSync(tmp, JSON.stringify({ ...lease, ...adopted }));
     try {
-      renameSync(tmp, own);
+      whileBusy(() => renameSync(tmp, own));
     } catch (error) {
       unlinkQuiet(tmp);
       if (!ABSENT.has(/** @type {NodeJS.ErrnoException} */ (error).code ?? "")) throw error;

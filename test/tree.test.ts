@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import path from "node:path";
 
 import { keeperAlive, spawnTree, startOf } from "../src/tree.js";
 
@@ -78,4 +79,58 @@ test("a process keeper lives only while a process with its pid runs that started
   expect(await gone(() => keeperAlive({ pid, start: 0 }))).toBe(true);
   expect(startOf(pid)).toBe(0);
   expect(keeperAlive({ group: 0 })).toBe(false);
+});
+
+// The Windows adapter, driven through the POSIX stand-in for proctor-helper. What only a real
+// Job Object proves (kill on helper death, no breakaway, .cmd resolution) is not covered here.
+describe("through proctor-helper", () => {
+  const fake = path.join(import.meta.dir, "..", "native", "fake-helper.mjs");
+  beforeAll(() => {
+    process.env.PROCTOR_HELPER = fake;
+  });
+  afterAll(() => {
+    delete process.env.PROCTOR_HELPER;
+  });
+
+  test("the helper is the keeper, and the tree pipes its output and settles with its exit code", async () => {
+    const tree = spawnTree(["sh", "-c", "echo out; sleep 0.3; exit 3"], { env, stdio: "pipe" });
+    const keeper = tree.keeper;
+    if (!keeper || !("pid" in keeper)) throw new Error("expected a process keeper");
+    expect(keeperAlive(keeper)).toBe(true);
+    const out: Buffer[] = [];
+    tree.stdout?.on("data", (chunk: Buffer) => out.push(chunk));
+    expect(await tree.exited).toEqual({ code: 3, signal: null, usage: {} });
+    expect(Buffer.concat(out).toString()).toBe("out\n");
+    expect(await gone(() => keeperAlive(keeper))).toBe(true);
+  });
+
+  test("a command the helper cannot find settles with 127", async () => {
+    const tree = spawnTree(["/nonexistent/proctor-tree-test"], { env, stdio: "ignore" });
+    expect((await tree.exited).code).toBe(127);
+  });
+
+  test("a stop request reaches the processes the command started", async () => {
+    const tree = spawnTree(["sh", "-c", "sleep 30 & echo $!; wait"], { env, stdio: "pipe" });
+    const grandchild = await new Promise<number>((resolve) => tree.stdout?.once("data", (chunk: Buffer) => resolve(Number(chunk.toString()))));
+    tree.stop("SIGTERM");
+    const exit = await tree.exited;
+    expect(exit.code).toBeGreaterThan(0);
+    expect(await gone(() => pidRuns(grandchild))).toBe(true);
+  });
+
+  test("a stop request sent before the channel connects still stops the tree", async () => {
+    const tree = spawnTree(["sleep", "30"], { env, stdio: "ignore" });
+    tree.stop("SIGKILL");
+    expect((await tree.exited).code).toBe(128 + 9);
+  });
+
+  test("usage comes from the helper's exit event, and only when asked for", async () => {
+    expect((await spawnTree(["true"], { env, stdio: "ignore", usage: true }).exited).usage).toEqual({ peakRssMb: 0, avgCores: 0 });
+    expect((await spawnTree(["true"], { env, stdio: "ignore" }).exited).usage).toEqual({});
+  });
+
+  test("startOf asks the helper", () => {
+    expect(Math.abs(startOf(process.pid) - performance.timeOrigin)).toBeLessThan(2_000);
+    expect(startOf(999_999_999)).toBe(0);
+  });
 });

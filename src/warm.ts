@@ -221,11 +221,9 @@ async function stopIfUnused(
 /** Runs the service's stop command as a process tree, which `adopt` hands the stop lock to. */
 async function runStop(lease: WarmLease, adopt: (keeper: Keeper) => void): Promise<StopOutcome> {
   if (!existsSync(lease.cwd)) return { outcome: "failed", detail: `${lease.cwd} is gone` };
-  const tree = spawnTree(["/bin/sh", "-c", lease.stop], { cwd: lease.cwd, stdio: "pipe", env: { ...process.env, PROCTOR_JOB: "1" } });
+  const shell = process.platform === "win32" ? [process.env.ComSpec ?? "cmd.exe", "/d", "/s", "/c"] : ["/bin/sh", "-c"];
+  const tree = spawnTree([...shell, lease.stop], { cwd: lease.cwd, stdio: "ignore", env: { ...process.env, PROCTOR_JOB: "1" } });
   if (tree.keeper) adopt(tree.keeper);
-  // Hide the stop command's output, and drain it so a full pipe never blocks the command.
-  tree.stdout?.resume();
-  tree.stderr?.resume();
   const timer = setTimeout(() => tree.stop("SIGKILL"), STOP_TIMEOUT_MS);
   const { code, signal } = await tree.exited;
   clearTimeout(timer);
