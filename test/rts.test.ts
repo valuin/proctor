@@ -196,8 +196,8 @@ test("Ekstazi RTS caches per-file read sets, catches Bun.file/readdir/negative-l
   expect(logs.at(-1).cas).toBe("partial");
   expect(logs.at(-1).rts).toMatchObject({ total: 3, hit: 2, ran: 1 });
 
-  // 4. Edit src/a.ts: a (and untraceable c) re-run; b stays cached.
-  writeFileSync(path.join(repo, "src", "a.ts"), "export const A = 1; // comment\n");
+  // 4. Edit src/a.ts (runtime edit, since comment-only edits hit semantic early cutoff): a (and untraceable c) re-run; b stays cached.
+  writeFileSync(path.join(repo, "src", "a.ts"), "export const A = 1 + 0;\n");
   res = proctor(repo, ["run", "test"]);
   expect(res.status).toBe(0);
   logs = readLogs();
@@ -695,8 +695,8 @@ test("workspace `bun run --filter ... test` expands into per-package RTS and sha
     expect(readLogs().at(-1).cas).toBe("hit");
     expect(readLogs().at(-1).rts).toMatchObject({ total: 3, hit: 3, ran: 0 });
 
-    // 3. Edit leaf.ts: root run re-runs ONLY leaf.test.ts (1/3), hitting other.test.ts and api.test.ts!
-    writeFileSync(path.join(ws, "packages", "dom", "src", "leaf.ts"), "export const LEAF = 1; // edit\n");
+    // 3. Edit leaf.ts (runtime edit, since comment-only edits hit semantic early cutoff): root run re-runs ONLY leaf.test.ts (1/3)!
+    writeFileSync(path.join(ws, "packages", "dom", "src", "leaf.ts"), "export const LEAF = 1 + 0;\n");
     res = proctor(ws, ["run", "test"]);
     expect(res.status).toBe(0);
     expect(readLogs().at(-1).cas).toBe("partial");

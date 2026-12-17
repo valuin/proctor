@@ -33,6 +33,8 @@ type PgliteInner = {
   waitReady?: unknown;
   close(...args: unknown[]): Promise<unknown>;
   clone(...args: unknown[]): Promise<PgliteInner>;
+  exec?(sql: string, ...args: unknown[]): Promise<unknown>;
+  dumpDataDir?(compression?: string): Promise<Blob>;
 };
 type PgliteCtor = {
   new (...args: unknown[]): PgliteInner;
@@ -47,12 +49,35 @@ if (traceDir && worktreeEnv) {
 
   const origRealpathSync = fsSnap.realpathSync;
   const origStatSync = fsSnap.statSync;
+  const origLstatSync = fsSnap.lstatSync;
+  const origReadFileSync = fsSnap.readFileSync;
   const origWriteFileSync = fsSnap.writeFileSync;
   const origRenameSync = fsSnap.renameSync;
   const origMkdirSync = fsSnap.mkdirSync;
 
   const worktree = origRealpathSync(worktreeEnv);
   const worktreePrefix = worktree.endsWith(path.sep) ? worktree : `${worktree}${path.sep}`;
+  // A linked git worktree's `.git` file points outside the worktree to `<main>/.git/worktrees/<id>`
+  // and its `commondir`. Treat them like `.git/` in a primary checkout so reading git metadata does not
+  // mark the test untraceable.
+  const gitMetaPrefixes: string[] = [];
+  try {
+    const dotGit = path.join(worktree, ".git");
+    if (origLstatSync(dotGit, { throwIfNoEntry: false })?.isFile()) {
+      const line = origReadFileSync(dotGit, "utf8").trim();
+      if (line.startsWith("gitdir:")) {
+        const gitDir = safeRealpath(path.resolve(worktree, line.slice(7).trim()));
+        gitMetaPrefixes.push(gitDir.endsWith(path.sep) ? gitDir : `${gitDir}${path.sep}`);
+        const cdFile = path.join(gitDir, "commondir");
+        if (origStatSync(cdFile, { throwIfNoEntry: false })?.isFile()) {
+          const commonDir = safeRealpath(path.resolve(gitDir, origReadFileSync(cdFile, "utf8").trim()));
+          gitMetaPrefixes.push(commonDir.endsWith(path.sep) ? commonDir : `${commonDir}${path.sep}`);
+        }
+      }
+    }
+  } catch {
+    // Primary checkout or unreadable .git.
+  }
   const realTmp = safeRealpath(tmpdir());
   const home = homedir();
   const proctorHome = process.env.PROCTOR_HOME ? safeRealpath(process.env.PROCTOR_HOME) : "";
@@ -133,7 +158,8 @@ if (traceDir && worktreeEnv) {
           result = parts.includes("node_modules") || parts[0] === ".git" ? { kind: "nm" } : { kind: "in", rel };
         }
       } else {
-        result = { kind: "out", abs: resolved };
+        const withSep = resolved.endsWith(path.sep) ? resolved : `${resolved}${path.sep}`;
+        result = gitMetaPrefixes.some((p) => withSep.startsWith(p)) ? { kind: "nm" } : { kind: "out", abs: resolved };
       }
     }
     classifyCache.set(abs, result);
@@ -141,9 +167,11 @@ if (traceDir && worktreeEnv) {
   }
 
   const files = new Set<string>();
+  const fsFiles = new Set<string>();
   const missing = new Set<string>();
   const dirs = new Set<string>();
   const absent = new Set<string>();
+  const ephemeralRoots = new Set<string>();
   let untraceable: string | null = null;
 
   function markUntraceable(reason: string) {
@@ -180,6 +208,7 @@ if (traceDir && worktreeEnv) {
       return;
     }
     if (files.has(c.rel)) {
+      fsFiles.add(c.rel);
       seenReads.add(abs);
       return;
     }
@@ -187,6 +216,7 @@ if (traceDir && worktreeEnv) {
     if (!st) missing.add(c.rel);
     else if (st.isFile()) {
       files.add(c.rel);
+      fsFiles.add(c.rel);
       seenReads.add(abs);
     }
   }
@@ -205,7 +235,14 @@ if (traceDir && worktreeEnv) {
     dirs.add(c.rel);
   }
 
-  function recordWrite(p: unknown) {
+  function isUnderEphemeral(rel: string): boolean {
+    for (const root of ephemeralRoots) {
+      if (rel === root || rel.startsWith(`${root}/`)) return true;
+    }
+    return false;
+  }
+
+  function recordWrite(p: unknown, isMkdir = false) {
     const abs = pathLikeToAbs(p);
     if (!abs) return;
     // Invalidate classify cache for written path in case a missing file was created.
@@ -213,9 +250,19 @@ if (traceDir && worktreeEnv) {
     seenReads.delete(abs);
     const c = classify(abs);
     if (c.kind === "in" && c.rel !== ".") {
+      const full = path.join(worktree, c.rel);
+      const st = origStatSync(full, { throwIfNoEntry: false });
+      if (isMkdir && st?.isDirectory()) return; // No-op `mkdir(existing, { recursive: true })`.
+      if (isUnderEphemeral(c.rel)) return;
+      if (!st) {
+        // Defer check to afterAll: a test that creates and removes its own temp dir leaves the tree clean.
+        ephemeralRoots.add(c.rel);
+        return;
+      }
       markUntraceable(`worktree-write:${c.rel}`);
     }
   }
+  const recordMkdir: Hook = (p) => recordWrite(p, true);
 
   type Hook = (arg: unknown) => void;
   /**
@@ -242,7 +289,8 @@ if (traceDir && worktreeEnv) {
   const touches: Record<string, Hook[]> = { rename: [recordWrite, recordWrite], copyFile: [recordRead, recordWrite] };
   for (const name of ["readFile", "stat", "lstat", "access", "open", "realpath", "readlink"]) touches[name] = [recordRead];
   for (const name of ["readdir", "opendir"]) touches[name] = [recordDir];
-  for (const name of ["writeFile", "appendFile", "unlink", "rm", "mkdir"]) touches[name] = [recordWrite];
+  for (const name of ["writeFile", "appendFile", "unlink", "rm"]) touches[name] = [recordWrite];
+  touches.mkdir = [recordMkdir];
 
   const wrappedFsPromises = wrapAll(fspSnap, touches);
   wrappedFsPromises.default = wrappedFsPromises;
@@ -302,13 +350,35 @@ if (traceDir && worktreeEnv) {
     Bun.spawn = untraced(origBunSpawn!, "Bun.spawn") as typeof Bun.spawn;
     Bun.spawnSync = untraced(Bun.spawnSync, "Bun.spawnSync") as typeof Bun.spawnSync;
     if (Bun.Glob?.prototype) {
+      const globPatterns = new WeakMap<object, string>();
+      const OrigGlob = Bun.Glob;
+      Bun.Glob = new Proxy(OrigGlob, {
+        construct(target, args, newTarget) {
+          const inst = Reflect.construct(target, args, newTarget === Bun.Glob ? target : newTarget);
+          if (typeof args[0] === "string") globPatterns.set(inst, args[0]);
+          return inst;
+        },
+      });
       const wrapScan = <F extends Function>(fn: F): F =>
-        function (this: unknown, opts?: string | { cwd?: string }) {
-          markUntraceable(`glob:${typeof opts === "string" ? opts : opts?.cwd ?? process.cwd()}`);
+        function (this: object, opts?: string | { cwd?: string }) {
+          const rawCwd = typeof opts === "string" ? opts : opts?.cwd ?? process.cwd();
+          const abs = pathLikeToAbs(rawCwd);
+          if (abs) {
+            const c = classify(abs);
+            if (c.kind === "nm") {
+              // Inside node_modules or git metadata (covered by lockfile hash).
+            } else if (c.kind === "out") {
+              recordOutside(c.abs, "glob");
+            } else {
+              const pat = globPatterns.get(this);
+              if (pat !== undefined && !pat.includes("**") && !pat.includes("/")) recordDir(abs);
+              else markUntraceable(`glob:${c.rel}`);
+            }
+          }
           return Reflect.apply(fn, this, [opts]);
         } as unknown as F;
-      Bun.Glob.prototype.scan = wrapScan(Bun.Glob.prototype.scan);
-      Bun.Glob.prototype.scanSync = wrapScan(Bun.Glob.prototype.scanSync);
+      OrigGlob.prototype.scan = wrapScan(OrigGlob.prototype.scan);
+      OrigGlob.prototype.scanSync = wrapScan(OrigGlob.prototype.scanSync);
     }
   }
   if (typeof globalThis.fetch === "function") {
@@ -339,6 +409,22 @@ if (traceDir && worktreeEnv) {
       }
     }
 
+    // Finalize deferred ephemeral worktree writes: cleaned-up paths stay traceable;
+    // anything left behind marks the file untraceable.
+    for (const rel of ephemeralRoots) {
+      if (origStatSync(path.join(worktree, rel), { throwIfNoEntry: false })) {
+        markUntraceable(`worktree-write:${rel}`);
+      } else {
+        const prefix = `${rel}/`;
+        for (const s of [files, fsFiles, dirs]) {
+          for (const item of [...s]) {
+            if (item === rel || item.startsWith(prefix)) s.delete(item);
+          }
+        }
+        missing.add(rel);
+      }
+    }
+
     // If a file was later created/read after being probed missing, keep it in files.
     for (const f of files) missing.delete(f);
 
@@ -346,6 +432,7 @@ if (traceDir && worktreeEnv) {
       v: 1,
       file: mainClass.rel,
       files: [...files].sort(),
+      fsFiles: [...fsFiles].sort(),
       missing: [...missing].sort(),
       absent: [...absent].sort(),
       dirs: [...dirs].sort(),
@@ -377,7 +464,6 @@ if (traceDir && worktreeEnv) {
   const pgliteGcActive = process.env.PROCTOR_PGLITE_GC !== "off" && process.env.PROCTOR_PGLITE_GC !== "0";
   if ((pgliteSnapActive || pgliteGcActive) && typeof Bun !== "undefined") {
     const snapRoot = path.join(proctorHome || path.join(home, ".cache", "proctor"), "pglite-snapshots");
-    const origReadFileSync = fsSnap.readFileSync;
     const origRmSync = fsSnap.rmSync;
 
     const findPgliteVersion = (entryPath: string) => {
@@ -437,6 +523,99 @@ try {
       let cachedBlob: Blob | undefined;
       let warmAttempted = false;
 
+      // Content-addressed post-DDL PGlite snapshots: skip re-running identical CREATE TABLE/INDEX
+      // migration blocks on subsequent instances in the same file and future runs.
+      const DDL_START_RE = /^(?:CREATE|ALTER|DROP|COMMENT|SET|BEGIN|COMMIT|DO|GRANT|REVOKE|TRUNCATE)\b/i;
+      const MIG_INSERT_RE = /^INSERT\s+INTO\s+["`]?(?:[a-z0-9_]+\.)?["`]?(?:__drizzle_migrations|_prisma_migrations|schema_migrations|knex_migrations|flyway_schema_history)\b/i;
+      const isDdlSql = (sql: string): boolean => {
+        if (sql.length < 200) return false;
+        const stripped = sql
+          .replace(/\/\*[\s\S]*?\*\//g, " ")
+          .replace(/--[^\n]*/g, " ")
+          .replace(/\$\$[\s\S]*?\$\$/g, "''")
+          .replace(/'(?:''|[^'])*'/g, "''");
+        let hasDdl = false;
+        for (const raw of stripped.split(";")) {
+          const stmt = raw.trim();
+          if (!stmt) continue;
+          if (DDL_START_RE.test(stmt)) {
+            if (/^(?:CREATE|ALTER)\b/i.test(stmt)) hasDdl = true;
+            continue;
+          }
+          if (MIG_INSERT_RE.test(stmt)) continue;
+          return false;
+        }
+        return hasDdl;
+      };
+
+      type DdlResultShape = { rows: unknown[]; fields: unknown[]; affectedRows: number };
+      type DdlEntry = { blob: Blob; sqlHash: string; results: DdlResultShape[] };
+      type FileDdlHint = { ddlKey: string; sqlHash: string };
+      const ddlBlobs = new Map<string, DdlEntry>();
+      const fileKey = createHash("sha256").update(`${Bun.main || ""}\0${version}`).digest("hex").slice(0, 20);
+      const hintPath = path.join(snapRoot, `file-ddl-${fileKey}.json`);
+      let inMemHint: FileDdlHint | null | undefined;
+
+      const loadFileHint = (): FileDdlHint | null => {
+        if (inMemHint !== undefined) return inMemHint;
+        try {
+          const parsed = JSON.parse(origReadFileSync(hintPath, "utf8")) as Partial<FileDdlHint>;
+          inMemHint = parsed.ddlKey && parsed.sqlHash ? { ddlKey: parsed.ddlKey, sqlHash: parsed.sqlHash } : null;
+        } catch {
+          inMemHint = null;
+        }
+        return inMemHint;
+      };
+      const saveFileHint = (hint: FileDdlHint) => {
+        inMemHint = hint;
+        try {
+          origMkdirSync(snapRoot, { recursive: true });
+          const tmp = `${hintPath}.${process.pid}.tmp`;
+          origWriteFileSync(tmp, JSON.stringify(hint));
+          origRenameSync(tmp, hintPath);
+        } catch { /* best effort */ }
+      };
+      const getDdlEntry = (ddlKey: string): DdlEntry | undefined => {
+        const hit = ddlBlobs.get(ddlKey);
+        if (hit) return hit;
+        const tarPath = path.join(snapRoot, `ddl-${ddlKey}.tar`);
+        const metaPath = path.join(snapRoot, `ddl-${ddlKey}.meta.json`);
+        try {
+          const st = origStatSync(tarPath, { throwIfNoEntry: false });
+          if (!st || !st.isFile() || st.size <= 0) return undefined;
+          const meta = JSON.parse(origReadFileSync(metaPath, "utf8")) as { sqlHash?: string; results?: DdlResultShape[] };
+          if (!meta.sqlHash || !Array.isArray(meta.results)) return undefined;
+          const entry: DdlEntry = { blob: new Blob([origReadFileSync(tarPath)]), sqlHash: meta.sqlHash, results: meta.results };
+          ddlBlobs.set(ddlKey, entry);
+          return entry;
+        } catch {
+          return undefined;
+        }
+      };
+      const saveDdlDisk = (ddlKey: string, dump: Buffer, meta: { sqlHash: string; results: DdlResultShape[] }) => {
+        try {
+          origMkdirSync(snapRoot, { recursive: true });
+          const tarPath = path.join(snapRoot, `ddl-${ddlKey}.tar`);
+          const metaPath = path.join(snapRoot, `ddl-${ddlKey}.meta.json`);
+          const tmpTar = `${tarPath}.${process.pid}.tmp`;
+          const tmpMeta = `${metaPath}.${process.pid}.tmp`;
+          origWriteFileSync(tmpTar, dump);
+          origRenameSync(tmpTar, tarPath);
+          origWriteFileSync(tmpMeta, JSON.stringify(meta));
+          origRenameSync(tmpMeta, metaPath);
+          // Cap cached DDL snapshots to 8 most recent so disk usage stays bounded.
+          const tars = fsSnap
+            .readdirSync(snapRoot)
+            .filter((f) => f.startsWith("ddl-") && f.endsWith(".tar"))
+            .map((f) => ({ f, mt: origStatSync(path.join(snapRoot, f), { throwIfNoEntry: false })?.mtimeMs ?? 0 }))
+            .sort((a, b) => b.mt - a.mt);
+          for (const old of tars.slice(8)) {
+            origRmSync(path.join(snapRoot, old.f), { force: true });
+            origRmSync(path.join(snapRoot, old.f.replace(/\.tar$/, ".meta.json")), { force: true });
+          }
+        } catch { /* best effort */ }
+      };
+
       const getEmptySnap = () => {
         if (!cachedBlob) {
           const st = origStatSync(snapPath, { throwIfNoEntry: false });
@@ -469,14 +648,32 @@ try {
         return false;
       };
 
-      const withSnap = (a: PgliteArg, b: PgliteOptions | undefined): unknown[] => {
-        const snap = getEmptySnap();
-        if (!snap || !canInject(a, b)) {
-          return b !== undefined ? [a, b] : a !== undefined ? [a] : [];
+      const injectBlob = (a: PgliteArg, b: PgliteOptions | undefined, blob: Blob | undefined): unknown[] => {
+        if (!blob) return b !== undefined ? [a, b] : a !== undefined ? [a] : [];
+        if (a === undefined) return [{ loadDataDir: blob }];
+        if (typeof a === "string") return [a, { ...(b || {}), loadDataDir: blob }];
+        return [{ ...a, loadDataDir: blob }];
+      };
+
+      const withEmptySnap = (a: PgliteArg, b: PgliteOptions | undefined): unknown[] =>
+        canInject(a, b) ? injectBlob(a, b, getEmptySnap()) : b !== undefined ? [a, b] : a !== undefined ? [a] : [];
+
+      type DdlState =
+        | { mode: "none" }
+        | { mode: "fresh"; a: PgliteArg; b: PgliteOptions | undefined }
+        | { mode: "speculative"; a: PgliteArg; b: PgliteOptions | undefined; entry: DdlEntry }
+        | { mode: "used" };
+
+      const prepareArgs = (a: PgliteArg, b: PgliteOptions | undefined): { args: unknown[]; ddlState: DdlState } => {
+        if (!pgliteSnapActive || !canInject(a, b)) {
+          return { args: b !== undefined ? [a, b] : a !== undefined ? [a] : [], ddlState: { mode: "none" } };
         }
-        if (a === undefined) return [{ loadDataDir: snap }];
-        if (typeof a === "string") return [a, { ...(b || {}), loadDataDir: snap }];
-        return [{ ...a, loadDataDir: snap }];
+        const hint = loadFileHint();
+        const entry = hint ? getDdlEntry(hint.ddlKey) : undefined;
+        if (entry) {
+          return { args: injectBlob(a, b, entry.blob), ddlState: { mode: "speculative", a, b, entry } };
+        }
+        return { args: injectBlob(a, b, getEmptySnap()), ddlState: { mode: "fresh", a, b } };
       };
 
       const openInners = new Set<PgliteInner>();
@@ -504,7 +701,7 @@ try {
         pendingCloses.add(p);
       };
 
-      const finalizer = pgliteGcActive ? new FinalizationRegistry((inner: PgliteInner) => closeInner(inner)) : null;
+      const finalizer = pgliteGcActive ? new FinalizationRegistry((ref: { current: PgliteInner }) => closeInner(ref.current)) : null;
 
       const drainAndGc = async () => {
         // Yield first so the just-finished test's async frame unwinds off the JS stack
@@ -521,18 +718,45 @@ try {
         closesSinceGc = 0;
       };
 
-      const wrapInstance = (inner: PgliteInner): PgliteInner => {
-        if (!pgliteGcActive || !inner || typeof inner !== "object") return inner;
-        openInners.add(inner);
-        allocsSinceReclaim++;
+      const ASYNC_DB_METHODS = new Set([
+        "query", "sql", "transaction", "dumpDataDir", "listen", "describeQuery", "execProtocol", "execProtocolRaw",
+      ]);
+
+      const wrapInstance = (inner: PgliteInner, ddlState: DdlState = { mode: "none" }): PgliteInner => {
+        if ((!pgliteGcActive && ddlState.mode === "none") || !inner || typeof inner !== "object") return inner;
+        // Plain object (no closure over `handle`) so FinalizationRegistry does not retain `handle`.
+        const holder = { current: inner };
+        let state: DdlState = ddlState;
+        if (pgliteGcActive) {
+          openInners.add(holder.current);
+          allocsSinceReclaim++;
+        }
+
+        const fallbackToEmpty = async (toFresh: boolean) => {
+          if (state.mode !== "speculative") return;
+          const { a, b } = state;
+          state = toFresh ? { mode: "fresh", a, b } : { mode: "used" };
+          const old = holder.current;
+          openInners.delete(old);
+          try {
+            await Promise.resolve(old.waitReady);
+            if (!old.closed) await old.close();
+          } catch { /* ignore */ }
+          const fresh = Reflect.construct(RealPGlite, withEmptySnap(a, b)) as PgliteInner;
+          if (pgliteGcActive) openInners.add(fresh);
+          holder.current = fresh;
+          await Promise.resolve(fresh.waitReady);
+        };
+
         const handle: PgliteInner = new Proxy(inner, {
-          get(target, prop) {
+          get(_target, prop) {
             if (prop === "close") {
               return async (...args: unknown[]) => {
-                openInners.delete(target);
+                state = { mode: "used" };
+                openInners.delete(holder.current);
                 finalizer?.unregister(handle);
                 try {
-                  return await target.close(...args);
+                  return await holder.current.close(...args);
                 } finally {
                   closesSinceGc++;
                   if (closesSinceGc >= 2 && rssMB() >= RSS_GC_THRESHOLD_MB) {
@@ -545,20 +769,75 @@ try {
             if (prop === Symbol.asyncDispose) {
               return () => handle.close();
             }
-            if (prop === "clone") {
-              return async (...args: unknown[]) => {
-                if (allocsSinceReclaim >= 2 && rssMB() >= RSS_GC_THRESHOLD_MB) await drainAndGc();
-                return wrapInstance(await target.clone(...args));
+            if (prop === "exec") {
+              return async (sql: unknown, ...rest: unknown[]) => {
+                if (typeof sql === "string" && rest.length === 0) {
+                  const sqlHash = createHash("sha256").update(sql).digest("hex");
+                  if (state.mode === "speculative") {
+                    if (sqlHash === state.entry.sqlHash) {
+                      const results = state.entry.results;
+                      state = { mode: "used" };
+                      await Promise.resolve(holder.current.waitReady);
+                      return results.map((r) => ({ rows: [...r.rows], fields: [...r.fields], affectedRows: r.affectedRows }));
+                    }
+                    await fallbackToEmpty(true);
+                  }
+                  if (state.mode === "fresh" && isDdlSql(sql)) {
+                    state = { mode: "used" };
+                    const ddlKey = createHash("sha256").update(`${version}\0${sqlHash}`).digest("hex").slice(0, 24);
+                    const existing = getDdlEntry(ddlKey);
+                    const res = await holder.current.exec!(sql);
+                    if (existing) {
+                      saveFileHint({ ddlKey, sqlHash });
+                    } else if (typeof holder.current.dumpDataDir === "function") {
+                      try {
+                        const dump = Buffer.from(await (await holder.current.dumpDataDir("none")).arrayBuffer());
+                        const results: DdlResultShape[] = Array.isArray(res)
+                          ? res.map((r: { rows?: unknown[]; fields?: unknown[]; affectedRows?: number }) => ({
+                              rows: r?.rows ?? [],
+                              fields: r?.fields ?? [],
+                              affectedRows: r?.affectedRows ?? 0,
+                            }))
+                          : [];
+                        ddlBlobs.set(ddlKey, { blob: new Blob([dump]), sqlHash, results });
+                        saveDdlDisk(ddlKey, dump, { sqlHash, results });
+                        saveFileHint({ ddlKey, sqlHash });
+                      } catch { /* best effort */ }
+                    }
+                    return res;
+                  }
+                  state = { mode: "used" };
+                } else {
+                  if (state.mode === "speculative") await fallbackToEmpty(false);
+                  state = { mode: "used" };
+                }
+                return holder.current.exec!(sql as string, ...rest);
               };
             }
-            const val = Reflect.get(target, prop, target);
-            return typeof val === "function" ? val.bind(target) : val;
+            if (prop === "clone") {
+              return async (...args: unknown[]) => {
+                if (state.mode === "speculative") await fallbackToEmpty(false);
+                state = { mode: "used" };
+                if (pgliteGcActive && allocsSinceReclaim >= 2 && rssMB() >= RSS_GC_THRESHOLD_MB) await drainAndGc();
+                return wrapInstance(await holder.current.clone(...args));
+              };
+            }
+            if (typeof prop === "string" && ASYNC_DB_METHODS.has(prop)) {
+              return async (...args: unknown[]) => {
+                if (state.mode === "speculative") await fallbackToEmpty(false);
+                state = { mode: "used" };
+                const fn = Reflect.get(holder.current, prop, holder.current) as Function;
+                return fn.apply(holder.current, args);
+              };
+            }
+            const val = Reflect.get(holder.current, prop, holder.current);
+            return typeof val === "function" ? val.bind(holder.current) : val;
           },
-          set(target, prop, val) {
-            return Reflect.set(target, prop, val, target);
+          set(_target, prop, val) {
+            return Reflect.set(holder.current, prop, val, holder.current);
           },
         });
-        finalizer?.register(handle, inner, handle);
+        if (pgliteGcActive) finalizer?.register(handle, holder, handle);
         return handle;
       };
 
@@ -573,6 +852,7 @@ try {
           },
           async afterFile() {
             cachedBlob = undefined;
+            ddlBlobs.clear();
             for (const inner of [...openInners]) closeInner(inner);
             if (pendingCloses.size > 0) await Promise.allSettled([...pendingCloses]);
             openInners.clear();
@@ -583,9 +863,6 @@ try {
         afterEach(() => pgliteCleanup?.afterTest());
       }
 
-      const forwardArgs = (a: PgliteArg, b: PgliteOptions | undefined) =>
-        pgliteSnapActive ? withSnap(a, b) : b !== undefined ? [a, b] : a !== undefined ? [a] : [];
-
       // Transparent Proxy keeps RealPGlite.prototype as PGlite.prototype, so instances
       // returned by new PGlite(), PGlite.create(), and db.clone() all pass `instanceof PGlite`.
       const ProxiedPGlite: PgliteCtor = new Proxy(RealPGlite, {
@@ -594,7 +871,8 @@ try {
             Bun.gc(true);
           }
           const forwardTarget = newTarget === ProxiedPGlite ? target : newTarget;
-          return wrapInstance(Reflect.construct(target, forwardArgs(args[0], args[1]), forwardTarget));
+          const prep = prepareArgs(args[0], args[1]);
+          return wrapInstance(Reflect.construct(target, prep.args, forwardTarget), prep.ddlState);
         },
         get(target, prop) {
           if (prop === "create") {
@@ -602,7 +880,8 @@ try {
               if (pgliteGcActive && allocsSinceReclaim >= 2 && rssMB() >= RSS_GC_THRESHOLD_MB) {
                 await drainAndGc();
               }
-              return wrapInstance(await target.create(...forwardArgs(a, b)));
+              const prep = prepareArgs(a, b);
+              return wrapInstance(await target.create(...prep.args), prep.ddlState);
             };
           }
           return Reflect.get(target, prop, target);

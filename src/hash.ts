@@ -3,6 +3,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import * as nodeModule from "node:module";
 import { homedir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -99,7 +100,120 @@ export function readHeadDirect(worktree: string, gitDir?: string, commonDir?: st
   return undefined;
 }
 
-type StatEntry = { ino: number; size: number; mtimeMs: number; ctimeMs: number; sha256: string; blobSha1: string };
+const TS_MODULE_RE = /\.(?:[cm]?ts|tsx)$/i;
+const DTS_RE = /\.d\.[cm]?ts$/i;
+export const isTsModule = (rel: string): boolean => TS_MODULE_RE.test(rel) && !DTS_RE.test(rel);
+
+let bunTsTranspiler: { transformSync(code: string): string } | undefined;
+let bunTsxTranspiler: { transformSync(code: string): string } | undefined;
+
+/**
+ * Strips comments and collapses horizontal/blank-line whitespace outside strings, templates,
+ * and regex literals (preserving line breaks for ASI safety). Used under Node when Bun's
+ * native transpiler is unavailable.
+ */
+function stripCommentsAndFormat(code: string): string {
+  let out = "";
+  const n = code.length;
+  let i = 0;
+  let prevNonWs = "";
+  const regexPrev = new Set(["", "(", "[", "{", ",", ";", ":", "=", "!", "&", "|", "?", "+", "-", "*", "%", "^", "~", "<", ">", "\n"]);
+  while (i < n) {
+    const ch = code[i]!;
+    const next = code[i + 1];
+    // Line comment
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < n && code[i] !== "\n") i++;
+      continue;
+    }
+    // Block comment
+    if (ch === "/" && next === "*") {
+      i += 2;
+      let hadNl = false;
+      while (i < n && !(code[i] === "*" && code[i + 1] === "/")) {
+        if (code[i] === "\n") hadNl = true;
+        i++;
+      }
+      i += 2;
+      out += hadNl ? "\n" : " ";
+      continue;
+    }
+    // String or template literal (preserve verbatim; templates may contain `${}` comments, kept conservative)
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const q = ch;
+      out += ch;
+      i++;
+      while (i < n) {
+        const c = code[i]!;
+        out += c;
+        i++;
+        if (c === "\\" && i < n) { out += code[i]!; i++; continue; }
+        if (c === q) break;
+      }
+      prevNonWs = q;
+      continue;
+    }
+    // Regex literal heuristic
+    if (ch === "/" && regexPrev.has(prevNonWs)) {
+      out += ch;
+      i++;
+      let inClass = false;
+      while (i < n) {
+        const c = code[i]!;
+        out += c;
+        i++;
+        if (c === "\\" && i < n) { out += code[i]!; i++; continue; }
+        if (c === "[") inClass = true;
+        else if (c === "]") inClass = false;
+        else if (c === "/" && !inClass) break;
+        else if (c === "\n") break;
+      }
+      prevNonWs = "/";
+      continue;
+    }
+    out += ch;
+    if (ch !== " " && ch !== "\t" && ch !== "\r") prevNonWs = ch;
+    i++;
+  }
+  return out
+    .split("\n")
+    .map((line) => line.replace(/[ \t\r]+/g, " ").trim())
+    .filter((line) => line.length > 0)
+    .join("\n");
+}
+
+/**
+ * Computes a semantic hash of a TypeScript module by stripping types, comments, and formatting.
+ * Returns "" for non-TS files or on any parser fallback so callers safely fall back to raw SHA-256.
+ */
+export function semanticHashTs(rel: string, buf: Buffer): string {
+  if (!isTsModule(rel)) return "";
+  const src = buf.toString("utf8");
+  const isTsx = rel.endsWith(".tsx") || rel.endsWith(".TSX");
+  if (typeof Bun !== "undefined" && typeof Bun.Transpiler === "function") {
+    try {
+      if (isTsx) bunTsxTranspiler ??= new Bun.Transpiler({ loader: "tsx" });
+      else bunTsTranspiler ??= new Bun.Transpiler({ loader: "ts" });
+      const js = (isTsx ? bunTsxTranspiler : bunTsTranspiler)!.transformSync(src);
+      return `b1:${createHash("sha256").update(js).digest("hex")}`;
+    } catch {
+      return "";
+    }
+  }
+  if (!isTsx && typeof nodeModule.stripTypeScriptTypes === "function") {
+    try {
+      const stripped = nodeModule.stripTypeScriptTypes(src, { mode: "strip" });
+      const norm = stripCommentsAndFormat(stripped);
+      return `n1:${createHash("sha256").update(norm).digest("hex")}`;
+    } catch {
+      return "";
+    }
+  }
+  return "";
+}
+
+type StatEntry = { ino: number; size: number; mtimeMs: number; ctimeMs: number; sha256: string; blobSha1: string; semHash: string };
 
 const MAX_STAT_CACHE_ENTRIES = 25_000;
 const RACY_GUARD_MS = 1_000;
@@ -132,7 +246,7 @@ export class StatCache {
     const nl = raw.indexOf("\n");
     if (nl < 0) return;
     const header = raw.slice(0, nl).split("\t");
-    const saved = header[0] === "v2" ? Number(header[1]) : Number.NaN;
+    const saved = header[0] === "v3" ? Number(header[1]) : Number.NaN;
     if (!Number.isFinite(saved)) return;
     this.savedAtMs = saved;
     for (let pos = nl + 1; pos < raw.length; ) {
@@ -140,10 +254,10 @@ export class StatCache {
       if (end < 0) end = raw.length;
       if (end > pos) {
         const p = raw.slice(pos, end).split("\t");
-        if (p.length === 7) {
+        if (p.length === 8) {
           const ino = Number(p[0]), size = Number(p[1]), mtimeMs = Number(p[2]), ctimeMs = Number(p[3]);
-          if (Number.isFinite(ino) && Number.isFinite(size) && Number.isFinite(mtimeMs) && Number.isFinite(ctimeMs) && p[4] && p[6]) {
-            this.entries.set(p[6], { ino, size, mtimeMs, ctimeMs, sha256: p[4], blobSha1: p[5] ?? "" });
+          if (Number.isFinite(ino) && Number.isFinite(size) && Number.isFinite(mtimeMs) && Number.isFinite(ctimeMs) && p[4] && p[7]) {
+            this.entries.set(p[7], { ino, size, mtimeMs, ctimeMs, sha256: p[4], blobSha1: p[5] ?? "", semHash: p[6] ?? "" });
           }
         }
       }
@@ -151,8 +265,8 @@ export class StatCache {
     }
   }
 
-  hashFile(rel: string, { needBlob = false, maxBytes }: { needBlob?: boolean; maxBytes?: number } = {}): {
-    size: number; mtimeMs: number; sha256?: string; blobSha1?: string;
+  hashFile(rel: string, { needBlob = false, needSemantic = false, maxBytes }: { needBlob?: boolean; needSemantic?: boolean; maxBytes?: number } = {}): {
+    size: number; mtimeMs: number; sha256?: string; blobSha1?: string; semHash?: string;
   } | null {
     const full = path.join(this.worktree, rel);
     let st: import("node:fs").Stats;
@@ -163,15 +277,19 @@ export class StatCache {
     }
     if (!st.isFile()) return null;
     if (maxBytes !== undefined && st.size > maxBytes) return { size: st.size, mtimeMs: st.mtimeMs };
+    const wantSem = needSemantic && isTsModule(rel);
+    const semPrefix = typeof Bun !== "undefined" ? "b1:" : "n1:";
     const canCache = !/[\t\n\r]/.test(rel);
     if (canCache) {
       this.touched.add(rel);
       const hit = this.entries.get(rel);
       if (
         hit && hit.ino === st.ino && hit.size === st.size && hit.mtimeMs === st.mtimeMs && hit.ctimeMs === st.ctimeMs &&
-        st.mtimeMs < this.savedAtMs - RACY_GUARD_MS && (!needBlob || hit.blobSha1.length === 40)
+        st.mtimeMs < this.savedAtMs - RACY_GUARD_MS &&
+        (!needBlob || hit.blobSha1.length === 40) &&
+        (!wantSem || hit.semHash.startsWith(semPrefix))
       ) {
-        return { size: st.size, mtimeMs: st.mtimeMs, sha256: hit.sha256, blobSha1: hit.blobSha1 };
+        return { size: st.size, mtimeMs: st.mtimeMs, sha256: hit.sha256, blobSha1: hit.blobSha1, semHash: hit.semHash };
       }
     }
     let buf: Buffer;
@@ -181,12 +299,18 @@ export class StatCache {
       return null;
     }
     const sha256 = createHash("sha256").update(buf).digest("hex");
-    const blobSha1 = needBlob ? createHash("sha1").update(`blob ${buf.length}\0`).update(buf).digest("hex") : "";
+    const prev = canCache ? this.entries.get(rel) : undefined;
+    const blobSha1 = needBlob
+      ? createHash("sha1").update(`blob ${buf.length}\0`).update(buf).digest("hex")
+      : prev && prev.sha256 === sha256 ? prev.blobSha1 : "";
+    const semHash = wantSem
+      ? semanticHashTs(rel, buf)
+      : prev && prev.sha256 === sha256 ? prev.semHash : "";
     if (canCache) {
-      this.entries.set(rel, { ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, sha256, blobSha1 });
+      this.entries.set(rel, { ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, sha256, blobSha1, semHash });
       this.dirty = true;
     }
-    return { size: st.size, mtimeMs: st.mtimeMs, sha256, blobSha1 };
+    return { size: st.size, mtimeMs: st.mtimeMs, sha256, blobSha1, semHash };
   }
 
   stampIgnored(rel: string): string {
@@ -197,11 +321,11 @@ export class StatCache {
   save(): void {
     if (!this.dirty) return;
     const now = Date.now();
-    const lines = [`v2\t${now}`];
+    const lines = [`v3\t${now}`];
     const prune = this.entries.size > MAX_STAT_CACHE_ENTRIES;
     for (const [rel, e] of this.entries) {
       if (prune && !this.touched.has(rel)) continue;
-      lines.push(`${e.ino}\t${e.size}\t${e.mtimeMs}\t${e.ctimeMs}\t${e.sha256}\t${e.blobSha1}\t${rel}`);
+      lines.push(`${e.ino}\t${e.size}\t${e.mtimeMs}\t${e.ctimeMs}\t${e.sha256}\t${e.blobSha1}\t${e.semHash}\t${rel}`);
     }
     try {
       writeAtomic(this.file, `${lines.join("\n")}\n`);

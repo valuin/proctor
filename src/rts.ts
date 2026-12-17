@@ -8,7 +8,7 @@ import * as v from "valibot";
 import type { TestRunner } from "./bun-test.ts";
 import { computeCasKey, envForKey, VerdictKey, verdictKeyOf } from "./cas.ts";
 import { configOf, type GateTier } from "./config.ts";
-import { LOCKFILES, runtimeVersionOf, StatCache } from "./hash.ts";
+import { isTsModule, LOCKFILES, runtimeVersionOf, StatCache } from "./hash.ts";
 import type { Invocation } from "./invocation.ts";
 import type { GitPlace } from "./runs.ts";
 import { readJson, updateJson, writeAtomic } from "./store.ts";
@@ -17,6 +17,7 @@ export const FileTrace = v.object({
   v: v.literal(1),
   file: v.string(),
   files: v.array(v.string()),
+  fsFiles: v.optional(v.array(v.string())),
   missing: v.array(v.string()),
   absent: v.array(v.string()),
   dirs: v.array(v.string()),
@@ -53,6 +54,7 @@ export function rtsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
 export class FileHasher {
   worktree: string;
   fileHashes = new Map<string, string | null>();
+  semHashes = new Map<string, string | null>();
   fileMtimes = new Map<string, number | null>();
   dirHashes = new Map<string, string | null>();
   private statCache: StatCache;
@@ -72,7 +74,24 @@ export class FileHasher {
     }
     this.fileHashes.set(rel, hashed.sha256);
     this.fileMtimes.set(rel, hashed.mtimeMs);
+    if (hashed.semHash) this.semHashes.set(rel, hashed.semHash);
     return hashed.sha256;
+  }
+
+  hashSemantic(rel: string): string | null {
+    if (this.semHashes.has(rel)) return this.semHashes.get(rel) ?? null;
+    const hashed = this.statCache.hashFile(rel, { needSemantic: true });
+    if (!hashed?.sha256) {
+      this.fileHashes.set(rel, null);
+      this.semHashes.set(rel, null);
+      this.fileMtimes.set(rel, null);
+      return null;
+    }
+    this.fileHashes.set(rel, hashed.sha256);
+    this.fileMtimes.set(rel, hashed.mtimeMs);
+    const digest = hashed.semHash || hashed.sha256;
+    this.semHashes.set(rel, digest);
+    return digest;
   }
 
   save(): void { this.statCache.save(); }
@@ -173,16 +192,18 @@ export async function computeBaseContextHash({
   return h.digest("hex");
 }
 
-export function computeTraceVerdictKey({ baseContextHash, trace, hasher }: {
-  baseContextHash: string; trace: FileTrace; hasher: FileHasher;
+export function computeTraceVerdictKey({ baseContextHash, trace, hasher, semantic = false }: {
+  baseContextHash: string; trace: FileTrace; hasher: FileHasher; semantic?: boolean;
 }): VerdictKey | undefined {
   if (trace.untraceable) return undefined;
   const h = createHash("sha256");
   h.update(`proctor-rts-verdict:v1\nctx:${baseContextHash}\nfile:${trace.file}\n`);
+  const fsSet = semantic && trace.fsFiles ? new Set(trace.fsFiles) : undefined;
   for (const rel of trace.files) {
-    const digest = hasher.hashFile(rel);
+    const useSem = fsSet !== undefined && !fsSet.has(rel) && isTsModule(rel);
+    const digest = useSem ? hasher.hashSemantic(rel) : hasher.hashFile(rel);
     if (!digest) return undefined;
-    h.update(`f:${rel}:${digest}\n`);
+    h.update(`${useSem ? "s" : "f"}:${rel}:${digest}\n`);
   }
   for (const rel of trace.missing) { if (hasher.exists(rel)) return undefined; h.update(`m:${rel}\n`); }
   for (const abs of trace.absent) { if (existsSync(abs)) return undefined; h.update(`x:${abs}\n`); }
@@ -273,6 +294,27 @@ export function makeWholeTreeKeyFactory({ inv, cwd, place, tier, env }: {
 const FileTimings = v.record(v.string(), v.record(v.string(), v.number()));
 const timingsFile = (home: string) => path.join(home, "file-timings.json");
 export const loadFileTimings = (home: string, repoId: string): Record<string, number> => readJson(timingsFile(home), FileTimings)?.[repoId] ?? {};
+
+const LastFailed = v.record(v.string(), v.array(v.string()));
+const lastFailedFile = (home: string) => path.join(home, "last-failed.json");
+export const loadLastFailed = (home: string, repoId: string): string[] => readJson(lastFailedFile(home), LastFailed)?.[repoId] ?? [];
+
+export function saveLastFailed(home: string, repoId: string, { passed, failed }: { passed: string[]; failed: string[] }): void {
+  if (passed.length === 0 && failed.length === 0) return;
+  try {
+    updateJson(lastFailedFile(home), LastFailed, (data = {}) => {
+      const prev = new Set(data[repoId] ?? []);
+      for (const f of passed) prev.delete(f);
+      for (const f of failed) prev.add(f);
+      if (prev.size === 0) {
+        if (!(repoId in data)) return data;
+        const { [repoId]: _, ...rest } = data;
+        return rest;
+      }
+      return { ...data, [repoId]: [...prev].sort() };
+    });
+  } catch { /* best effort */ }
+}
 
 export function saveFileTimings(home: string, repoId: string, updates: Record<string, number>): void {
   if (Object.keys(updates).length === 0) return;
