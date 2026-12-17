@@ -5,7 +5,9 @@ name: helper
 # package expects (npm/win32-<arch>/bin/proctor-helper.exe), ready for a manual `npm publish`.
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+      - lane/c-helper # temporary: lane CI
     paths: [native/**, npm/**, .github/workflows/helper.yml]
   pull_request:
     paths: [native/**, npm/**, .github/workflows/helper.yml]
