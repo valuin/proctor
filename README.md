@@ -39,7 +39,7 @@ The same six edits on a bun repo. proctor records which files each test file rea
 
 You need:
 
-- macOS or Linux. Memory-pressure scaling reads macOS kernel counters, so on Linux proctor always treats pressure as normal.
+- macOS, Linux or Windows (x64 or arm64). Memory-pressure scaling reads macOS kernel counters, so on Linux and Windows proctor always treats pressure as normal.
 - Node.js 22.18 or later.
 - `git`, which proctor uses to hash working trees for the cache.
 - Docker, only if you use `proctor sweep`.
@@ -58,6 +58,8 @@ Commands proctor doesn't schedule go straight to the real tool. [The shims](#the
 To upgrade, wait for active runs to finish, then run `npm i -g @valuinn/proctor@latest`.
 
 To work on proctor itself, clone it and put the clone's `shims` folder first on `PATH` instead. The clone runs the TypeScript source directly.
+
+On Windows there are no shims yet, so skip the `PATH` step and run checks as `proctor run -- <command>`. `npm i -g` also installs `proctor-helper` for your CPU as an optional dependency (`@valuinn/proctor-win32-x64` or `-arm64`). Each run starts under it: the helper holds the run's processes in a Job Object, so stopping the run stops every process it started, and the run keeps its slot if proctor itself is killed. `PROCTOR_HELPER=<path>` points at another build of the helper. [docs/helper-protocol.md](docs/helper-protocol.md) describes what it does.
 
 ## Run checks
 
@@ -136,7 +138,7 @@ Every tenth hit runs for real to catch this. A result that doesn't match deletes
 
 ### `proctor run [--lane fast|heavy] [--tier inner|gate] [--no-cas] [--remote] [--hybrid] [--] <command...>`
 
-Runs a check, tees its output, and adds a line to `runs.jsonl` in `~/Library/Caches/proctor` (`~/.cache/proctor` on Linux, or `PROCTOR_HOME`). That folder is `<home>` below. Runs that aren't split through the per-file test cache also log `peakRssMb` and `avgCores`: the process group's peak memory and its mean CPU use in cores, sampled every 5 s.
+Runs a check, tees its output, and adds a line to `runs.jsonl` in `~/Library/Caches/proctor` (`~/.cache/proctor` on Linux and Windows, or `PROCTOR_HOME`). That folder is `<home>` below. Runs that aren't split through the per-file test cache also log `peakRssMb` and `avgCores`: the process group's peak memory and its mean CPU use in cores, sampled every 5 s. On Windows both come from the Job Object when the run ends, and `peakRssMb` there is peak committed memory, not resident memory.
 
 `--tier gate` (or `PROCTOR_TIER=gate`) marks a merge-gate run, the final check before you merge. A run marked this way skips the cache (unless `PROCTOR_CAS=force`) and runs Playwright with no failure cap.
 
@@ -158,6 +160,7 @@ Runs a check, tees its output, and adds a line to `runs.jsonl` in `~/Library/Cac
 #### Memory pressure and workers
 
 - On macOS, proctor rates memory pressure as `normal`, `elevated`, `warn` or `critical` from `kern.memorystatus_vm_pressure_level` and `vm_stat` (compressor occupancy, swapout and compression rates).
+- On Linux and Windows pressure is always `normal`. Windows also reports a load average of 0, so slot counts there don't shrink when the machine is busy.
 - It sets `--parallel=<W>` on `bun test` and exports `PROCTOR_WORKERS` from the number of heavy runs and the current pressure. Change this with `PROCTOR_PARALLEL=off|<N>`.
 - It sets `GOMAXPROCS` (a third of the cores for background runs, at least 4) and `GOMEMLIMIT` (`2GiB` to `8GiB`, scaled to RAM and pressure) unless they're already set.
 
