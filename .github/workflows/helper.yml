@@ -1,0 +1,79 @@
+name: helper
+
+# Builds and tests native/ (proctor-helper). Windows x64 runs the unit and end-to-end tests;
+# arm64 is cross-built and checked. Each Windows job uploads its binary laid out as the platform
+# package expects (npm/win32-<arch>/bin/proctor-helper.exe), ready for a manual `npm publish`.
+on:
+  push:
+    branches: [main]
+    paths: [native/**, npm/**, .github/workflows/helper.yml]
+  pull_request:
+    paths: [native/**, npm/**, .github/workflows/helper.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+            test: true
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
+            test: false
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: native
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --target ${{ matrix.target }}
+      - run: rustup default stable
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --target ${{ matrix.target }} --all-targets -- -D warnings
+      - if: matrix.test
+        run: cargo test --locked --target ${{ matrix.target }}
+      - run: cargo build --locked --release --target ${{ matrix.target }} --bin proctor-helper
+      - name: Stage the platform package
+        shell: bash
+        run: |
+          mkdir -p ../npm/win32-${{ matrix.arch }}/bin
+          cp target/${{ matrix.target }}/release/proctor-helper.exe ../npm/win32-${{ matrix.arch }}/bin/
+          ls -l ../npm/win32-${{ matrix.arch }}/bin
+      - if: matrix.test
+        name: Smoke-test the release binary
+        shell: bash
+        env:
+          MSYS_NO_PATHCONV: "1"
+        run: |
+          exe=../npm/win32-${{ matrix.arch }}/bin/proctor-helper.exe
+          "$exe" --version
+          "$exe" health
+          set +e; "$exe" run -- cmd.exe /d /c exit 9; code=$?; set -e
+          test "$code" = 9
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proctor-win32-${{ matrix.arch }}
+          path: npm/win32-${{ matrix.arch }}
+          if-no-files-found: error
+
+  # The command-line and JSON logic is platform-independent; its unit tests also run here.
+  unix:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: native
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked

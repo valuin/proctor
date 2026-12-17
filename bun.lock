@@ -11,6 +11,10 @@
         "@types/bun": "1.4.3",
         "typescript": "7.0.2",
       },
+      "optionalDependencies": {
+        "@valuinn/proctor-win32-arm64": "0.1.1",
+        "@valuinn/proctor-win32-x64": "0.1.1",
+      },
     },
   },
   "packages": {
