@@ -50,6 +50,8 @@ enum State {
 pub struct Control {
     pipe: Handle,
     write_event: Handle,
+    /// Signalled when the pending connect or read completes, so `drop` can wait for it.
+    read_event: Handle,
     state: State,
     // The kernel writes into these while an operation is pending, so they live on the heap and
     // stay put while `Control` moves.
@@ -77,9 +79,11 @@ impl Control {
         })?;
         job.watch(pipe.0, CONTROL_KEY)?;
         let write_event = Handle::checked(unsafe { CreateEventW(null(), 1, 0, null()) })?;
+        let read_event = Handle::checked(unsafe { CreateEventW(null(), 1, 0, null()) })?;
         let mut control = Control {
             pipe,
             write_event,
+            read_event,
             state: State::Broken,
             overlapped: Box::new(unsafe { zeroed() }),
             buf: Box::new([0; BUFFER]),
@@ -141,6 +145,8 @@ impl Control {
         self.write(event);
         // FlushFileBuffers on a pipe waits until the client has read everything; a client that
         // stopped reading must not keep the helper alive, so it runs on a thread with a deadline.
+        // Past the deadline the thread stays blocked inside the kernel, whose request holds its own
+        // reference to the pipe, so dropping `Control` may still close the handle.
         let pipe = self.pipe.0 as usize;
         let (done, wait) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -152,6 +158,7 @@ impl Control {
 
     fn start_listening(&mut self) {
         *self.overlapped = unsafe { zeroed() };
+        self.overlapped.hEvent = self.read_event.0;
         self.line.clear();
         let ok = unsafe { ConnectNamedPipe(self.pipe.0, &mut *self.overlapped) } != 0;
         let error = unsafe { GetLastError() };
@@ -180,6 +187,7 @@ impl Control {
 
     fn start_reading(&mut self) {
         *self.overlapped = unsafe { zeroed() };
+        self.overlapped.hEvent = self.read_event.0;
         let ok = unsafe {
             ReadFile(
                 self.pipe.0,
@@ -227,6 +235,21 @@ impl Control {
         }
         let mut written = 0u32;
         unsafe { GetOverlappedResult(self.pipe.0, &overlapped, &mut written, 0) };
+    }
+}
+
+impl Drop for Control {
+    /// A pending connect or read still owns `overlapped` and `buf`: cancel it and wait until the
+    /// kernel is done with them before they are freed. Its completion packet lands on the port,
+    /// which nobody reads any more.
+    fn drop(&mut self) {
+        if matches!(self.state, State::Listening | State::Reading) {
+            let mut bytes = 0u32;
+            unsafe {
+                CancelIoEx(self.pipe.0, &*self.overlapped);
+                GetOverlappedResult(self.pipe.0, &*self.overlapped, &mut bytes, 1);
+            }
+        }
     }
 }
 

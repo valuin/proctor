@@ -30,6 +30,10 @@ How they are met on Windows:
   break.
 - **Background**: `--background` is a job limit (`JOB_OBJECT_LIMIT_PRIORITY_CLASS`, below normal),
   so it binds every descendant.
+- **Pipe access**: the pipe keeps the default DACL, which lets other local users open it for
+  reading. With one instance, such a client could hold the only connection (proctor then can't
+  connect) but can't send `stop`. Restricting the DACL to the current user's SID is a possible
+  hardening; it needs a Windows run to prove the connect path still works.
 - **POSIX**: every subcommand exits 125. proctor keeps its process-group adapter there.
 
 ## Using it from JS (Lane B)

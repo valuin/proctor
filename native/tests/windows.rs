@@ -475,3 +475,51 @@ fn a_taken_pipe_name_fails_with_125() {
     first.kill().unwrap();
     first.wait().unwrap();
 }
+
+/// The helper tears its pipe down with a connect still pending (no client ever came), both after
+/// the command exits and when it never starts.
+#[test]
+fn exits_cleanly_with_a_connect_pending() {
+    let status = helper()
+        .args([
+            "run",
+            "--control",
+            &pipe_name("noclient"),
+            "--",
+            FIXTURE,
+            "exit",
+            "5",
+        ])
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(5));
+    let status = helper()
+        .args([
+            "run",
+            "--control",
+            &pipe_name("nostart"),
+            "--",
+            "proctor-no-such-command-anywhere",
+        ])
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(127));
+}
+
+/// The helper tears its pipe down with a read pending: the client is connected but never writes.
+#[test]
+fn exits_cleanly_with_a_read_pending() {
+    for _ in 0..5 {
+        let name = pipe_name("silent");
+        let mut helper = detached(helper())
+            .args(["run", "--control", &name, "--", FIXTURE, "sleep", "1000"])
+            .spawn()
+            .unwrap();
+        let mut client = Client::connect(&name);
+        started_pid(&client.line());
+        assert!(client.line().starts_with(r#"{"event":"exit","code":0,"#));
+        let status =
+            wait_timeout(&mut helper, Duration::from_secs(10)).expect("helper still running");
+        assert_eq!(status.code(), Some(0));
+    }
+}
