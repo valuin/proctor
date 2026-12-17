@@ -7,6 +7,7 @@ import path from "node:path";
 import * as v from "valibot";
 
 import { Lane } from "./config.ts";
+import { inFamily, type Invocation, invocationOf, isFilter, plainScript } from "./invocation.ts";
 import { readJson } from "./store.ts";
 
 /** A field of the wrong shape reads as absent, as package managers treat it. */
@@ -35,7 +36,7 @@ export type PackageJson = v.InferOutput<typeof PackageJson>;
 /** The `package.json` in `dir`, or undefined when it is missing or not a package file. */
 export const readPackage = (dir: string): PackageJson | undefined => readJson(path.join(dir, "package.json"), PackageJson);
 
-export const isTestScript = (name: string) => name === "test" || name.startsWith("test:");
+export const isTestScript = (name: string) => inFamily(name, "test");
 
 /** The arguments given after a script name, with one leading `--` dropped. */
 export const forwardedAfter = (argv: string[], at: number) => (argv[at] === "--" ? argv.slice(at + 1) : argv.slice(at));
@@ -77,7 +78,7 @@ export function tokenizeSimpleCommand(script: string): string[] | undefined {
 }
 
 /** A test script of the package in `dir`: its leading `NAME=value` words and the command after them. */
-export function testScriptOf(dir: string, name: string): { pkg: PackageJson; env: Record<string, string>; words: string[] } | undefined {
+export function testScriptOf(dir: string, name: string): { pkg: PackageJson; env: Record<string, string>; inv: Invocation } | undefined {
   if (!isTestScript(name)) return undefined;
   const pkg = readPackage(dir);
   const script = pkg?.scripts?.[name];
@@ -90,7 +91,7 @@ export function testScriptOf(dir: string, name: string): { pkg: PackageJson; env
     const eq = tok.indexOf("=");
     env[tok.slice(0, eq)] = tok.slice(eq + 1);
   }
-  return { pkg, env, words: tokens.slice(idx) };
+  return { pkg, env, inv: invocationOf(tokens.slice(idx)) };
 }
 
 /**
@@ -204,33 +205,30 @@ export type WorkspaceScript = {
   packages: WorkspacePackageInfo[];
 };
 
-const isFilter = (word: string) => word === "--filter" || word === "-F" || word.startsWith("--filter=");
-
 /**
  * Reads a workspace test run: `bun run --filter <pat>... <test*>` (or `pnpm --filter ...`
  * when `pnpm` is allowed), given directly or as a root `test*` script. Undefined for any
  * other command, for dependency-graph selectors (`...`) and unknown flags, which need the
  * package manager's own reading.
  */
-export function workspaceScriptOf({ argv, cwd, pnpm }: { argv: string[]; cwd: string; pnpm: boolean }): WorkspaceScript | undefined {
-  const bin = path.basename(argv[0] ?? "");
-  const sub = argv[1] ?? "";
+export function workspaceScriptOf({ inv, cwd, pnpm }: { inv: Invocation; cwd: string; pnpm: boolean }): WorkspaceScript | undefined {
+  const { argv, tool, sub } = inv;
   let tokens: string[];
   let rootEnv: Record<string, string> = {};
   let forwarded: string[] = [];
-  let runnerBin = argv[0] ?? bin;
-  if (bin === "bun" && sub === "run" && isFilter(argv[2] ?? "")) {
+  let runner = inv;
+  if (tool === "bun" && sub === "run" && isFilter(argv[2] ?? "")) {
     tokens = argv.slice(2);
-  } else if (pnpm && bin === "pnpm" && isFilter(sub)) {
+  } else if (pnpm && tool === "pnpm" && isFilter(sub)) {
     tokens = argv.slice(1);
-  } else if ((bin === "bun" || (pnpm && bin === "pnpm")) && sub === "run") {
-    const root = testScriptOf(cwd, argv[2] ?? "");
+  } else if (tool === "bun" || (pnpm && tool === "pnpm")) {
+    const name = plainScript(inv);
+    const root = name === undefined ? undefined : testScriptOf(cwd, name);
     if (!root) return undefined;
-    const [inner = "", next] = root.words;
-    if (path.basename(inner) === "bun" && next === "run") tokens = root.words.slice(2);
-    else if (pnpm && path.basename(inner) === "pnpm") tokens = root.words.slice(1);
+    if (root.inv.tool === "bun" && root.inv.sub === "run") tokens = root.inv.argv.slice(2);
+    else if (pnpm && root.inv.tool === "pnpm") tokens = root.inv.argv.slice(1);
     else return undefined;
-    runnerBin = inner;
+    runner = root.inv;
     rootEnv = root.env;
     forwarded = forwardedAfter(argv, 3);
   } else {
@@ -248,7 +246,7 @@ export function workspaceScriptOf({ argv, cwd, pnpm }: { argv: string[]; cwd: st
       (pat.startsWith("!") ? excludes : includes).push(pat.replace(/^!/, ""));
       continue;
     }
-    if (tok === "run" && path.basename(runnerBin) === "pnpm") {
+    if (tok === "run" && runner.tool === "pnpm") {
       i++;
       break;
     }
@@ -266,5 +264,5 @@ export function workspaceScriptOf({ argv, cwd, pnpm }: { argv: string[]; cwd: st
     includes.length === 0 ? all.filter(kept) : [...new Set(includes.flatMap((inc) => all.filter((p) => filterMatches(inc, p) && kept(p))))];
   const packages = selected.filter((p) => typeof p.scripts[script] === "string");
   if (packages.length === 0) return undefined;
-  return { runnerBin, script, forwarded: [...forwardedAfter(tokens, i + 1), ...forwarded], rootEnv, packages };
+  return { runnerBin: runner.argv[0] ?? "", script, forwarded: [...forwardedAfter(tokens, i + 1), ...forwarded], rootEnv, packages };
 }

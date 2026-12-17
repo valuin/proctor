@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 
 import * as v from "valibot";
 
+import { type Invocation, invocationOf, isPackageManager, plainScript } from "./invocation.ts";
 import { forwardedAfter, readPackage, testScriptOf, toPosix, type WorkspacePackageInfo, workspacePackages, workspaceScriptOf } from "./command.ts";
 import { envForKey, ignoredInputsHash, type VerdictKey, verdictKeyOf } from "./cas.ts";
 import { readJson, writeAtomic } from "./store.ts";
@@ -175,38 +176,14 @@ export function resolveLocalVitestBin(cwd: string): string | undefined {
 }
 
 /**
- * Parses `tokens` starting at a vitest invocation (`vitest`, `bunx vitest`, `npx vitest`,
+ * Reads a command that starts vitest (`vitest`, `bunx vitest`, `npx vitest`,
  * `bun x vitest`, `pnpm exec vitest`, `yarn vitest`).
  * Returns `{ binPrefix, rawArgs }` or `undefined` if not a vitest run command.
  */
-function parseVitestTokens(tokens: string[], cwd: string): { binPrefix: string[]; rawArgs: string[] } | undefined {
-  if (tokens.length === 0) return undefined;
-  const bin = path.basename(tokens[0] ?? "");
-  let vitestIdx = -1;
-  let fallbackPrefix: string[] = [];
-
-  if (bin === "vitest") {
-    vitestIdx = 0;
-    fallbackPrefix = [tokens[0] ?? "vitest"];
-  } else if (bin === "npx" || bin === "bunx") {
-    let i = 1;
-    while (i < tokens.length && (tokens[i] ?? "").startsWith("-")) i++;
-    if (path.basename(tokens[i] ?? "") === "vitest") {
-      vitestIdx = i;
-      fallbackPrefix = tokens.slice(0, i + 1);
-    }
-  } else if ((bin === "bun" || bin === "pnpm" || bin === "npm") && (tokens[1] === "x" || tokens[1] === "exec")) {
-    if (path.basename(tokens[2] ?? "") === "vitest") {
-      vitestIdx = 2;
-      fallbackPrefix = tokens.slice(0, 3);
-    }
-  } else if (bin === "yarn" && path.basename(tokens[1] ?? "") === "vitest") {
-    vitestIdx = 1;
-    fallbackPrefix = tokens.slice(0, 2);
-  }
-
-  if (vitestIdx < 0) return undefined;
-  const afterBin = tokens.slice(vitestIdx + 1);
+function parseVitestTokens({ argv, launches }: Invocation, cwd: string): { binPrefix: string[]; rawArgs: string[] } | undefined {
+  if (launches?.tool !== "vitest") return undefined;
+  const fallbackPrefix = argv.slice(0, launches.at + 1);
+  const afterBin = argv.slice(launches.at + 1);
   const sub = afterBin[0] ?? "";
   let rawArgs: string[];
   if (sub === "run") {
@@ -224,27 +201,25 @@ function parseVitestTokens(tokens: string[], cwd: string): { binPrefix: string[]
   return { binPrefix, rawArgs };
 }
 
-export function expandVitestCommand({ argv, cwd }: { argv: string[]; cwd: string }): ExpandedVitest | undefined {
-  if (argv.length === 0) return undefined;
-  const bin = path.basename(argv[0] ?? "");
-  const sub = argv[1] ?? "";
+export function expandVitestCommand({ inv, cwd }: { inv: Invocation; cwd: string }): ExpandedVitest | undefined {
+  const { argv, tool, sub } = inv;
 
   const scriptEnv: Record<string, string> = {};
   let expandedFromScript: string | undefined;
   let parsed: { binPrefix: string[], rawArgs: string[] } | undefined;
 
-  if ((bin === "bun" || bin === "npm" || bin === "pnpm" || bin === "yarn") && (sub === "run" || sub === "test")) {
-    const scriptName = sub === "test" ? "test" : (argv[2] ?? "");
-    const script = testScriptOf(cwd, scriptName);
+  if (isPackageManager(tool) && (sub === "run" || sub === "test")) {
+    const scriptName = sub === "test" ? "test" : plainScript(inv);
+    const script = scriptName === undefined ? undefined : testScriptOf(cwd, scriptName);
     if (!script) return undefined;
     Object.assign(scriptEnv, script.env);
-    const baseParsed = parseVitestTokens(script.words, cwd);
+    const baseParsed = parseVitestTokens(script.inv, cwd);
     if (!baseParsed) return undefined;
     const argStart = sub === "test" ? 2 : 3;
     parsed = { binPrefix: baseParsed.binPrefix, rawArgs: [...baseParsed.rawArgs, ...forwardedAfter(argv, argStart)] };
     expandedFromScript = scriptName;
   } else {
-    parsed = parseVitestTokens(argv, cwd);
+    parsed = parseVitestTokens(inv, cwd);
   }
 
   if (!parsed) return undefined;
@@ -331,12 +306,12 @@ export function expandVitestCommand({ argv, cwd }: { argv: string[]; cwd: string
   };
 }
 
-export function expandVitestWorkspaceCommand({ argv, cwd }: { argv: string[]; cwd: string }): WorkspaceVitestTarget[] | undefined {
-  const run = workspaceScriptOf({ argv, cwd, pnpm: true });
+export function expandVitestWorkspaceCommand({ inv, cwd }: { inv: Invocation; cwd: string }): WorkspaceVitestTarget[] | undefined {
+  const run = workspaceScriptOf({ inv, cwd, pnpm: true });
   if (!run) return undefined;
   const targets = run.packages.map((pkg): WorkspaceVitestTarget => {
     const pkgArgv = [run.runnerBin, "run", run.script, ...run.forwarded];
-    const expanded = expandVitestCommand({ argv: pkgArgv, cwd: pkg.absDir });
+    const expanded = expandVitestCommand({ inv: invocationOf(pkgArgv), cwd: pkg.absDir });
     return expanded
       ? { kind: "vitest", name: pkg.name, cwd: pkg.absDir, pkgArgv, expanded: { ...expanded, scriptEnv: { ...run.rootEnv, ...expanded.scriptEnv } } }
       : { kind: "passthrough", name: pkg.name, cwd: pkg.absDir, pkgArgv, scriptEnv: { ...run.rootEnv } };

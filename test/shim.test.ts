@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+
+import { invocationOf, routes, SCRIPTS, SERVICE_SUFFIXES, TOOLS } from "../src/invocation.ts";
 
 const shims = path.join(import.meta.dir, "..", "shims");
 let home: string;
@@ -115,4 +117,62 @@ test("inside a proctor job nothing is logged again", () => {
 test("watch mode goes straight to bun", () => {
   bun(["test", "--watch", "--help"]);
   expect(logged()).toEqual([]);
+});
+
+test("the shim routes exactly what the rule table says, for every tool and script in it", { timeout: 60_000 }, async () => {
+  // A copy of the shim whose `node` is a stand-in, so a routed command prints "routed" without starting proctor.
+  const root = mkdtempSync(path.join(tmpdir(), "proctor-shim-table-"));
+  try {
+    mkdirSync(path.join(root, "shims"));
+    mkdirSync(path.join(root, "bin"));
+    for (const name of ["bun", "bunx", "npx"]) {
+      copyFileSync(path.join(shims, "bun"), path.join(root, "shims", name));
+      chmodSync(path.join(root, "shims", name), 0o755);
+    }
+    writeFileSync(path.join(root, "bin", "node"), "#!/bin/sh\necho routed\n");
+    chmodSync(path.join(root, "bin", "node"), 0o755);
+    const env = { PROCTOR_JOB: "", PATH: `${path.join(root, "shims")}:${path.join(root, "bin")}:${tools}:/usr/bin:/bin` };
+
+    const cases: [string, string[]][] = [
+      ["bun", ["test"]],
+      ["bun", ["test", "--watch"]],
+      ["bun", ["install"]],
+      ["bun", ["run"]],
+      ["bun", ["run", "dev"]],
+      ["bunx", ["cowsay"]],
+      ["npx", ["--yes", "create-thing"]],
+    ];
+    for (const tool of TOOLS.keys()) {
+      for (const args of [[tool], [tool, "test"], [tool, "install"], [tool, "run", "--ui"]]) {
+        cases.push(["bunx", ["--bun", ...args]], ["npx", args], ["bun", ["x", ...args]]);
+      }
+    }
+    for (const [name, rule] of SCRIPTS) {
+      const scripts = rule.family ? [name, `${name}:unit`, ...SERVICE_SUFFIXES.map((suffix) => `${name}${suffix}`)] : [name, `${name}:unit`];
+      for (const script of scripts) cases.push(["bun", ["run", script]], ["bun", ["--filter", "web", "run", script]]);
+    }
+
+    const shimSays = async ([name, args]: [string, string[]]) => {
+      const proc = Bun.spawn([path.join(root, "shims", name), ...args], { cwd: project, env, stdout: "pipe" });
+      const out = await new Response(proc.stdout).text();
+      if (out === "routed\n") return true;
+      if (out === `real ${name} ${args.join(" ")}\n`) return false;
+      return `unexpected output: ${out}`;
+    };
+    const disagree: string[] = [];
+    // A few at a time: each run of the shim starts a handful of processes.
+    for (let i = 0; i < cases.length; i += 16) {
+      const batch = cases.slice(i, i + 16);
+      const said = await Promise.all(batch.map(shimSays));
+      batch.forEach(([name, args], j) => {
+        const table = routes(invocationOf([name, ...args]));
+        if (said[j] !== table) disagree.push(`${name} ${args.join(" ")}: shim ${said[j]}, table ${table}`);
+      });
+    }
+    expect(disagree).toEqual([]);
+    // The corpus reaches both answers, so a shim that always says one thing cannot pass.
+    expect(cases.filter(([name, args]) => routes(invocationOf([name, ...args]))).length).toBeGreaterThan(50);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

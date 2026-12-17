@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
+import { invocationOf } from "../src/invocation.ts";
 
 import { casEligible } from "../src/cas.ts";
 import { laneOf } from "../src/runs.ts";
@@ -56,20 +57,20 @@ describe("vitest adapter detection & expansion", () => {
       }),
     );
 
-    const direct = expandVitestCommand({ argv: ["vitest", "run"], cwd: dir });
+    const direct = expandVitestCommand({ inv: invocationOf(["vitest", "run"]), cwd: dir });
     expect(direct?.canSelect).toBe(true);
     expect(direct?.positionals).toEqual([]);
 
-    const flagRun = expandVitestCommand({ argv: ["vitest", "--run"], cwd: dir });
+    const flagRun = expandVitestCommand({ inv: invocationOf(["vitest", "--run"]), cwd: dir });
     expect(flagRun?.canSelect).toBe(true);
 
-    const bunxRun = expandVitestCommand({ argv: ["bunx", "vitest", "run"], cwd: dir });
+    const bunxRun = expandVitestCommand({ inv: invocationOf(["bunx", "vitest", "run"]), cwd: dir });
     expect(bunxRun?.canSelect).toBe(true);
 
-    const npxRun = expandVitestCommand({ argv: ["npx", "vitest", "run"], cwd: dir });
+    const npxRun = expandVitestCommand({ inv: invocationOf(["npx", "vitest", "run"]), cwd: dir });
     expect(npxRun?.canSelect).toBe(true);
 
-    const pnpmExec = expandVitestCommand({ argv: ["pnpm", "exec", "vitest", "run"], cwd: dir });
+    const pnpmExec = expandVitestCommand({ inv: invocationOf(["pnpm", "exec", "vitest", "run"]), cwd: dir });
     expect(pnpmExec?.canSelect).toBe(true);
 
     for (const argv of [
@@ -80,7 +81,7 @@ describe("vitest adapter detection & expansion", () => {
       ["pnpm", "run", "test"],
       ["yarn", "test"],
     ]) {
-      const exp = expandVitestCommand({ argv, cwd: dir });
+      const exp = expandVitestCommand({ inv: invocationOf(argv), cwd: dir });
       expect(exp).toBeDefined();
       expect(exp?.expandedFromScript).toBe("test");
       expect(exp?.scriptEnv).toEqual({ NODE_ENV: "test" });
@@ -88,22 +89,22 @@ describe("vitest adapter detection & expansion", () => {
     }
 
     // Targeted file commands must never be narrowed.
-    const targeted = expandVitestCommand({ argv: ["bun", "run", "test", "src/foo.test.ts"], cwd: dir });
+    const targeted = expandVitestCommand({ inv: invocationOf(["bun", "run", "test", "src/foo.test.ts"]), cwd: dir });
     expect(targeted?.canSelect).toBe(false);
     expect(targeted?.positionals).toEqual(["src/foo.test.ts"]);
 
     // Ineligible flags disable selection without rejecting the command.
-    const cov = expandVitestCommand({ argv: ["vitest", "run", "--coverage"], cwd: dir });
+    const cov = expandVitestCommand({ inv: invocationOf(["vitest", "run", "--coverage"]), cwd: dir });
     expect(cov?.canSelect).toBe(false);
-    const bail = expandVitestCommand({ argv: ["vitest", "run", "--bail=1"], cwd: dir });
+    const bail = expandVitestCommand({ inv: invocationOf(["vitest", "run", "--bail=1"]), cwd: dir });
     expect(bail?.canSelect).toBe(false);
 
     // Watch / UI / complex shell scripts are rejected completely.
-    expect(expandVitestCommand({ argv: ["vitest", "watch"], cwd: dir })).toBeUndefined();
-    expect(expandVitestCommand({ argv: ["vitest", "run", "--watch"], cwd: dir })).toBeUndefined();
-    expect(expandVitestCommand({ argv: ["vitest", "run", "--ui"], cwd: dir })).toBeUndefined();
-    expect(expandVitestCommand({ argv: ["bun", "run", "test:complex"], cwd: dir })).toBeUndefined();
-    expect(expandVitestCommand({ argv: ["bun", "run", "test:watch"], cwd: dir })).toBeUndefined();
+    expect(expandVitestCommand({ inv: invocationOf(["vitest", "watch"]), cwd: dir })).toBeUndefined();
+    expect(expandVitestCommand({ inv: invocationOf(["vitest", "run", "--watch"]), cwd: dir })).toBeUndefined();
+    expect(expandVitestCommand({ inv: invocationOf(["vitest", "run", "--ui"]), cwd: dir })).toBeUndefined();
+    expect(expandVitestCommand({ inv: invocationOf(["bun", "run", "test:complex"]), cwd: dir })).toBeUndefined();
+    expect(expandVitestCommand({ inv: invocationOf(["bun", "run", "test:watch"]), cwd: dir })).toBeUndefined();
   });
 
   test("expands workspace --filter commands for bun and pnpm including mixed packages", () => {
@@ -124,7 +125,7 @@ describe("vitest adapter detection & expansion", () => {
     );
 
     const bunTargets = expandVitestWorkspaceCommand({
-      argv: ["bun", "run", "--filter", "@acme/*", "test"],
+      inv: invocationOf(["bun", "run", "--filter", "@acme/*", "test"]),
       cwd: root,
     });
     expect(bunTargets?.map((t) => [t.name, t.kind])).toEqual([
@@ -134,37 +135,37 @@ describe("vitest adapter detection & expansion", () => {
 
     // `--filter '*'` must match scoped `@acme/*` packages as well as unscoped packages.
     const starTargets = expandVitestWorkspaceCommand({
-      argv: ["bun", "run", "--filter", "*", "test"],
+      inv: invocationOf(["bun", "run", "--filter", "*", "test"]),
       cwd: root,
     });
     expect(starTargets?.map((t) => t.name)).toEqual(["@acme/alpha", "@acme/beta"]);
 
     const pnpmTargets = expandVitestWorkspaceCommand({
-      argv: ["pnpm", "--filter", "@acme/alpha", "test"],
+      inv: invocationOf(["pnpm", "--filter", "@acme/alpha", "test"]),
       cwd: root,
     });
     expect(pnpmTargets?.map((t) => [t.name, t.kind])).toEqual([["@acme/alpha", "vitest"]]);
 
     // Dependency-graph filters (`...`) fall back safely.
     expect(
-      expandVitestWorkspaceCommand({ argv: ["bun", "run", "--filter", "@acme/alpha...", "test"], cwd: root }),
+      expandVitestWorkspaceCommand({ inv: invocationOf(["bun", "run", "--filter", "@acme/alpha...", "test"]), cwd: root }),
     ).toBeUndefined();
   });
 
   test("casEligible and laneOf cover vitest direct, wrapper, and npm/pnpm/yarn test commands", () => {
-    expect(casEligible(["vitest", "run"])).toBe(true);
-    expect(casEligible(["vitest", "watch"])).toBe(false);
-    expect(casEligible(["vitest", "run", "--ui"])).toBe(false);
-    expect(casEligible(["bunx", "vitest", "run"])).toBe(true);
-    expect(casEligible(["npx", "vitest", "run"])).toBe(true);
-    expect(casEligible(["npm", "test"])).toBe(true);
-    expect(casEligible(["pnpm", "run", "test"])).toBe(true);
-    expect(casEligible(["pnpm", "--filter", "@acme/*", "test"])).toBe(true);
-    expect(casEligible(["npm", "run", "e2e"])).toBe(false);
+    expect(casEligible(invocationOf(["vitest", "run"]))).toBe(true);
+    expect(casEligible(invocationOf(["vitest", "watch"]))).toBe(false);
+    expect(casEligible(invocationOf(["vitest", "run", "--ui"]))).toBe(false);
+    expect(casEligible(invocationOf(["bunx", "vitest", "run"]))).toBe(true);
+    expect(casEligible(invocationOf(["npx", "vitest", "run"]))).toBe(true);
+    expect(casEligible(invocationOf(["npm", "test"]))).toBe(true);
+    expect(casEligible(invocationOf(["pnpm", "run", "test"]))).toBe(true);
+    expect(casEligible(invocationOf(["pnpm", "--filter", "@acme/*", "test"]))).toBe(true);
+    expect(casEligible(invocationOf(["npm", "run", "e2e"]))).toBe(false);
 
-    expect(laneOf(["vitest", "run"])).toBe("heavy");
-    expect(laneOf(["bunx", "vitest", "run"])).toBe("heavy");
-    expect(laneOf(["pnpm", "--filter", "@acme/*", "test"])).toBe("heavy");
+    expect(laneOf(invocationOf(["vitest", "run"]))).toBe("heavy");
+    expect(laneOf(invocationOf(["bunx", "vitest", "run"]))).toBe("heavy");
+    expect(laneOf(invocationOf(["pnpm", "--filter", "@acme/*", "test"]))).toBe("heavy");
   });
 });
 
@@ -193,7 +194,7 @@ describe("vitest selection soundness & cache isolation", () => {
     gitCommitAll(repo, "init");
 
     const appDir = path.join(repo, "packages", "app");
-    const expanded = expandVitestCommand({ argv: ["bun", "run", "test"], cwd: appDir })!;
+    const expanded = expandVitestCommand({ inv: invocationOf(["bun", "run", "test"]), cwd: appDir })!;
 
     // 1. Missing baseline -> full run.
     const cold = await computeVitestSelection({
@@ -252,7 +253,7 @@ describe("vitest selection soundness & cache isolation", () => {
     expect(v3Argv).toContain("--maxWorkers=2");
 
     // 4. Targeted command is never narrowed even when a baseline exists.
-    const targetedExp = expandVitestCommand({ argv: ["bun", "run", "test", "src/a.test.ts"], cwd: appDir })!;
+    const targetedExp = expandVitestCommand({ inv: invocationOf(["bun", "run", "test", "src/a.test.ts"]), cwd: appDir })!;
     const targetedSel = await computeVitestSelection({
       home,
       worktree: repo,
@@ -493,8 +494,8 @@ console.log("PASS");
     rmSync(wt2, { recursive: true, force: true });
     execFileSync("git", ["worktree", "add", "-q", "--detach", wt2, "HEAD"], { cwd: repo });
 
-    const expA1 = expandVitestCommand({ argv: ["bun", "run", "test"], cwd: path.join(repo, "packages", "a") })!;
-    const expA2 = expandVitestCommand({ argv: ["bun", "run", "test"], cwd: path.join(wt2, "packages", "a") })!;
+    const expA1 = expandVitestCommand({ inv: invocationOf(["bun", "run", "test"]), cwd: path.join(repo, "packages", "a") })!;
+    const expA2 = expandVitestCommand({ inv: invocationOf(["bun", "run", "test"]), cwd: path.join(wt2, "packages", "a") })!;
 
     const k1 = await computeVitestPackageKey({
       worktree: repo,

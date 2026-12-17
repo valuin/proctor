@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { invocationOf } from "../src/invocation.ts";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -131,15 +132,15 @@ test("tokenizeSimpleCommand and expandBunTestCommand parse simple scripts and re
   expect(globToRegExp("**/e2e/**").test("e2e/skip.test.ts")).toBe(true);
   expect(globToRegExp("**/e2e/**").test("src/a.test.ts")).toBe(false);
 
-  const exp = expandBunTestCommand({ argv: [bunBin, "run", "test"], cwd: repo });
+  const exp = expandBunTestCommand({ inv: invocationOf([bunBin, "run", "test"]), cwd: repo });
   expect(exp).toBeDefined();
   expect(exp?.requestedParallel).toBe(2);
   expect(exp?.ignorePatterns).toEqual(["**/e2e/**"]);
 
-  expect(expandBunTestCommand({ argv: [bunBin, "run", "test:complex"], cwd: repo })).toBeUndefined();
-  expect(expandBunTestCommand({ argv: [bunBin, "test", "--watch"], cwd: repo })).toBeUndefined();
-  expect(expandBunTestCommand({ argv: [bunBin, "test", "-t", "foo"], cwd: repo })).toBeUndefined();
-  expect(expandBunTestCommand({ argv: [bunBin, "test", "--coverage"], cwd: repo })).toBeUndefined();
+  expect(expandBunTestCommand({ inv: invocationOf([bunBin, "run", "test:complex"]), cwd: repo })).toBeUndefined();
+  expect(expandBunTestCommand({ inv: invocationOf([bunBin, "test", "--watch"]), cwd: repo })).toBeUndefined();
+  expect(expandBunTestCommand({ inv: invocationOf([bunBin, "test", "-t", "foo"]), cwd: repo })).toBeUndefined();
+  expect(expandBunTestCommand({ inv: invocationOf([bunBin, "test", "--coverage"]), cwd: repo })).toBeUndefined();
 
   const files = discoverTestFiles({ worktree: repo, cwd: repo, ignorePatterns: exp?.ignorePatterns });
   expect(files).toEqual(["src/a.test.ts", "src/b.test.ts", "src/c.test.ts"]);
@@ -665,7 +666,7 @@ test("workspace `bun run --filter ... test` expands into per-package RTS and sha
     git(ws, "add", ".");
     git(ws, "commit", "-q", "-m", "init");
 
-    const targets = expandBunWorkspaceTestCommand({ argv: [bunBin, "run", "test"], cwd: ws });
+    const targets = expandBunWorkspaceTestCommand({ inv: invocationOf([bunBin, "run", "test"]), cwd: ws });
     expect(targets?.map((t) => t.name)).toEqual(["@mono/dom", "@mono/api"]);
 
     // 1. Cold root run executes all 3 non-ignored test files across both packages.
@@ -731,12 +732,12 @@ process.exit(child.exitCode ?? 1);
   git(repo, "add", ".");
   git(repo, "commit", "-q", "-m", "runner");
 
-  const exp = expandBunTestCommand({ argv: [bunBin, "run", "test:db", "--timeout", "9000"], cwd: repo });
+  const exp = expandBunTestCommand({ inv: invocationOf([bunBin, "run", "test:db", "--timeout", "9000"]), cwd: repo });
   expect(exp?.runner).toEqual({ command: ["bun", "run-tests.ts"], inputs: ["schema/**"] });
   expect(exp?.positionals).toEqual(["./src/seed.test.ts"]);
   expect(exp?.passThroughFlags).toEqual(["--timeout=9000"]);
   // Without paths the runner chooses its own suites, so proctor leaves the run whole.
-  expect(expandBunTestCommand({ argv: [bunBin, "run", "test:db-all"], cwd: repo })).toBeUndefined();
+  expect(expandBunTestCommand({ inv: invocationOf([bunBin, "run", "test:db-all"]), cwd: repo })).toBeUndefined();
 
   let res = proctor(repo, ["run", "test:db"]);
   expect(res.status).toBe(0);

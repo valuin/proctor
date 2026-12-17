@@ -1,6 +1,8 @@
 #!/bin/sh
 # Sends verification commands through `proctor run`, and everything else straight
 # to the real tool. This file is the `bun` shim; `bunx` and `npx` are links to it.
+# What it routes is `routes()` in src/invocation.ts, kept in step by test/shim.test.ts,
+# which runs this file against every tool and script in that table.
 #
 #   bun test
 #   bun [--filter x] run <script>   check, test, typecheck, lint, e2e, build (and their `:` forms), knip
@@ -39,9 +41,9 @@ for arg in "$@"; do
   case "$arg" in --watch | --watchAll | --hot | --ui) endless=1 ;; esac
 done
 
-# Whether $1 is a tool proctor gives a lane to (FAST_BINARIES and HEAVY_BINARIES in
-# src/runs.js). `playwright` counts only when $2 says it runs tests: its other
-# commands install browsers or serve a report.
+# Whether $1 is a tool proctor gives a lane to (TOOLS in src/invocation.ts).
+# `playwright` counts only when $2 says it runs tests: its other commands install
+# browsers or serve a report.
 verifies() {
   case "$1" in
     tsc | tsgo | tsrs | oxlint | eslint | biome | prettier | knip | vitest | jest) return 0 ;;
@@ -58,7 +60,7 @@ if [ -z "$PROCTOR_JOB" ] && [ -z "$endless" ]; then
         test) route=1 ;;
         x | exec) verifies "${2##*/}" "$3" && route=1 ;;
         run | --filter | -F | --filter=*)
-          # The script `bun [--filter x] run [--filter x] <script>` names, as scriptOf() in src/runs.js reads it.
+          # The script `bun [--filter x] run [--filter x] <script>` names, as invocationOf() in src/invocation.ts reads it.
           script=
           skip=
           for arg in "$@"; do
@@ -76,7 +78,8 @@ if [ -z "$PROCTOR_JOB" ] && [ -z "$endless" ]; then
             esac
           done
           # A `:up`/`:down`/`:status`/`:start`/`:stop` script runs a service (`test:pg:up`), not
-          # a check: caching its exit or running it on a remote machine would skip the real work.
+          # a check: caching its exit or running it on a remote machine would skip the real work
+          # (SERVICE_SUFFIXES and SCRIPTS in src/invocation.ts).
           case "$script" in
             *:watch | *:up | *:down | *:status | *:start | *:stop) ;;
             check | check:* | test | test:* | typecheck | typecheck:* | lint | lint:* | e2e | e2e:* | build | build:* | knip) route=1 ;;

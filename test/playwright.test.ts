@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { invocationOf } from "../src/invocation.ts";
 import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -78,16 +79,16 @@ afterEach(() => {
 
 describe("Playwright expansion, fail-first, and --max-failures", () => {
   test("expands direct playwright test and bun run e2e scripts while detecting user overrides", () => {
-    const direct = expandPlaywrightCommand({ argv: ["playwright", "test", "--workers=4"], cwd: repo });
+    const direct = expandPlaywrightCommand({ inv: invocationOf(["playwright", "test", "--workers=4"]), cwd: repo });
     expect(direct?.hasMaxFailures).toBe(false);
     expect(direct?.hasShard).toBe(false);
     expect(direct?.explicitSpecs).toEqual([]);
 
-    const script = expandPlaywrightCommand({ argv: ["bun", "run", "e2e", "--shard=1/2", "e2e/auth.e2e.ts"], cwd: repo });
+    const script = expandPlaywrightCommand({ inv: invocationOf(["bun", "run", "e2e", "--shard=1/2", "e2e/auth.e2e.ts"]), cwd: repo });
     expect(script?.hasShard).toBe(true);
     expect(script?.explicitSpecs).toEqual(["e2e/auth.e2e.ts"]);
 
-    const listed = expandPlaywrightCommand({ argv: ["bunx", "playwright", "test", "--list"], cwd: repo });
+    const listed = expandPlaywrightCommand({ inv: invocationOf(["bunx", "playwright", "test", "--list"]), cwd: repo });
     expect(listed?.isInteractiveOrList).toBe(true);
   });
 
@@ -111,7 +112,7 @@ describe("Playwright expansion, fail-first, and --max-failures", () => {
       `${JSON.stringify({ at: "2026-12-16T01:00:00Z", worktree: repo, cmd: "playwright test", exit: 1, ms: 5000, logPath })}\n`,
     );
 
-    const expanded = expandPlaywrightCommand({ argv: ["playwright", "test"], cwd: repo })!;
+    const expanded = expandPlaywrightCommand({ inv: invocationOf(["playwright", "test"]), cwd: repo })!;
     const plan = applyE2eFailFast({ expanded, explicitGate: false, logFile, worktree: repo, env: envFor() });
     expect(plan.extraArgs).toEqual(["--max-failures=2"]);
     expect(plan.prioritized).toEqual(["e2e/checkout.e2e.ts"]);

@@ -17,6 +17,7 @@ import type { ExpandedBunTest, WorkspaceTestTarget } from "./bun-test.ts";
 import { bunTestOfScript, discoverTestFiles, expandBunTestCommand, expandBunWorkspaceTestCommand } from "./bun-test.ts";
 import { casEligible, clearVerdicts, computeCasKey, tierOf, type VerdictKey, verdictsDir, verdictStats } from "./cas.ts";
 import { type CasMode, configOf, GateTier, Lane, type Role } from "./config.ts";
+import { type Invocation, invocationOf } from "./invocation.ts";
 import type { Tee } from "./job.ts";
 import {
   activeJobs,
@@ -74,7 +75,6 @@ import {
   commandFor,
   gitPlace,
   injectBunParallel,
-  isE2eRun,
   laneOf,
   lastFailOf,
   runRows,
@@ -111,7 +111,7 @@ const preloadFile = path.join(path.dirname(cliFile), `preload${path.extname(cliF
 type Job = {
   queued: Date;
   cmd: string;
-  argv: string[];
+  inv: Invocation;
   cwd: string;
   place: GitPlace | undefined;
   role: Role;
@@ -125,6 +125,9 @@ type Job = {
   followUpArgv?: string[];
 };
 type WorktreeJob = Job & { place: GitPlace };
+
+/** The fields a job's runs.jsonl line opens with. */
+const headOf = (job: Job) => runHead({ ...job, argv: job.inv.argv });
 
 type Slot = Awaited<ReturnType<typeof enterSlot>>;
 /** The machine as a job found it when its slot opened. */
@@ -211,22 +214,17 @@ const teeFor = (hasKey: boolean) => (hasKey || configOf().PROCTOR_TEE ? startTee
  * A `bun test` that names one or two test files: seconds of work, which the per-file path
  * answers from its cache or runs in the fast lane.
  */
-function namesFewTestFiles(argv: string[]) {
-  if (path.basename(argv[0] ?? "") !== "bun" || argv[1] !== "test") return false;
+function namesFewTestFiles({ argv, tool, sub }: Invocation) {
+  if (tool !== "bun" || sub !== "test") return false;
   const named = argv.slice(2).filter((arg) => !arg.startsWith("-"));
   return named.length >= 1 && named.length <= 2 && named.every((arg) => /\.(test|spec)\.[cm]?[jt]sx?$/.test(arg));
 }
 
 /** Rough SRPT priority hint (ms) for non-RTS commands. */
-function estimateCommandPriorityMs(argv: string[], lane: Lane) {
+function estimateCommandPriorityMs({ argv, tool, sub, e2e }: Invocation, lane: Lane) {
   if (lane === "fast") return 5_000;
-  const bin = path.basename(argv[0] ?? "");
-  const sub = argv[1] ?? "";
-  const arg2 = argv[2] ?? "";
-  if (bin === "playwright" || (bin === "bun" && sub === "run" && (arg2 === "e2e" || arg2.startsWith("e2e:")))) {
-    return 120_000;
-  }
-  if (bin === "bun" && sub === "test" && argv.slice(2).some((a) => !a.startsWith("-"))) {
+  if (e2e) return 120_000;
+  if (tool === "bun" && sub === "test" && argv.slice(2).some((a) => !a.startsWith("-"))) {
     return 3_000;
   }
   return 60_000;
@@ -260,24 +258,24 @@ function parseRunArgs(raw: string[]) {
 
 async function run(raw: string[]) {
   const opts = parseRunArgs(raw);
-  let argv = opts.argv;
-  if (argv.length === 0) {
+  if (opts.argv.length === 0) {
     console.error("usage: proctor run [--lane fast|heavy] [--tier inner|gate] [--no-cas] [--remote] [--hybrid] [--] <command...>");
     process.exit(2);
   }
 
   const cwd = process.cwd();
   const place = gitPlace(cwd);
-  const cmd = [path.basename(argv[0] ?? ""), ...argv.slice(1)].join(" ");
+  let inv = invocationOf(opts.argv);
+  const cmd = [inv.tool, ...inv.argv.slice(1)].join(" ");
   const repoConfig = repoConfigOf(cwd);
-  const tier = opts.tier ?? tierOf(argv);
+  const tier = opts.tier ?? tierOf(inv);
   const explicitGate = opts.tier === "gate" || configOf().PROCTOR_TIER === "gate";
 
   // Playwright E2E intelligence: inner-loop E2E-RTS, fail-first + --max-failures, and hybrid local+remote sharding.
-  const expandedPw = place?.worktree && isE2eRun(argv) ? expandPlaywrightCommand({ argv, cwd }) : undefined;
+  const expandedPw = place?.worktree ? expandPlaywrightCommand({ inv, cwd }) : undefined;
   let e2eRtsSelectedSpecs: string[] | undefined;
   let followUpArgv: string[] | undefined;
-  let hybridBaseArgv = argv;
+  let hybridBase = inv;
   if (expandedPw && place?.worktree) {
     const cfg = configOf();
     if (
@@ -302,7 +300,7 @@ async function run(raw: string[]) {
             v: 1,
             at: new Date().toISOString(),
             cmd,
-            argv,
+            argv: inv.argv,
             cwd,
             worktree: place.worktree,
             repo: place.repo,
@@ -335,17 +333,17 @@ async function run(raw: string[]) {
       logFile,
       worktree: place.worktree,
     });
-    const baseArgv = argv;
-    hybridBaseArgv = appendPlaywrightArgs(baseArgv, [...failFast.extraArgs, ...(e2eRtsSelectedSpecs ?? [])]);
+    const base = inv;
+    hybridBase = invocationOf(appendPlaywrightArgs(base, [...failFast.extraArgs, ...(e2eRtsSelectedSpecs ?? [])]));
     if (e2eRtsSelectedSpecs) {
-      argv = hybridBaseArgv;
+      inv = hybridBase;
     } else if (failFast.prioritized.length > 0 && failFast.remainingSpecs.length > 0) {
       // Playwright sorts positional file filters alphabetically, so run previously failing specs
       // in Phase 1 and the remaining specs in Phase 2 (zero coverage dropped when Phase 1 passes).
-      argv = appendPlaywrightArgs(baseArgv, [...failFast.extraArgs, ...failFast.prioritized]);
-      followUpArgv = appendPlaywrightArgs(baseArgv, [...failFast.extraArgs, ...failFast.remainingSpecs]);
+      inv = invocationOf(appendPlaywrightArgs(base, [...failFast.extraArgs, ...failFast.prioritized]));
+      followUpArgv = appendPlaywrightArgs(base, [...failFast.extraArgs, ...failFast.remainingSpecs]);
     } else if (failFast.extraArgs.length > 0) {
-      argv = appendPlaywrightArgs(baseArgv, failFast.extraArgs);
+      inv = invocationOf(appendPlaywrightArgs(base, failFast.extraArgs));
     }
     if (!quiet() && (failFast.injectedMaxFailures || failFast.prioritized.length > 0)) {
       const parts = [
@@ -359,13 +357,13 @@ async function run(raw: string[]) {
   const job: Job = {
     queued: new Date(),
     cmd,
-    argv,
+    inv,
     cwd,
     place,
     role: roleOf(place),
     lane:
       opts.lane ??
-      laneOf(argv, process.env, {
+      laneOf(inv, process.env, {
         lanes: repoConfig.lanes,
         typicalMs: place ? typicalMsOf(logFile, { repo: place.repo, cmd }) : undefined,
       }),
@@ -374,7 +372,7 @@ async function run(raw: string[]) {
     casMode: opts.noCas ? "off" : configOf().PROCTOR_CAS,
     casDir: verdictsDir(),
     // Judged on the resolved tier, so `--tier gate` keeps a merge-gate run from replaying a pass.
-    eligible: !opts.noCas && casEligible(argv, { ...process.env, PROCTOR_TIER: tier }),
+    eligible: !opts.noCas && casEligible(inv, { ...process.env, PROCTOR_TIER: tier }),
     ...(followUpArgv && { followUpArgv }),
   };
 
@@ -386,7 +384,7 @@ async function run(raw: string[]) {
     !expandedPw.isInteractiveOrList &&
     hybridEnabled({ asked: opts.hybrid, repo: place.repo })
   ) {
-    await runOnHybrid({ ...job, argv: hybridBaseArgv, place });
+    await runOnHybrid({ ...job, inv: hybridBase, place });
   }
   if (opts.hybrid) {
     console.error(
@@ -405,8 +403,8 @@ async function run(raw: string[]) {
       repo: place.repo,
       lane: job.lane,
       asked: opts.remote,
-      brief: namesFewTestFiles(argv),
-      e2e: isE2eRun(argv),
+      brief: namesFewTestFiles(inv),
+      e2e: inv.e2e,
       heavyRoot: slotsRoot("heavy"),
       cap: () => {
         const policy = slotPolicyForLane("heavy");
@@ -435,19 +433,19 @@ async function run(raw: string[]) {
   if (rtsEnabled()) {
     // Ekstazi per-file RTS for `bun test` and simple `bun run test*` scripts.
     if (job.eligible) {
-      const expanded = expandBunTestCommand({ argv, cwd });
+      const expanded = expandBunTestCommand({ inv, cwd });
       if (expanded) {
         if ((await runRts(wt, expanded)).outcome !== "no-files") return;
       } else {
-        const targets = expandBunWorkspaceTestCommand({ argv, cwd });
+        const targets = expandBunWorkspaceTestCommand({ inv, cwd });
         if (targets && (await runWorkspaceRts(wt, targets))) return;
       }
     }
     // Vitest: native `related` selection, a per-worktree module cache and `--maxWorkers`,
     // with the pass cache and queueing on top.
-    const expandedVitest = expandVitestCommand({ argv, cwd });
+    const expandedVitest = expandVitestCommand({ inv, cwd });
     if (expandedVitest) return void (await runVitest(wt, expandedVitest));
-    const vitestTargets = expandVitestWorkspaceCommand({ argv, cwd });
+    const vitestTargets = expandVitestWorkspaceCommand({ inv, cwd });
     if (vitestTargets) return runWorkspaceVitest(wt, vitestTargets);
   }
   return runWhole(job);
@@ -472,7 +470,7 @@ async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
   const config = configOf();
   // remoteReasonOf sent the job here only with PROCTOR_REMOTE set.
   const program = config.PROCTOR_REMOTE!;
-  const argv = injectBunParallel(remoteArgvOf(bunTestOfScript(job.argv, job.cwd)), config.PROCTOR_REMOTE_CORES);
+  const argv = injectBunParallel(invocationOf(remoteArgvOf(bunTestOfScript(job.inv, job.cwd).argv)), config.PROCTOR_REMOTE_CORES);
   const head = { ...runHead({ ...job, argv }), remote: reason };
   // A remote pass is keyed on the machine and runtime the program reports, asked again on
   // every run, so it replays only for a remote run that reports the same, and never here.
@@ -480,14 +478,14 @@ async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
   if (job.eligible && !remote && !quiet()) {
     process.stderr.write(`[proctor-cas] ${path.basename(program)} --runtime gave no answer, so this run is not cached\n`);
   }
-  const rekey = () => computeCasKey({ argv: job.argv, cwd: job.cwd, place, tier, remote });
+  const rekey = () => computeCasKey({ argv: job.inv.argv, cwd: job.cwd, place, tier, remote });
   const casKey = remote ? await rekey() : undefined;
   const claim = casKey ? await replayOrClaim({ casKey, casMode, casDir }) : undefined;
   if (claim?.replay) exitReplayed({ ...head, cas: claim.replay.joined ? "joined" : "hit", casKey }, claim.replay);
 
   const why = WHY_REMOTE[reason];
   process.stderr.write(`[proctor] ${why}: running on ${path.basename(program)}\n`);
-  const tee = teeFor(Boolean(casKey) || isE2eRun(argv));
+  const tee = teeFor(Boolean(casKey) || job.inv.e2e);
   const { child, done } = runRemote({ program, worktree: place.worktree, cwd: job.cwd, argv, cacheDir: path.join(home, "remote"), piped: Boolean(tee) });
   tee?.attach(child);
   const result = await done;
@@ -535,7 +533,7 @@ async function runOnHybrid(job: WorktreeJob): Promise<never> {
   });
   const slot = await enterSlot({
     lane: job.lane,
-    priority: estimateCommandPriorityMs(job.argv, job.lane),
+    priority: estimateCommandPriorityMs(job.inv, job.lane),
     e2e: true,
     role: job.role,
     tier: job.tier,
@@ -545,7 +543,7 @@ async function runOnHybrid(job: WorktreeJob): Promise<never> {
     `[proctor] hybrid e2e: ${plan.localShards.length} local + ${plan.remoteShards.length} remote shards on ${path.basename(program)}\n`,
   );
   const result = await runHybridPlaywright({
-    argv: job.argv,
+    inv: job.inv,
     cwd: job.cwd,
     place: job.place,
     program,
@@ -554,7 +552,7 @@ async function runOnHybrid(job: WorktreeJob): Promise<never> {
   });
   slot.release();
   appendLog({
-    ...runHead(job),
+    ...headOf(job),
     cas: "bypass",
     remote: "hybrid",
     hybrid: {
@@ -585,22 +583,22 @@ function exitReplayed(head: Record<string, unknown>, { waitMs, savedMs }: { wait
  * Any command as one unit: whole-tree pass cache, then a slot, then the command.
  */
 async function runWhole(job: Job) {
-  const { argv, cwd, place, role, lane, tier, casMode, casDir } = job;
-  const rekey = () => computeCasKey({ argv, cwd, place, tier });
+  const { inv, cwd, place, role, lane, tier, casMode, casDir } = job;
+  const rekey = () => computeCasKey({ argv: inv.argv, cwd, place, tier });
   const casKey = job.eligible ? await rekey() : undefined;
   const claim = casKey ? await replayOrClaim({ casKey, casMode, casDir }) : undefined;
-  if (claim?.replay) exitReplayed({ ...runHead(job), cas: claim.replay.joined ? "joined" : "hit", casKey }, claim.replay);
+  if (claim?.replay) exitReplayed({ ...headOf(job), cas: claim.replay.joined ? "joined" : "hit", casKey }, claim.replay);
 
-  const slot = await enterSlot({ lane, priority: estimateCommandPriorityMs(argv, lane), e2e: isE2eRun(argv), role, tier, cmd: job.cmd });
+  const slot = await enterSlot({ lane, priority: estimateCommandPriorityMs(inv, lane), e2e: inv.e2e, role, tier, cmd: job.cmd });
   const { pressure, goThreads, goMemLimit } = slot;
   const bunParallel =
     lane === "heavy"
       ? bunParallelFor({ cores: slot.cores, activeHeavy: slot.activeHeavy, tier: pressure.tier, totalMemBytes: pressure.totalMemBytes })
       : undefined;
-  const effectiveArgv = injectBunParallel(argv, bunParallel);
+  const effectiveArgv = injectBunParallel(inv, bunParallel);
   const command = commandFor(effectiveArgv, role, slot.arm);
   const before = slot.before();
-  const tee = teeFor(Boolean(casKey) || isE2eRun(argv));
+  const tee = teeFor(Boolean(casKey) || inv.e2e);
   const spawnEnv = { ...process.env, ...jobEnv({ lane, tier, goThreads, goMemLimit, workers: bunParallel }) };
   let { code, signal, usage } = await spawnJob(command, {
     slot,
@@ -638,7 +636,7 @@ async function runWhole(job: Job) {
   });
   claim?.release();
   appendLog({
-    ...runHead(job),
+    ...headOf(job),
     ...cas,
     ...(casKey && { casKey }),
     ...(tee?.logPath && { logPath: tee.logPath }),
@@ -681,7 +679,7 @@ async function runRts(
   expanded: ExpandedBunTest,
   { preHasher: sharedHasher, exitOnDone = true }: { preHasher?: FileHasher; exitOnDone?: boolean } = {},
 ): Promise<RtsResult> {
-  const { argv, place, role, lane, explicitLane, tier, cmd, casMode, casDir } = job;
+  const { inv, place, role, lane, explicitLane, tier, cmd, casMode, casDir } = job;
   const worktree = realpathSync(place.worktree);
   const realCwd = realpathSync(job.cwd);
   const files = discoverTestFiles({
@@ -705,7 +703,7 @@ async function runRts(
     env: effectiveEnv,
     hasher: preHasher,
   });
-  const wholeTreeKeyFor = makeWholeTreeKeyFactory({ argv, cwd: realCwd, place, tier, env: effectiveEnv });
+  const wholeTreeKeyFor = makeWholeTreeKeyFactory({ argv: inv.argv, cwd: realCwd, place, tier, env: effectiveEnv });
   const timings = { ...readRepoTimings(realCwd, expanded.timingsPath), ...loadFileTimings(home, repoId) };
 
   type Hit = { file: string; verdictKey: VerdictKey; verdict: FileVerdict };
@@ -774,7 +772,7 @@ async function runRts(
       signal: null,
     };
     if (!exitOnDone) return summary;
-    exitReplayed({ ...runHead(job), cas: summary.cas, rts: summary.rts }, summary);
+    exitReplayed({ ...headOf(job), cas: summary.cas, rts: summary.rts }, summary);
   };
 
   if (misses.length === 0 && verifySet.size === 0) return finishReplay(0, 0);
@@ -880,7 +878,7 @@ async function runRts(
 
     const junitMap = existsSync(junitPath) ? parseJunitReport(readFileSync(junitPath, "utf8")) : new Map<string, JunitFileResult>();
     const postHasher = new FileHasher(worktree);
-    const postWholeTreeKeyFor = makeWholeTreeKeyFactory({ argv, cwd: realCwd, place, tier, env: effectiveEnv });
+    const postWholeTreeKeyFor = makeWholeTreeKeyFactory({ argv: inv.argv, cwd: realCwd, place, tier, env: effectiveEnv });
     const timingUpdates: Record<string, number> = {};
 
     for (const item of batch) {
@@ -1068,7 +1066,7 @@ async function runRts(
   if (!exitOnDone) return summary;
   const { outcome: _, firstBefore: __, casVerify: ___, logPath: ____, ...fields } = summary;
   appendLog({
-    ...runHead(job),
+    ...headOf(job),
     ...(admitted !== lane && { admittedLane: admitted }),
     ...fields,
     ...(casVerify && { casVerify }),
@@ -1103,7 +1101,7 @@ async function runWorkspaceRts(job: WorktreeJob, targets: WorkspaceTestTarget[])
     const res = await runRts(
       {
         ...job,
-        argv: [target.expanded.bunBin, "run", target.expanded.expandedFromScript ?? "test"],
+        inv: invocationOf([target.expanded.bunBin, "run", target.expanded.expandedFromScript ?? "test"]),
         cwd: target.cwd,
         cmd: `${job.cmd} (${target.name})`,
       },
@@ -1127,7 +1125,7 @@ async function runWorkspaceRts(job: WorktreeJob, targets: WorkspaceTestTarget[])
   if (!anyHandled) return false;
   const casVerify = casVerifyOf(rts.verified, rts.mismatches);
   appendLog({
-    ...runHead(job),
+    ...headOf(job),
     cas: workspaceCasOf(rts, job.casMode),
     ...(casVerify && { casVerify }),
     rts,
@@ -1155,13 +1153,13 @@ async function runVitest(
   expanded: ExpandedVitest,
   { workspaceCtx, exitOnDone = true }: { workspaceCtx?: VitestWorkspaceContext; exitOnDone?: boolean } = {},
 ): Promise<VitestResult> {
-  const { argv, place, role, lane, explicitLane, tier, cmd, casMode } = job;
+  const { inv, place, role, lane, explicitLane, tier, cmd, casMode } = job;
   const worktree = realpathSync(place.worktree);
   const realCwd = realpathSync(job.cwd);
   const relCwd = path.relative(worktree, realCwd).split(path.sep).join("/") || ".";
   const env = { ...process.env, ...expanded.scriptEnv };
   const vitestVer = await vitestVersionOf(expanded.binPrefix, realCwd);
-  const head = runHead({ ...job, cwd: realCwd });
+  const head = headOf({ ...job, cwd: realCwd });
 
   // A package in a workspace is keyed on itself, its workspace dependencies and the root
   // configs, so edits elsewhere in the tree still hit; anything else on the whole tree.
@@ -1169,7 +1167,7 @@ async function runVitest(
     computeVitestPackageKey({ worktree, cwd: realCwd, repo: place.repo, expanded, env, vitestVersion: vitestVer.raw, workspaceCtx: ctx });
   const pkgKey = job.eligible ? await pkgKeyOf(workspaceCtx) : undefined;
   const casDir = pkgKey ? path.join(job.casDir, "vitest-pkg") : job.casDir;
-  const rekey = pkgKey ? () => pkgKeyOf(undefined) : () => computeCasKey({ argv, cwd: realCwd, place, tier, env });
+  const rekey = pkgKey ? () => pkgKeyOf(undefined) : () => computeCasKey({ argv: inv.argv, cwd: realCwd, place, tier, env });
   const casKey = job.eligible ? (pkgKey ?? (await rekey())) : undefined;
   const claim = casKey ? await replayOrClaim({ casKey, casMode, casDir }) : undefined;
   if (claim?.replay) {
@@ -1221,7 +1219,7 @@ async function runVitest(
   });
   const command = commandFor(vitestArgv, role, arm);
   const before = slot.before();
-  const tee = teeFor(Boolean(casKey) || isE2eRun(argv));
+  const tee = teeFor(Boolean(casKey) || inv.e2e);
   const { code, signal } = await spawnJob(command, {
     slot,
     cwd: realCwd,
@@ -1289,14 +1287,14 @@ async function runVitest(
  * slots), and any other package's test script as it is.
  */
 async function runWorkspaceVitest(job: WorktreeJob, targets: WorkspaceVitestTarget[]) {
-  const { argv, cwd, place, lane, tier, casMode, casDir } = job;
-  const rekey = () => computeCasKey({ argv, cwd, place, tier });
+  const { inv, cwd, place, lane, tier, casMode, casDir } = job;
+  const rekey = () => computeCasKey({ argv: inv.argv, cwd, place, tier });
   const casKey = job.eligible ? await rekey() : undefined;
   const claim = casKey ? await replayOrClaim({ casKey, casMode, casDir }) : undefined;
   const n = targets.length;
   if (claim?.replay) {
     const vitest = { mode: "workspace", targets: n, hit: n, related: 0, full: 0 };
-    exitReplayed({ ...runHead(job), cas: claim.replay.joined ? "joined" : "hit", casKey, vitest }, claim.replay);
+    exitReplayed({ ...headOf(job), cas: claim.replay.joined ? "joined" : "hit", casKey, vitest }, claim.replay);
   }
 
   const workspaceCtx = createVitestWorkspaceContext(place.worktree);
@@ -1304,7 +1302,7 @@ async function runWorkspaceVitest(job: WorktreeJob, targets: WorkspaceVitestTarg
   const results = await Promise.all(
     targets.map(async (target) => {
       if (target.kind === "vitest") {
-        const pkgJob = { ...job, argv: target.pkgArgv, cwd: target.cwd, cmd: `${job.cmd} (${target.name})`, explicitLane: false };
+        const pkgJob = { ...job, inv: invocationOf(target.pkgArgv), cwd: target.cwd, cmd: `${job.cmd} (${target.name})`, explicitLane: false };
         return runVitest(pkgJob, target.expanded, { workspaceCtx, exitOnDone: false });
       }
       // A package in a mixed workspace that runs something else, such as `node --test`:
@@ -1356,7 +1354,7 @@ async function runWorkspaceVitest(job: WorktreeJob, targets: WorkspaceVitestTarg
   claim?.release();
 
   appendLog({
-    ...runHead(job),
+    ...headOf(job),
     cas: counts.hit === n ? "hit" : counts.hit > 0 ? "partial" : "miss",
     ...(casVerify && { casVerify }),
     vitest: { mode: "workspace", targets: n, ...counts },
@@ -1560,8 +1558,8 @@ function lastFailCmd() {
   }
   // The job ran the real binary; the rerun goes through PATH so the shim sees it.
   const quote = (word: string) => (/^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`);
-  const [bin, ...args] = row.argv ?? [];
-  const rerun = bin === undefined ? row.cmd : [path.basename(bin), ...args].map(quote).join(" ");
+  const inv = row.argv?.length ? invocationOf(row.argv) : undefined;
+  const rerun = inv === undefined ? row.cmd : [inv.tool, ...inv.argv.slice(1)].map(quote).join(" ");
   console.log(`rerun: cd ${quote(row.cwd ?? "")} && ${rerun}`);
 }
 
