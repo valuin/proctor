@@ -82,9 +82,9 @@ test("end-to-end compound check runs pure steps concurrently, preserves output o
     writeFileSync(p, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "1.0.0"; exit 0; fi\n${body}\n`);
     chmodSync(p, 0o755);
   };
-  mkTool("oxlint", `echo "oxlint" >> "${log}"; sleep 0.25; echo "OUT:oxlint"`);
-  mkTool("oxfmt", `echo "oxfmt" >> "${log}"; sleep 0.25; echo "OUT:oxfmt"`);
-  mkTool("tsrs", `echo "tsrs" >> "${log}"; sleep 0.25; echo "OUT:tsrs"`);
+  mkTool("oxlint", `echo "start:oxlint" >> "${log}"; sleep 0.35; echo "end:oxlint" >> "${log}"; echo "OUT:oxlint"`);
+  mkTool("oxfmt", `echo "start:oxfmt" >> "${log}"; sleep 0.35; echo "end:oxfmt" >> "${log}"; echo "OUT:oxfmt"`);
+  mkTool("tsrs", `echo "start:tsrs" >> "${log}"; sleep 0.35; echo "end:tsrs" >> "${log}"; echo "OUT:tsrs"`);
 
   writeFileSync(
     path.join(repo, "package.json"),
@@ -92,13 +92,14 @@ test("end-to-end compound check runs pure steps concurrently, preserves output o
   );
   const env = { ...process.env, PROCTOR_HOME: home, PROCTOR_SWEEP: "off", PROCTOR_CAS_VERIFY: "0", PROCTOR_JOB: "1", PROCTOR_REMOTE: "" };
 
-  // 1. Cold run: all 3 steps run in parallel (~250ms instead of ~750ms) and print in sequential order.
-  const t0 = performance.now();
+  // 1. Cold run: all 3 steps overlap in flight (all start before any ends) and print in sequential order.
   const r1 = spawnSync("node", [cli, "run", "--", "bun", "run", "check"], { cwd: repo, encoding: "utf8", env });
-  const parMs = performance.now() - t0;
   expect(r1.status).toBe(0);
   expect(r1.stdout).toBe("OUT:oxlint\nOUT:oxfmt\nOUT:tsrs\n");
-  expect(parMs).toBeLessThan(650);
+  const events = readFileSync(log, "utf8").trim().split("\n");
+  const lastStart = Math.max(...["start:oxlint", "start:oxfmt", "start:tsrs"].map((e) => events.indexOf(e)));
+  const firstEnd = Math.min(...["end:oxlint", "end:oxfmt", "end:tsrs"].map((e) => events.indexOf(e)));
+  expect(lastStart).toBeLessThan(firstEnd);
 
   // 2. Standalone oxlint replays from the step verdict cached by the compound check!
   const beforeCalls = readFileSync(log, "utf8").trim().split("\n").length;
