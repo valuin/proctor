@@ -37,6 +37,18 @@ The same six edits on a bun repo. proctor records which files each test file rea
 
 ## Install
 
+### With your coding agent
+
+proctor ships an agent skill that installs and sets it up:
+
+```sh
+npx skills add valuin/proctor
+```
+
+Then ask your agent to "set up proctor". It checks Node and your shell, writes the shims `PATH` line and `PROCTOR_SLOTS=auto` where agent shells read them, checks both from a fresh shell, and suggests habits to add to your repo's `AGENTS.md`. Ask it to "set up a remote host for proctor" to send heavy runs to a VM or sandbox over SSH. The skill is [`skills/proctor/SKILL.md`](skills/proctor/SKILL.md), so you can read what it will do first.
+
+### Manually
+
 You need:
 
 - macOS, Linux or Windows (x64 or arm64). Memory-pressure scaling reads macOS kernel counters, so on Linux and Windows proctor always treats pressure as normal.
@@ -44,14 +56,15 @@ You need:
 - `git`, which proctor uses to hash working trees for the cache.
 - Docker, only if you use `proctor sweep`.
 
-Install the package globally and put its `shims` folder first on `PATH` in `~/.zshrc` or `~/.bashrc`:
+Install the package globally, put its `shims` folder first on `PATH` and turn on slot caps. Coding agents usually run commands in non-interactive shells, which read `~/.zshenv` but not `~/.zshrc`, so use `~/.zshenv` for zsh (`~/.bashrc` and `~/.profile` for bash):
 
 ```sh
 npm i -g @valuinn/proctor
-echo "export PATH=\"$(npm root -g)/@valuinn/proctor/shims:\$PATH\"" >> ~/.zshrc
+echo "export PATH=\"$(npm root -g)/@valuinn/proctor/shims:\$PATH\"" >> ~/.zshenv
+echo 'export PROCTOR_SLOTS=auto' >> ~/.zshenv
 ```
 
-Open a new terminal. The folder holds the `proctor` command and the `bun`, `bunx` and `npx` shims, so checks go through proctor without changing any scripts. The `echo` writes out the path `npm root -g` prints now, so run it again if you switch Node versions with a version manager.
+Slot caps are off until `PROCTOR_SLOTS` is set, so without the last line nothing queues. Open a new terminal and check from a non-interactive shell: `zsh -c 'which bun; proctor status'` should print a path ending in `shims/bun` and non-zero lane caps. The `shims` folder holds the `proctor` command and the `bun`, `bunx` and `npx` shims, so checks go through proctor without changing any scripts. The `echo` writes out the path `npm root -g` prints now, so run it again if you switch Node versions with a version manager.
 
 Commands proctor doesn't schedule go straight to the real tool. [The shims](#the-shims) lists what gets routed.
 
