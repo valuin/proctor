@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -176,6 +176,23 @@ describe("proctor run with a remote heavy lane", () => {
     const lines = readFileSync(path.join(home, "runs.jsonl"), "utf8").trim().split("\n");
     const line = JSON.parse(lines.at(-1) ?? "{}");
     expect(line).toMatchObject({ remote: "forced", lane: "heavy", exit: 3, waitMs: 0, repo: path.basename(repo) });
+  });
+
+  test("a signal stops the remote job and the run is still logged with it", async () => {
+    // Stands in for remote-git: it stops on SIGTERM by raising it again.
+    const slow = path.join(home, "slow-remote");
+    writeFileSync(slow, "#!/bin/sh\ntrap 'trap - TERM; kill -TERM $$' TERM\necho started\nwhile :; do sleep 0.05; done\n");
+    chmodSync(slow, 0o755);
+    const child = spawn(process.execPath, [cli, "run", "--lane", "heavy", "--", "sh", "-c", "true"], {
+      cwd: path.join(repo, "sub"),
+      env: { ...process.env, PROCTOR_HOME: home, PROCTOR_CAS: "off", PROCTOR_SWEEP: "off", PROCTOR_JOB: "1", PROCTOR_REMOTE: slow, PROCTOR_REMOTE_REPOS: path.basename(repo), PROCTOR_REMOTE_FORCE: "1" },
+    });
+    const exited = new Promise<number | null>((resolve) => child.on("close", (code) => resolve(code)));
+    await new Promise<void>((resolve) => child.stdout.on("data", (chunk: Buffer) => chunk.toString().includes("started") && resolve()));
+    child.kill("SIGTERM");
+    expect(await exited).toBe(143);
+    const line = JSON.parse(readFileSync(path.join(home, "runs.jsonl"), "utf8").trim().split("\n").at(-1) ?? "{}");
+    expect(line).toMatchObject({ remote: "forced", signal: "SIGTERM" });
   });
 
   test("a tool the shim names by its path here goes to the remote by name", () => {

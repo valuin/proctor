@@ -110,7 +110,8 @@ export function remoteRuntime({ program, worktree, bin }: { program: string; wor
 /**
  * Runs `<program> <worktree> -- <argv...>`, passing the folder inside the worktree as
  * `PROCTOR_REMOTE_CWD` and a cache folder as `PROCTOR_REMOTE_CACHE`. Its output goes to the
- * terminal, or to `child.stdout` and `child.stderr` when `piped`.
+ * terminal, or to `child.stdout` and `child.stderr` when `piped`. SIGINT, SIGTERM and SIGHUP go
+ * to the program until it exits.
  */
 export function runRemote({
   program,
@@ -135,12 +136,21 @@ export function runRemote({
     stdio: piped ? ["inherit", "pipe", "pipe"] : "inherit",
     env: { ...process.env, PROCTOR_REMOTE_CWD: path.relative(worktree, cwd), PROCTOR_REMOTE_CACHE: cacheDir },
   });
+  // A signal goes to the program, which stops the job on the host, and this process waits for it
+  // to exit so the run is still logged. Without this, the default action ends proctor at once.
+  const forwarded: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
+  const forward = (signal: NodeJS.Signals) => child.kill(signal);
+  for (const signal of forwarded) process.on(signal, forward);
   const done = new Promise<{ exit: number; signal: NodeJS.Signals | null; ms: number }>((resolve) => {
+    const settle = (exit: number, signal: NodeJS.Signals | null) => {
+      for (const s of forwarded) process.off(s, forward);
+      resolve({ exit, signal, ms: Date.now() - started });
+    };
     child.on("error", (error) => {
       process.stderr.write(`[proctor] ${program}: ${error.message}\n`);
-      resolve({ exit: 127, signal: null, ms: Date.now() - started });
+      settle(127, null);
     });
-    child.on("close", (code, signal) => resolve({ exit: code ?? 1, signal, ms: Date.now() - started }));
+    child.on("close", (code, signal) => settle(code ?? 1, signal));
   });
   return { child, done };
 }
