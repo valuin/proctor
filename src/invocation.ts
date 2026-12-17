@@ -24,9 +24,10 @@ export type Invocation = {
   /**
    * The tool the command starts, as `tool` and `exe` name it, and its index in `argv`: `argv[0]`
    * itself, the first word after the flags of `bunx`, `npx` or `bun|npm|pnpm|yarn x|exec`, or
-   * `yarn <tool>`. Undefined for a package manager's own commands.
+   * `yarn <tool>`. Undefined for a package manager's own commands. `pinned` when the launcher was
+   * told which package to run (`--package vitest@3`), so a local install is not the same tool.
    */
-  launches: { tool: string; exe: string; at: number } | undefined;
+  launches: { tool: string; exe: string; at: number; pinned: boolean } | undefined;
   /** The lane the command's name implies, before `PROCTOR_LANE`, the repository's lanes and run history. */
   namedLane: Lane;
   /** An end-to-end suite: an `e2e` or `e2e:*` script (not `*:serve`, which only starts servers), or `playwright test`. */
@@ -125,6 +126,8 @@ const exeName = (word: string, platform: NodeJS.Platform): string => (platform =
 
 export const isPackageManager = (tool: string): boolean => PACKAGE_MANAGERS.has(tool);
 
+export const isLauncher = (tool: string): boolean => LAUNCHERS.has(tool);
+
 /** The rule for a package script: its own entry, else its family's (`check:affected` is `check`'s). */
 function scriptRule(name: string): ScriptRule | undefined {
   const exact = SCRIPTS.get(name);
@@ -160,13 +163,15 @@ function launchesOf(tool: string, argv: string[], platform: NodeJS.Platform): In
     else return undefined;
   }
   // Flags come before the tool: `npx --yes tsc`, `bun x --bun vitest run`. After `--` the next word is the tool.
+  let pinned = false;
   while (at > 0 && (argv[at] ?? "").startsWith("-")) {
     const flag = argv[at] ?? "";
+    pinned ||= VALUE_FLAGS.has(flag) || flag.startsWith("--package=");
     at += VALUE_FLAGS.has(flag) ? 2 : 1;
     if (flag === "--") break;
   }
   const word = argv[at];
-  return word ? { tool: toolName(word), exe: exeName(word, platform), at } : undefined;
+  return word ? { tool: toolName(word), exe: exeName(word, platform), at, pinned } : undefined;
 }
 
 function namedLaneOf(tool: string, sub: string, script: Invocation["script"], launches: Invocation["launches"]): Lane {

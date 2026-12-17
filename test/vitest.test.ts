@@ -115,7 +115,7 @@ describe("vitest adapter detection & expansion", () => {
     const local = path.join(pkg, "node_modules", ".bin", "vitest");
     writeFileSync(local, "#!/bin/sh\nexit 0\n");
     chmodSync(local, 0o755);
-    writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name: "a" }));
+    writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name: "a", scripts: { test: "vitest run" } }));
     writeFileSync(path.join(pkg, "a.test.ts"), "");
     gitCommitAll(dir, "init");
 
@@ -138,6 +138,14 @@ describe("vitest adapter detection & expansion", () => {
     expect(expandVitestCommand({ inv: invocationOf(["VITEST", "run"], "darwin"), cwd: pkg })).toBeUndefined();
     expect(expandVitestCommand({ inv: invocationOf(["npx", "vitest.exe", "run"], "linux"), cwd: pkg })).toBeUndefined();
     expect(expandVitestCommand({ inv: invocationOf(["npx", "vitest.exe", "run"], "win32"), cwd: pkg })?.binPrefix).toEqual([local]);
+    // Nor through a launcher of another name, or one told which package to run.
+    expect(expandVitestCommand({ inv: invocationOf(["BUNX", "vitest", "run"], "darwin"), cwd: pkg })?.binPrefix).toEqual(["BUNX", "vitest"]);
+    expect(expandVitestCommand({ inv: invocationOf(["npm.exe", "test"], "linux"), cwd: pkg })).toBeUndefined();
+    expect(expandVitestCommand({ inv: invocationOf(["npm", "test"], "linux"), cwd: pkg })?.binPrefix).toEqual([local]);
+    for (const pin of [["--package", "vitest@3"], ["-p", "vitest@3"], ["--package=vitest@3"]]) {
+      const argv = ["npx", ...pin, "vitest", "run"];
+      expect(expandVitestCommand({ inv: invocationOf(argv), cwd: pkg })?.binPrefix).toEqual(argv.slice(0, -1));
+    }
   });
 
   test("expands workspace --filter commands for bun and pnpm including mixed packages", () => {
@@ -254,6 +262,16 @@ describe("vitest selection soundness & cache isolation", () => {
     });
     expect(narrowed.mode).toBe("related");
     expect(narrowed.changedFiles).toEqual(["packages/app/src/a.ts"]);
+    // The same tree under Bun can't narrow from a baseline that passed under Node.
+    const underBun = await computeVitestSelection({
+      home,
+      worktree: repo,
+      cwd: appDir,
+      expanded: { ...expanded, runtime: "bun" },
+      env: {},
+      vitestVersion: "vitest/4.1.8",
+    });
+    expect(underBun.mode).toBe("full");
 
     // 3. Build argv includes `related`, `--run`, `--passWithNoTests`, `--maxWorkers`, and per-worktree fsModuleCache.
     const cacheDir = vitestCacheDir(home, repo, "packages/app");

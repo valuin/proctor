@@ -12,7 +12,7 @@ import { promisify } from "node:util";
 
 import * as v from "valibot";
 
-import { type Invocation, invocationOf, isPackageManager, plainScript } from "./invocation.ts";
+import { type Invocation, invocationOf, isLauncher, isPackageManager, plainScript } from "./invocation.ts";
 import { forwardedAfter, readPackage, testScriptOf, toPosix, type WorkspacePackageInfo, workspacePackages, workspaceScriptOf } from "./command.ts";
 import { envForKey, ignoredInputsHash, type VerdictKey, verdictKeyOf } from "./cas.ts";
 import { readJson, writeAtomic } from "./store.ts";
@@ -184,7 +184,7 @@ type VitestRun = Pick<ExpandedVitest, "binPrefix" | "runtime"> & { rawArgs: stri
  * `bun x vitest`, `pnpm exec vitest`, `yarn vitest`).
  * Returns `{ binPrefix, runtime, rawArgs }` or `undefined` if not a vitest run command.
  */
-function parseVitestTokens({ argv, launches }: Invocation, cwd: string): VitestRun | undefined {
+function parseVitestTokens({ argv, exe, launches }: Invocation, cwd: string): VitestRun | undefined {
   // `exe`: on macOS and Linux `VITEST` or `vitest.exe` is some other program, which the local vitest must not stand in for.
   if (launches?.exe !== "vitest") return undefined;
   const fallbackPrefix = argv.slice(0, launches.at + 1);
@@ -201,20 +201,24 @@ function parseVitestTokens({ argv, launches }: Invocation, cwd: string): VitestR
     return undefined;
   }
 
-  // `bunx --bun vitest` runs vitest under Bun; the local bin's shebang would run it under Node.
+  // The local vitest stands in only for the same program: not for `bunx --bun vitest`, which runs
+  // it under Bun where the local bin's shebang runs Node; not for `npx --package vitest@3 vitest`,
+  // which picks its own version; and not through `BUNX` or `npm.exe`, which on macOS and Linux
+  // are other programs.
   const runtime = argv.slice(1, launches.at).includes("--bun") ? "bun" : "node";
-  const localBin = runtime === "node" ? resolveLocalVitestBin(cwd) : undefined;
+  const knownLauncher = launches.at === 0 || isLauncher(exe) || isPackageManager(exe);
+  const localBin = runtime === "node" && knownLauncher && !launches.pinned ? resolveLocalVitestBin(cwd) : undefined;
   return { binPrefix: localBin ? [localBin] : fallbackPrefix, runtime, rawArgs };
 }
 
 export function expandVitestCommand({ inv, cwd }: { inv: Invocation; cwd: string }): ExpandedVitest | undefined {
-  const { argv, tool, sub } = inv;
+  const { argv, exe, sub } = inv;
 
   const scriptEnv: Record<string, string> = {};
   let expandedFromScript: string | undefined;
   let parsed: VitestRun | undefined;
 
-  if (isPackageManager(tool) && (sub === "run" || sub === "test")) {
+  if (isPackageManager(exe) && (sub === "run" || sub === "test")) {
     const scriptName = sub === "test" ? "test" : plainScript(inv);
     const script = scriptName === undefined ? undefined : testScriptOf(cwd, scriptName);
     if (!script) return undefined;
@@ -479,18 +483,22 @@ async function computeConfigHash({
   worktree,
   cwd,
   vitestVersion,
+  runtime,
   env,
   workspaceCtx,
 }: {
   worktree: string;
   cwd: string;
   vitestVersion: string;
+  runtime: ExpandedVitest["runtime"];
   env: NodeJS.ProcessEnv;
   workspaceCtx?: VitestWorkspaceContext;
 }): Promise<string> {
   const h = createHash("sha256");
   h.update("proctor-vitest-cfg:v1\n");
   h.update(`ver:${vitestVersion}\n`);
+  // A baseline passed under Node says nothing about which tests pass under Bun.
+  h.update(`runtime:${runtime}\n`);
   h.update(`env:${createHash("sha256").update(envForKey(env)).digest("hex")}\n`);
   try {
     h.update(`ignored:${workspaceCtx ? await workspaceCtx.getIgnoredHash() : await ignoredInputsHash(worktree)}\n`);
@@ -725,7 +733,7 @@ export async function computeVitestSelection({
 
   const [gitState, configHash] = await Promise.all([
     workspaceCtx ? workspaceCtx.getGitState() : snapshotGitState(realWorktree),
-    computeConfigHash({ worktree: realWorktree, cwd: realCwd, vitestVersion, env, workspaceCtx }),
+    computeConfigHash({ worktree: realWorktree, cwd: realCwd, vitestVersion, runtime: expanded.runtime, env, workspaceCtx }),
   ]);
 
   if (!gitState) {
