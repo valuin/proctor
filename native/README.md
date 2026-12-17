@@ -19,26 +19,15 @@ measured. `src/tree.js` starts it detached and talks to it over a named pipe.
 | `src/bin/proctor-fixture.rs` | Test-only stand-in command (not shipped) |
 | `fake-helper.mjs` | A Node stand-in for macOS/Linux tests of the JS side (see below) |
 
-## Behaviour the protocol leaves open
+## Implementation notes
 
-- **Exit code of a terminated tree**: when a stop's grace runs out, `TerminateJobObject` gives
-  every process exit code `1`, so the helper exits `1` and the exit event says `"code":1`.
-- **Exit event fields**: `peakMemMb` and `cpuMs` appear only with `--usage`; `code` and `wallMs`
-  always. A code above `i32::MAX` (an NTSTATUS such as `0xC000013A`) is written as the negative
-  `i32`, as Node reports it.
-- **Reconnecting**: the pipe serves one client at a time. When the client closes, the helper
-  listens again; every new connection first receives `started` (once the command has a pid). A
-  second helper given a pipe name already in use exits `125`.
-- **Connecting**: the pipe exists before the command starts, but not before the helper process
-  runs, so a client retries `ERROR_FILE_NOT_FOUND` (and `ERROR_PIPE_BUSY`) briefly.
+The protocol doc states the observable rules (exit codes, events, reconnecting, resolution, stop).
+How they are met on Windows:
+
 - **Graceful stop**: the command starts with `CREATE_NEW_PROCESS_GROUP`. A helper with a console
   sends `CTRL_BREAK_EVENT` to that group; a detached helper (no console) starts the command with a
   hidden console of its own (`CREATE_NO_WINDOW`), and `stop` briefly attaches to it to send the
-  break. `graceMs: 0` skips the break and terminates at once.
-- **Resolution**: `PATH` only, not the current directory. A name with a directory part is not
-  searched. `.cmd`/`.bat` run as `%SystemRoot%\System32\cmd.exe /e:ON /v:OFF /d /s /c ""<file>" <args>"`
-  with the escaping Rust's standard library uses since BatBadBut; arguments holding a line break
-  or NUL are refused (exit 126).
+  break.
 - **Background**: `--background` is a job limit (`JOB_OBJECT_LIMIT_PRIORITY_CLASS`, below normal),
   so it binds every descendant.
 - **POSIX**: every subcommand exits 125. proctor keeps its process-group adapter there.
