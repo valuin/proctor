@@ -1,7 +1,7 @@
 // What a command line means to proctor: which tool it starts, the package script it runs
 // and the lane its name implies. `invocationOf` reads the words once; everything after
 // reads the fields. The tables below are the only list of the tools and scripts proctor
-// knows by name, and the `bun` shim routes exactly what `routes` says (test/shim.test.ts
+// knows by name, and the `bun` shim routes exactly what `routed` says (test/shim.test.ts
 // runs the shim against them).
 //
 // Lanes go by `tool`, the same name on every OS (`tsc.cmd` is `tsc`). Routing and the pass
@@ -31,6 +31,12 @@ export type Invocation = {
   namedLane: Lane;
   /** An end-to-end suite: an `e2e` or `e2e:*` script (not `*:serve`, which only starts servers), or `playwright test`. */
   e2e: boolean;
+  /**
+   * Whether the `bun` shim (installed as `bun`, `bunx` and `npx`) sends the command to
+   * `proctor run`: `bun test`, a verification script, or a tool from the table through
+   * `bun x`, `bunx` or `npx`. Watch mode and UIs go straight to the tool.
+   */
+  routed: boolean;
 };
 
 type ToolRule = {
@@ -90,6 +96,8 @@ const ENDLESS_FLAGS = new Set(["--watch", "--watchAll", "--hot", "--ui"]);
 
 const PACKAGE_MANAGERS = new Set(["bun", "npm", "pnpm", "yarn"]);
 const LAUNCHERS = new Set(["bunx", "npx"]);
+/** Launcher flags whose value is the next word: `npx --package @playwright/test playwright test`. */
+const VALUE_FLAGS = new Set(["--package", "-p"]);
 
 export function invocationOf(argv: string[], platform: NodeJS.Platform = process.platform): Invocation {
   const tool = toolName(argv[0] ?? "");
@@ -99,24 +107,9 @@ export function invocationOf(argv: string[], platform: NodeJS.Platform = process
   const e2e = script
     ? inFamily(script.name, "e2e") && !script.name.endsWith(":serve")
     : launches?.tool === "playwright" && argv[launches.at + 1] === "test";
-  return { argv, tool, exe: exeName(argv[0] ?? "", platform), sub, script, launches, namedLane: namedLaneOf(tool, sub, script, launches), e2e };
-}
-
-/**
- * Whether the `bun` shim (installed as `bun`, `bunx` and `npx`) sends the command to
- * `proctor run`: `bun test`, a verification script, or a tool from the table through
- * `bun x`, `bunx` or `npx`. Watch mode and UIs go straight to the tool.
- */
-export function routes(inv: Invocation): boolean {
-  if (inv.argv.slice(1).some((word) => ENDLESS_FLAGS.has(word))) return false;
-  if (LAUNCHERS.has(inv.exe)) return verifies(inv.argv, inv.launches);
-  if (inv.exe !== "bun") return false;
-  if (inv.sub === "test") return true;
-  // The shim reads only the word right after `x`: `bun x --bun tsc` goes straight to bun.
-  if (inv.sub === "x" || inv.sub === "exec") return inv.launches?.at === 2 && verifies(inv.argv, inv.launches);
-  if (!inv.script) return false;
-  const { name } = inv.script;
-  return Boolean(scriptRule(name)?.routed) && !SERVICE_SUFFIXES.some((suffix) => name.endsWith(suffix));
+  const exe = exeName(argv[0] ?? "", platform);
+  const routed = routedOf(argv, exe, sub, script, platform);
+  return { argv, tool, exe, sub, script, launches, namedLane: namedLaneOf(tool, sub, script, launches), e2e, routed };
 }
 
 /** The name a command word goes by: its last path segment (after `/` or `\`), lowercased, without a Windows launcher extension. */
@@ -127,7 +120,8 @@ export const toolName = (word: string): string =>
     .replace(/\.(exe|cmd|bat|ps1)$/, "");
 
 /** A command word as the OS tells files apart: case and extension don't matter on Windows, and do elsewhere. */
-const exeName = (word: string, platform: NodeJS.Platform): string => (platform === "win32" ? toolName(word) : path.posix.basename(word));
+// Not path.posix.basename: `./tsc/` is a folder, not `tsc`, as the shim's `${tool##*/}` also says.
+const exeName = (word: string, platform: NodeJS.Platform): string => (platform === "win32" ? toolName(word) : word.slice(word.lastIndexOf("/") + 1));
 
 export const isPackageManager = (tool: string): boolean => PACKAGE_MANAGERS.has(tool);
 
@@ -165,8 +159,12 @@ function launchesOf(tool: string, argv: string[], platform: NodeJS.Platform): In
     else if (tool === "yarn" && sub !== "" && !sub.startsWith("-") && sub !== "run" && sub !== "test") at = 1;
     else return undefined;
   }
-  // Flags come before the tool: `npx --yes tsc`, `bun x --bun vitest run`.
-  if (at > 0) while (at < argv.length && (argv[at] ?? "").startsWith("-")) at++;
+  // Flags come before the tool: `npx --yes tsc`, `bun x --bun vitest run`. After `--` the next word is the tool.
+  while (at > 0 && (argv[at] ?? "").startsWith("-")) {
+    const flag = argv[at] ?? "";
+    at += VALUE_FLAGS.has(flag) ? 2 : 1;
+    if (flag === "--") break;
+  }
   const word = argv[at];
   return word ? { tool: toolName(word), exe: exeName(word, platform), at } : undefined;
 }
@@ -178,11 +176,23 @@ function namedLaneOf(tool: string, sub: string, script: Invocation["script"], la
   return (script && scriptRule(script.name)?.lane) ?? "heavy";
 }
 
-/** Whether `launches` is a tool the shim routes, given the word after it. */
-function verifies(argv: string[], launches: Invocation["launches"]): boolean {
-  if (!launches) return false;
-  const rule = TOOLS.get(launches.exe);
-  return rule !== undefined && (rule.routedWith === undefined || argv[launches.at + 1] === rule.routedWith);
+function routedOf(argv: string[], exe: string, sub: string, script: Invocation["script"], platform: NodeJS.Platform): boolean {
+  if (argv.slice(1).some((word) => ENDLESS_FLAGS.has(word))) return false;
+  // The shim's own reading of the tool, which `launches` improves on: the first word after
+  // `bunx`/`npx` that isn't a flag (a `--package` value too), and the word right after `bun x`.
+  const toolAt = LAUNCHERS.has(exe)
+    ? argv.findIndex((word, i) => i > 0 && !word.startsWith("-"))
+    : exe === "bun" && (sub === "x" || sub === "exec")
+      ? 2
+      : undefined;
+  if (toolAt !== undefined) {
+    const rule = TOOLS.get(exeName(argv[toolAt] ?? "", platform));
+    return toolAt > 0 && rule !== undefined && (rule.routedWith === undefined || argv[toolAt + 1] === rule.routedWith);
+  }
+  if (exe !== "bun") return false;
+  if (sub === "test") return true;
+  const name = script?.name;
+  return name !== undefined && Boolean(scriptRule(name)?.routed) && !SERVICE_SUFFIXES.some((suffix) => name.endsWith(suffix));
 }
 
 /** The script a plain `<package manager> run <script>` names, with no `--filter`. */

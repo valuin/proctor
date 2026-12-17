@@ -21,6 +21,8 @@ import type { GateTier } from "./config.ts";
 
 export type ExpandedVitest = {
   binPrefix: string[];
+  /** What runs vitest: Bun when the launcher was given `--bun`, else Node. A pass under one says nothing about the other. */
+  runtime: "bun" | "node";
   expandedFromScript?: string;
   scriptEnv: Record<string, string>;
   passThroughFlags: string[];
@@ -175,13 +177,16 @@ export function resolveLocalVitestBin(cwd: string): string | undefined {
   }
 }
 
+type VitestRun = Pick<ExpandedVitest, "binPrefix" | "runtime"> & { rawArgs: string[] };
+
 /**
  * Reads a command that starts vitest (`vitest`, `bunx vitest`, `npx vitest`,
  * `bun x vitest`, `pnpm exec vitest`, `yarn vitest`).
- * Returns `{ binPrefix, rawArgs }` or `undefined` if not a vitest run command.
+ * Returns `{ binPrefix, runtime, rawArgs }` or `undefined` if not a vitest run command.
  */
-function parseVitestTokens({ argv, launches }: Invocation, cwd: string): { binPrefix: string[]; rawArgs: string[] } | undefined {
-  if (launches?.tool !== "vitest") return undefined;
+function parseVitestTokens({ argv, launches }: Invocation, cwd: string): VitestRun | undefined {
+  // `exe`: on macOS and Linux `VITEST` or `vitest.exe` is some other program, which the local vitest must not stand in for.
+  if (launches?.exe !== "vitest") return undefined;
   const fallbackPrefix = argv.slice(0, launches.at + 1);
   const afterBin = argv.slice(launches.at + 1);
   const sub = afterBin[0] ?? "";
@@ -196,9 +201,10 @@ function parseVitestTokens({ argv, launches }: Invocation, cwd: string): { binPr
     return undefined;
   }
 
-  const localBin = resolveLocalVitestBin(cwd);
-  const binPrefix = localBin ? [localBin] : fallbackPrefix;
-  return { binPrefix, rawArgs };
+  // `bunx --bun vitest` runs vitest under Bun; the local bin's shebang would run it under Node.
+  const runtime = argv.slice(1, launches.at).includes("--bun") ? "bun" : "node";
+  const localBin = runtime === "node" ? resolveLocalVitestBin(cwd) : undefined;
+  return { binPrefix: localBin ? [localBin] : fallbackPrefix, runtime, rawArgs };
 }
 
 export function expandVitestCommand({ inv, cwd }: { inv: Invocation; cwd: string }): ExpandedVitest | undefined {
@@ -206,7 +212,7 @@ export function expandVitestCommand({ inv, cwd }: { inv: Invocation; cwd: string
 
   const scriptEnv: Record<string, string> = {};
   let expandedFromScript: string | undefined;
-  let parsed: { binPrefix: string[], rawArgs: string[] } | undefined;
+  let parsed: VitestRun | undefined;
 
   if (isPackageManager(tool) && (sub === "run" || sub === "test")) {
     const scriptName = sub === "test" ? "test" : plainScript(inv);
@@ -216,7 +222,7 @@ export function expandVitestCommand({ inv, cwd }: { inv: Invocation; cwd: string
     const baseParsed = parseVitestTokens(script.inv, cwd);
     if (!baseParsed) return undefined;
     const argStart = sub === "test" ? 2 : 3;
-    parsed = { binPrefix: baseParsed.binPrefix, rawArgs: [...baseParsed.rawArgs, ...forwardedAfter(argv, argStart)] };
+    parsed = { ...baseParsed, rawArgs: [...baseParsed.rawArgs, ...forwardedAfter(argv, argStart)] };
     expandedFromScript = scriptName;
   } else {
     parsed = parseVitestTokens(inv, cwd);
@@ -295,6 +301,7 @@ export function expandVitestCommand({ inv, cwd }: { inv: Invocation; cwd: string
 
   return {
     binPrefix: parsed.binPrefix,
+    runtime: parsed.runtime,
     expandedFromScript,
     scriptEnv,
     passThroughFlags,
@@ -600,6 +607,7 @@ export async function computeVitestPackageKey({
   h.update(`repo:${repo ?? ""}\n`);
   h.update(`cwd:${relCwd}\n`);
   h.update(`ver:${vitestVersion}\n`);
+  h.update(`runtime:${expanded.runtime}\n`);
   h.update(`flags:${JSON.stringify(expanded.keyFlags)}\n`);
   h.update(`pos:${JSON.stringify(expanded.positionals)}\n`);
   h.update(`env:${createHash("sha256").update(envForKey(env)).digest("hex")}\n`);

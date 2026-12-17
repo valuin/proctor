@@ -1,7 +1,7 @@
 #!/bin/sh
 # Sends verification commands through `proctor run`, and everything else straight
 # to the real tool. This file is the `bun` shim; `bunx` and `npx` are links to it.
-# What it routes is `routes()` in src/invocation.ts, kept in step by test/shim.test.ts,
+# What it routes is `routed` in src/invocation.ts, kept in step by test/shim.test.ts,
 # which runs this file against every tool and script in that table.
 #
 #   bun test

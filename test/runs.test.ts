@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { invocationOf, routes } from "../src/invocation.ts";
+import { invocationOf } from "../src/invocation.ts";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -103,14 +103,14 @@ test.each([
 });
 
 test("Windows paths route, cache and expand like their POSIX names", () => {
-  const routed = (argv: string[]) => routes(invocationOf(argv, "win32"));
+  const routed = (argv: string[]) => invocationOf(argv, "win32").routed;
   expect(routed(["C:\\x\\bun.exe", "test"])).toBe(true);
   expect(routed(["C:\\x\\bunx.cmd", "playwright", "test"])).toBe(true);
   expect(routed(["C:\\x\\bunx.cmd", "playwright", "install"])).toBe(false);
   expect(routed(["C:\\x\\npx.cmd", "--yes", "knip"])).toBe(true);
   expect(routed(["C:\\x\\bun.exe", "run", "test:pg:up"])).toBe(false);
   expect(routed(["C:\\x\\npx.cmd", "TSC.cmd"])).toBe(true);
-  expect(routes(invocationOf(["npx", "TSC.cmd"], "darwin"))).toBe(false);
+  expect(invocationOf(["npx", "TSC.cmd"], "darwin").routed).toBe(false);
   expect(invocationOf(["C:\\x\\npx.cmd", "playwright", "test"]).e2e).toBe(true);
   expect(injectBunParallel(invocationOf(["C:\\x\\bun.exe", "test"]), 4)).toEqual(["C:\\x\\bun.exe", "test", "--parallel=4"]);
 });
@@ -306,6 +306,8 @@ test("e2e names e2e scripts and playwright test, but not a script that only serv
     ["bunx", "--bun", "playwright", "test", "e2e/login.e2e.ts"],
     ["bun", "x", "playwright", "test"],
     ["bun", "x", "--bun", "playwright", "test"],
+    ["npm", "exec", "--package", "@playwright/test", "--", "playwright", "test"],
+    ["npx", "-p", "@playwright/test", "playwright", "test"],
   ]) {
     expect(invocationOf(argv).e2e).toBe(true);
   }

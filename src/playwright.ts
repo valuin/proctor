@@ -608,10 +608,13 @@ export async function runHybridPlaywright({
   return { exit, ms: Date.now() - started, localMs, remoteMs: remote.ms, fallbacks, shards: shardResults };
 }
 
-/** Appends Playwright CLI arguments, inserting `--` for `npm run` so npm forwards flags to the script. */
+/**
+ * Appends Playwright CLI arguments. `npm run` and `npm exec` (`npm x`) read flags as their own
+ * unless they come after `--`, so for them a `--` goes first.
+ */
 export function appendPlaywrightArgs({ argv, tool, sub }: Invocation, extra: string[]): string[] {
   if (extra.length === 0) return argv;
-  const needsDashDash = tool === "npm" && sub === "run" && !argv.includes("--");
+  const needsDashDash = tool === "npm" && (sub === "run" || sub === "exec" || sub === "x") && !argv.includes("--");
   return needsDashDash ? [...argv, "--", ...extra] : [...argv, ...extra];
 }
 

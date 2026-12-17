@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import {
+  appendPlaywrightArgs,
   applyE2eFailFast,
   discoverPlaywrightSpecs,
   expandPlaywrightCommand,
@@ -155,6 +156,15 @@ describe("Playwright expansion, fail-first, and --max-failures", () => {
     });
     expect(gate.status).toBe(0);
     expect(gate.stdout).not.toContain("--max-failures");
+  });
+
+  test("npm run and npm exec get the added flags after --, so npm passes them on", () => {
+    const shard = ["--shard=1/2"];
+    expect(appendPlaywrightArgs(invocationOf(["npm", "exec", "playwright", "test"]), shard)).toEqual(["npm", "exec", "playwright", "test", "--", "--shard=1/2"]);
+    expect(appendPlaywrightArgs(invocationOf(["npm", "x", "playwright", "test"]), shard)).toEqual(["npm", "x", "playwright", "test", "--", "--shard=1/2"]);
+    expect(appendPlaywrightArgs(invocationOf(["npm", "run", "e2e"]), shard)).toEqual(["npm", "run", "e2e", "--", "--shard=1/2"]);
+    expect(appendPlaywrightArgs(invocationOf(["npm", "exec", "--", "playwright", "test"]), shard)).toEqual(["npm", "exec", "--", "playwright", "test", "--shard=1/2"]);
+    expect(appendPlaywrightArgs(invocationOf(["pnpm", "exec", "playwright", "test"]), shard)).toEqual(["pnpm", "exec", "playwright", "test", "--shard=1/2"]);
   });
 
   test("a remote run after a failure gets every spec, since only a local run has a second phase", () => {

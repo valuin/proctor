@@ -107,6 +107,39 @@ describe("vitest adapter detection & expansion", () => {
     expect(expandVitestCommand({ inv: invocationOf(["bun", "run", "test:watch"]), cwd: dir })).toBeUndefined();
   });
 
+  test("a local vitest stands in only for the same program under the same runtime", async () => {
+    const dir = makeTempDir("proctor-vitest-runtime-");
+    initGitRepo(dir);
+    mkdirSync(path.join(dir, "packages", "a", "node_modules", ".bin"), { recursive: true });
+    const pkg = path.join(dir, "packages", "a");
+    const local = path.join(pkg, "node_modules", ".bin", "vitest");
+    writeFileSync(local, "#!/bin/sh\nexit 0\n");
+    chmodSync(local, 0o755);
+    writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name: "a" }));
+    writeFileSync(path.join(pkg, "a.test.ts"), "");
+    gitCommitAll(dir, "init");
+
+    const plain = expandVitestCommand({ inv: invocationOf(["bunx", "vitest", "run"]), cwd: pkg })!;
+    expect(plain.binPrefix).toEqual([local]);
+    expect(plain.runtime).toBe("node");
+    // `--bun` runs vitest under Bun, which the local bin's shebang would not.
+    const underBun = expandVitestCommand({ inv: invocationOf(["bun", "x", "--bun", "vitest", "run"]), cwd: pkg })!;
+    expect(underBun.binPrefix).toEqual(["bun", "x", "--bun", "vitest"]);
+    expect(underBun.runtime).toBe("bun");
+    expect(expandVitestCommand({ inv: invocationOf(["bunx", "--bun", "vitest", "run"]), cwd: pkg })?.runtime).toBe("bun");
+    // A pass under Node never replays for a run under Bun.
+    const keyOf = (expanded: typeof plain) =>
+      computeVitestPackageKey({ worktree: dir, cwd: pkg, repo: "r", expanded, env: {}, vitestVersion: "vitest/4.1.8" });
+    const [nodeKey, bunKey] = await Promise.all([keyOf(plain), keyOf(underBun)]);
+    expect(nodeKey).toBeDefined();
+    expect(bunKey).not.toBe(nodeKey);
+
+    // On macOS and Linux these name other programs, which the local vitest must not replace.
+    expect(expandVitestCommand({ inv: invocationOf(["VITEST", "run"], "darwin"), cwd: pkg })).toBeUndefined();
+    expect(expandVitestCommand({ inv: invocationOf(["npx", "vitest.exe", "run"], "linux"), cwd: pkg })).toBeUndefined();
+    expect(expandVitestCommand({ inv: invocationOf(["npx", "vitest.exe", "run"], "win32"), cwd: pkg })?.binPrefix).toEqual([local]);
+  });
+
   test("expands workspace --filter commands for bun and pnpm including mixed packages", () => {
     const root = makeTempDir("proctor-vitest-ws-");
     mkdirSync(path.join(root, "packages", "alpha"), { recursive: true });

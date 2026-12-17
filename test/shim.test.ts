@@ -4,7 +4,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSy
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { invocationOf, routes, SCRIPTS, SERVICE_SUFFIXES, TOOLS } from "../src/invocation.ts";
+import { invocationOf, SCRIPTS, SERVICE_SUFFIXES, TOOLS } from "../src/invocation.ts";
 
 const shims = path.join(import.meta.dir, "..", "shims");
 let home: string;
@@ -163,6 +163,13 @@ test("the shim routes exactly what the rule table says, for every tool and scrip
       ["bun", ["x", "./node_modules/.bin/tsc"]],
       ["bun", ["x", "--bun", "tsc"]],
       ["bun", ["x", "--bun", "playwright", "test"]],
+      // A folder, not a tool; and a flag whose value the shim takes for the tool.
+      ["npx", ["./tsc/"]],
+      ["bunx", ["/abs/vitest/", "run"]],
+      ["npx", ["--package", "typescript", "tsc"]],
+      ["npx", ["-p", "tsc", "tsc"]],
+      ["npx", ["--", "tsc"]],
+      ["bunx", ["-p", "@playwright/test", "playwright", "test"]],
     ];
     for (const name of names) {
       for (const args of [[name], [name, "test"], [name, "install"], [name, "run", "--ui"]]) {
@@ -186,13 +193,13 @@ test("the shim routes exactly what the rule table says, for every tool and scrip
       const batch = cases.slice(i, i + 16);
       const said = await Promise.all(batch.map(shimSays));
       batch.forEach(([name, args], j) => {
-        const table = routes(invocationOf([name, ...args]));
+        const table = invocationOf([name, ...args]).routed;
         if (said[j] !== table) disagree.push(`${name} ${args.join(" ")}: shim ${said[j]}, table ${table}`);
       });
     }
     expect(disagree).toEqual([]);
     // The corpus reaches both answers, so a shim that always says one thing cannot pass.
-    expect(cases.filter(([name, args]) => routes(invocationOf([name, ...args]))).length).toBeGreaterThan(50);
+    expect(cases.filter(([name, args]) => invocationOf([name, ...args]).routed).length).toBeGreaterThan(50);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

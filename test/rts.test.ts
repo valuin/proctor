@@ -6,6 +6,7 @@ import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 
 import {
+  bunTestOfScript,
   discoverTestFiles,
   expandBunTestCommand,
   expandBunWorkspaceTestCommand,
@@ -141,9 +142,22 @@ test("tokenizeSimpleCommand and expandBunTestCommand parse simple scripts and re
   expect(expandBunTestCommand({ inv: invocationOf([bunBin, "test", "--watch"]), cwd: repo })).toBeUndefined();
   expect(expandBunTestCommand({ inv: invocationOf([bunBin, "test", "-t", "foo"]), cwd: repo })).toBeUndefined();
   expect(expandBunTestCommand({ inv: invocationOf([bunBin, "test", "--coverage"]), cwd: repo })).toBeUndefined();
-
   const files = discoverTestFiles({ worktree: repo, cwd: repo, ignorePatterns: exp?.ignorePatterns });
   expect(files).toEqual(["src/a.test.ts", "src/b.test.ts", "src/c.test.ts"]);
+});
+
+test.skipIf(process.platform === "win32")("a script that runs bun.exe is not this bun's test run on macOS and Linux", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "proctor-bun-exe-"));
+  try {
+    writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: "bun.exe test", "test:real": "bun test" } }));
+    const viaExe = invocationOf([bunBin, "run", "test"]);
+    expect(expandBunTestCommand({ inv: viaExe, cwd: dir })).toBeUndefined();
+    expect(bunTestOfScript(viaExe, dir)).toBe(viaExe);
+    expect(expandBunTestCommand({ inv: invocationOf([path.join(path.dirname(bunBin), "BUN"), "test"]), cwd: dir })).toBeUndefined();
+    expect(bunTestOfScript(invocationOf([bunBin, "run", "test:real"]), dir).argv).toEqual([bunBin, "test"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("parseJunitReport extracts top-level per-file pass/fail and skips nested describe suites", () => {

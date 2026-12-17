@@ -105,17 +105,18 @@ const VALUE_FLAGS = new Set([
  * comes back as it was.
  */
 export function bunTestOfScript(inv: Invocation, cwd: string): Invocation {
-  const name = inv.tool === "bun" ? plainScript(inv) : undefined;
+  // `exe`, not `tool`: on macOS and Linux a script's `bun.exe` is another program, not this bun.
+  const name = inv.exe === "bun" ? plainScript(inv) : undefined;
   const script = name === undefined ? undefined : testScriptOf(cwd, name);
   if (!script || Object.keys(script.env).length > 0 || testRunnerOf(script.pkg, script.inv.argv)) return inv;
   if (script.pkg.scripts?.[`pre${name}`] !== undefined || script.pkg.scripts?.[`post${name}`] !== undefined) return inv;
-  if (script.inv.tool !== "bun" || script.inv.sub !== "test") return inv;
+  if (script.inv.exe !== "bun" || script.inv.sub !== "test") return inv;
   return invocationOf([inv.argv[0] ?? "bun", "test", ...script.inv.argv.slice(2), ...forwardedAfter(inv.argv, 3)]);
 }
 
 export function expandBunTestCommand({ inv, cwd }: { inv: Invocation; cwd: string }): ExpandedBunTest | undefined {
-  const { argv, tool, sub } = inv;
-  if (tool !== "bun") return undefined;
+  const { argv, exe, sub } = inv;
+  if (exe !== "bun") return undefined;
   const scriptName = plainScript(inv);
 
   let rawArgs: string[];
@@ -130,7 +131,7 @@ export function expandBunTestCommand({ inv, cwd }: { inv: Invocation; cwd: strin
     Object.assign(scriptEnv, script.env);
     runner = testRunnerOf(script.pkg, script.inv.argv);
     const prefix = runner ? runner.command.length : 2;
-    if (!runner && (script.inv.tool !== "bun" || script.inv.sub !== "test")) return undefined;
+    if (!runner && (script.inv.exe !== "bun" || script.inv.sub !== "test")) return undefined;
     const forwarded = forwardedAfter(argv, 3);
     rawArgs = [...script.inv.argv.slice(prefix), ...forwarded];
   } else {
