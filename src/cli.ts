@@ -640,11 +640,13 @@ async function runRts(
       FileTrace,
       fileClaimFile,
       loadFileTimings,
+      loadLastFailed,
       makeWholeTreeKeyFactory,
       parseJunitReport,
       readFileTrace,
       readFileVerdict,
       saveFileTimings,
+      saveLastFailed,
       traceStableAcrossRun,
       writeFileTrace,
       writeFileVerdict,
@@ -680,12 +682,16 @@ async function runRts(
   type Hit = { file: string; verdictKey: VerdictKey; verdict: FileVerdict };
   type Miss = { file: string; verdictKey?: VerdictKey | undefined; claimKey?: VerdictKey | undefined };
 
+  const useSemantic = tier !== "gate" && configOf().PROCTOR_SEMANTIC_RTS;
+
   /** One file against the current trace and verdict cache. */
   const evalFile = async (file: string, hasher: FileHasher) => {
     const trace = readFileTrace(casDir, repoId, file);
     let verdictKey: VerdictKey | undefined;
     if (trace) {
-      verdictKey = trace.untraceable ? await wholeTreeKeyFor(file) : computeTraceVerdictKey({ baseContextHash, trace, hasher });
+      verdictKey = trace.untraceable
+        ? await wholeTreeKeyFor(file)
+        : computeTraceVerdictKey({ baseContextHash, trace, hasher, semantic: useSemantic });
     }
     const verdict = verdictKey && replaying ? readFileVerdict(casDir, verdictKey) : undefined;
     return { file, verdictKey, verdict };
@@ -748,11 +754,18 @@ async function runRts(
 
   if (misses.length === 0 && verifySet.size === 0) {
     preHasher.save();
+    saveLastFailed(home, repoId, { passed: keptHits.map((h) => h.file), failed: [] });
     return finishReplay(0, 0);
   }
 
-  // Slowest first (LPT), so stragglers start first.
-  misses.sort((a, b) => (timings[b.file] ?? 2_000) - (timings[a.file] ?? 2_000));
+  // Last-Failed-First (fastest failed file first for quick feedback), then slowest-first (LPT) for remaining misses.
+  const lastFailed = new Set(loadLastFailed(home, repoId));
+  const prevFailed = misses.filter((m) => lastFailed.has(m.file));
+  const otherMisses = misses.filter((m) => !lastFailed.has(m.file));
+  prevFailed.sort((a, b) => (timings[a.file] ?? 2_000) - (timings[b.file] ?? 2_000));
+  otherMisses.sort((a, b) => (timings[b.file] ?? 2_000) - (timings[a.file] ?? 2_000));
+  const orderedMisses = [...prevFailed, ...otherMisses];
+  const failFastActive = tier !== "gate" && configOf().PROCTOR_FAIL_FAST && prevFailed.length > 0 && otherMisses.length > 0;
 
   // Per-file claims this run holds; every exit path releases them.
   const heldClaims = new Map<VerdictKey, () => void>();
@@ -766,14 +779,16 @@ async function runRts(
   const onProcessExit = () => releaseClaims([...heldClaims.keys()]);
   process.on("exit", onProcessExit);
 
-  if (replaying) for (const m of misses) m.claimKey = m.verdictKey ?? (await wholeTreeKeyFor(m.file));
+  if (replaying) for (const m of orderedMisses) m.claimKey = m.verdictKey ?? (await wholeTreeKeyFor(m.file));
 
-  let pendingMisses: Miss[] = [...misses];
+  let pendingMisses: Miss[] = failFastActive ? [...otherMisses] : [...orderedMisses];
   let pendingVerify: Hit[] = [...verifySet.values()];
   let waiting: (Miss & { claimKey: VerdictKey; holder: Lease })[] = [];
 
   const totals = { ran: 0, joined: 0, verified: 0, mismatches: 0, stored: 0, changed: 0, waitMs: 0, execMs: 0 };
+  const passedFiles: string[] = [];
   const failedFiles: string[] = [];
+  let failFastSkipped = 0;
   let finalExit: number | null = 0;
   let finalSignal: NodeJS.Signals | null = null;
   let tee: Tee | undefined;
@@ -872,6 +887,7 @@ async function runRts(
         failedFiles.push(item.file);
         continue;
       }
+      passedFiles.push(item.file);
       if (j) timingUpdates[item.file] = j.ms;
 
       const traceKey = createHash("sha256").update(item.file).digest("hex").slice(0, 24);
@@ -884,7 +900,7 @@ async function runRts(
           const postKey = await postWholeTreeKeyFor(item.file);
           if (postKey && postKey === (await wholeTreeKeyFor(item.file))) finalKey = postKey;
         } else if (traceStableAcrossRun(trace, preHasher, postHasher, slot.started.getTime())) {
-          finalKey = computeTraceVerdictKey({ baseContextHash, trace, hasher: postHasher });
+          finalKey = computeTraceVerdictKey({ baseContextHash, trace, hasher: postHasher, semantic: useSemantic });
         }
         if (!finalKey) {
           totals.changed++;
@@ -913,9 +929,26 @@ async function runRts(
     releaseClaims(batch.map((b) => b.claimKey));
   };
 
+  // Inner-loop fail-fast pre-wave: re-run previously failing files first; if any still fail,
+  // skip the remaining misses instead of burning minutes on passing suites.
+  const loopWaitStart = Date.now();
+  if (failFastActive) {
+    const estMs = prevFailed.reduce((s, item) => s + (timings[item.file] ?? 2_000), 0);
+    await runBatch(prevFailed, estMs);
+    if (failedFiles.length > 0 || finalSignal) {
+      failFastSkipped = pendingMisses.length;
+      pendingMisses = [];
+      pendingVerify = [];
+      if (!quiet() && failFastSkipped > 0) {
+        process.stderr.write(
+          `[proctor-rts] fail-fast: ${failedFiles.length} previously-failed file(s) still failed; skipped ${failFastSkipped} other file(s)\n`,
+        );
+      }
+    }
+  }
+
   // Cooperative single-flight wave loop: running solo, one `bun test` takes every miss; with
   // other heavy jobs active, a bounded wave is claimed so worktrees shard shared files.
-  const loopWaitStart = Date.now();
   while (pendingMisses.length > 0 || pendingVerify.length > 0 || waiting.length > 0) {
     const batch: Miss[] = pendingVerify.map((v) => ({ file: v.file, verdictKey: v.verdictKey }));
     pendingVerify = [];
@@ -986,6 +1019,7 @@ async function runRts(
     if (pendingMisses.length === 0 && waiting.length > 0) await waitForDirChange(path.join(casDir, "rts-claims"), 150);
   }
   preHasher.save();
+  saveLastFailed(home, repoId, { passed: [...keptHits.map((h) => h.file), ...passedFiles], failed: failedFiles });
 
   const logPath = tee?.end() && tee.logPath;
   process.off("exit", onProcessExit);

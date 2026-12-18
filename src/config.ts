@@ -82,6 +82,10 @@ const Env = v.object({
   PROCTOR_CAS_VERIFY: v.optional(WholeNumber, "10"),
   PROCTOR_CAS_QUIET: v.optional(Switch, "off"),
   PROCTOR_RTS: v.optional(Switch, "on"),
+  /** Run previously-failed RTS test files first and stop early on inner-loop runs if they still fail. */
+  PROCTOR_FAIL_FAST: v.optional(Switch, "on"),
+  /** Hash purely-imported TS modules by transpiled JS so type/comment/format edits hit early cutoff. */
+  PROCTOR_SEMANTIC_RTS: v.optional(Switch, "on"),
   /** Decompose pure read-only `&&` check scripts to run independent steps in parallel with per-step CAS. */
   PROCTOR_COMPOUND: v.optional(Switch, "on"),
   /** Playwright inner-loop fail-fast cap (0/off disables); never applied to `--tier gate`. */
