@@ -88,15 +88,21 @@ function normalizeCommandForKey({ argv, exe }: Invocation): string[] {
 }
 
 const VOLATILE_ENV = [
-  /^(PWD|OLDPWD|SHLVL|_|PATH|MANPATH|INFOPATH|FPATH|PAGER|GIT_PAGER|LINES|COLUMNS|DISPLAY|WINDOWID|STY|GIT_EDITOR|COLORTERM|TMPDIR|NODE_COMPILE_CACHE|AI_AGENT|COREPACK_ENABLE_AUTO_PIN)$/,
+  /^(PWD|OLDPWD|SHLVL|_|PATH|MANPATH|INFOPATH|FPATH|PAGER|GIT_PAGER|GH_PAGER|MISE_SHELL|NO_COLOR|FORCE_COLOR|LINES|COLUMNS|DISPLAY|WINDOWID|STY|GIT_EDITOR|COLORTERM|TMPDIR|NODE_COMPILE_CACHE|AI_AGENT|COREPACK_ENABLE_AUTO_PIN)$/,
   /^(LaunchInstanceID|SECURITYSESSIONID|OSLogRateLimit|MallocNanoZone|COMMAND_MODE)$/,
   /^(__MISE_|__CF|XPC_|TERM|ITERM|TMUX|SSH_|VSCODE_|PROCTOR_|CLAUDE|CODEX|T3CODE|T3_|MCP_|ANTIGRAVITY_|AGY_|GEMINI_)/,
   /SESSION|TOKEN|AUTHORIZATION|_PID$|SOCK(ET)?$/i,
 ];
+const DEFAULT_UTF8_LOCALE = /^(?:C\.UTF-?8|UTF-?8|POSIX)$/i;
 
 export function envForKey(env: NodeJS.ProcessEnv = process.env): string {
   return Object.keys(env)
-    .filter((name) => env[name] !== undefined && !VOLATILE_ENV.some((pattern) => pattern.test(name)))
+    .filter((name) => {
+      const val = env[name];
+      if (val === undefined) return false;
+      if ((name === "LC_ALL" || name === "LC_CTYPE") && DEFAULT_UTF8_LOCALE.test(val)) return false;
+      return !VOLATILE_ENV.some((pattern) => pattern.test(name));
+    })
     .sort()
     .map((name) => `${name}=${env[name]}`)
     .join("\0");
