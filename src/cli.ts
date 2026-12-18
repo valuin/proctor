@@ -1626,14 +1626,17 @@ async function warmCmd(argv: string[]) {
     return;
   }
   if (sub === "stop") {
-    const [{ stopVitestDaemons }, results] = await Promise.all([
+    const [{ stopVitestDaemons }, { stopShadowRuns }, results] = await Promise.all([
       import("./vitest-daemon.ts"),
+      import("./shadow.ts"),
       stopWarm(home, { name: argv.slice(1).find((a) => !a.startsWith("-")), force: argv.includes("--force") }),
     ]);
     const stoppedDaemons = stopVitestDaemons(home);
-    if (!results.length && stoppedDaemons === 0) return console.log("No warm services.");
+    const stoppedShadow = stopShadowRuns(home);
+    if (!results.length && stoppedDaemons === 0 && stoppedShadow === 0) return console.log("No warm services.");
     for (const r of results) console.log(`${r.repo}/${r.name}: ${r.outcome}${r.detail ? ` (${r.detail})` : ""}`);
     if (stoppedDaemons > 0) console.log(`vitest-daemon: stopped ${stoppedDaemons}`);
+    if (stoppedShadow > 0) console.log(`shadow: stopped ${stoppedShadow}`);
     return;
   }
   if (sub === "reap") return reapWarm(home);
@@ -1684,11 +1687,12 @@ else if (command === "report") report(rest);
 else if (command === "sweep") await sweepCmd(rest);
 else if (command === "cas") casCmd(rest);
 else if (command === "warm") await warmCmd(rest);
+else if (command === "shadow") await (await import("./shadow.ts")).shadowCmd(rest, { home, cliFile });
 else if (command === "vitest-daemon") await (await import("./vitest-daemon.ts")).runVitestDaemonServer(rest);
 else if (command === "last-fail") lastFailCmd();
 else {
   console.error(
-    "usage: proctor run [--lane fast|heavy] [--tier inner|gate] [--no-cas] [--remote] [--] <command...> | proctor status | proctor report | proctor sweep | proctor cas <stats|clear> | proctor warm [list|stop] | proctor last-fail",
+    "usage: proctor run [--lane fast|heavy] [--tier inner|gate] [--no-cas] [--remote] [--] <command...> | proctor status | proctor report | proctor sweep | proctor cas <stats|clear> | proctor warm [list|stop] | proctor shadow [dir|stop] | proctor last-fail",
   );
   process.exit(2);
 }

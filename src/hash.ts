@@ -184,33 +184,40 @@ function stripCommentsAndFormat(code: string): string {
 }
 
 /**
- * Computes a semantic hash of a TypeScript module by stripping types, comments, and formatting.
- * Returns "" for non-TS files or on any parser fallback so callers safely fall back to raw SHA-256.
+ * Strips TypeScript types, comments, and formatting into canonical JS text.
+ * Returns "" for non-TS files or on parser fallback.
  */
-export function semanticHashTs(rel: string, buf: Buffer): string {
+export function stripToCanonicalJs(rel: string, src: string): string {
   if (!isTsModule(rel)) return "";
-  const src = buf.toString("utf8");
   const isTsx = rel.endsWith(".tsx") || rel.endsWith(".TSX");
   if (typeof Bun !== "undefined" && typeof Bun.Transpiler === "function") {
     try {
       if (isTsx) bunTsxTranspiler ??= new Bun.Transpiler({ loader: "tsx" });
       else bunTsTranspiler ??= new Bun.Transpiler({ loader: "ts" });
-      const js = (isTsx ? bunTsxTranspiler : bunTsTranspiler)!.transformSync(src);
-      return `b1:${createHash("sha256").update(js).digest("hex")}`;
+      return (isTsx ? bunTsxTranspiler : bunTsTranspiler)!.transformSync(src);
     } catch {
       return "";
     }
   }
   if (!isTsx && typeof nodeModule.stripTypeScriptTypes === "function") {
     try {
-      const stripped = nodeModule.stripTypeScriptTypes(src, { mode: "strip" });
-      const norm = stripCommentsAndFormat(stripped);
-      return `n1:${createHash("sha256").update(norm).digest("hex")}`;
+      return stripCommentsAndFormat(nodeModule.stripTypeScriptTypes(src, { mode: "strip" }));
     } catch {
       return "";
     }
   }
   return "";
+}
+
+/**
+ * Computes a semantic hash of a TypeScript module by stripping types, comments, and formatting.
+ * Returns "" for non-TS files or on any parser fallback so callers safely fall back to raw SHA-256.
+ */
+export function semanticHashTs(rel: string, buf: Buffer): string {
+  const js = stripToCanonicalJs(rel, buf.toString("utf8"));
+  if (!js) return "";
+  const prefix = typeof Bun !== "undefined" && typeof Bun.Transpiler === "function" ? "b1:" : "n1:";
+  return `${prefix}${createHash("sha256").update(js).digest("hex")}`;
 }
 
 type StatEntry = { ino: number; size: number; mtimeMs: number; ctimeMs: number; sha256: string; blobSha1: string; semHash: string };

@@ -1,6 +1,6 @@
 // Ekstazi-style per-file regression test selection (RTS) and verdict store for `bun test` / `bun run test*`.
 import { createHash } from "node:crypto";
-import { existsSync, globSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
+import { existsSync, globSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 
 import * as v from "valibot";
@@ -8,6 +8,7 @@ import * as v from "valibot";
 import type { TestRunner } from "./bun-test.ts";
 import { computeCasKey, envForKey, VerdictKey, verdictKeyOf } from "./cas.ts";
 import { configOf, type GateTier } from "./config.ts";
+import { collectStaticNamedExports, decomposeExportHashes } from "./export-hash.ts";
 import { isTsModule, LOCKFILES, runtimeVersionOf, StatCache } from "./hash.ts";
 import type { Invocation } from "./invocation.ts";
 import type { GitPlace } from "./runs.ts";
@@ -57,11 +58,45 @@ export class FileHasher {
   semHashes = new Map<string, string | null>();
   fileMtimes = new Map<string, number | null>();
   dirHashes = new Map<string, string | null>();
+  private textCache = new Map<string, string | undefined>();
+  private exportMapCache = new Map<string, Map<string, string> | null>();
   private statCache: StatCache;
 
   constructor(worktree: string, env: NodeJS.ProcessEnv = process.env) {
     this.worktree = realpathSync(worktree);
     this.statCache = new StatCache(this.worktree, env);
+  }
+
+  readText(rel: string): string | undefined {
+    if (this.textCache.has(rel)) return this.textCache.get(rel);
+    let txt: string | undefined;
+    try {
+      txt = readFileSync(path.join(this.worktree, rel), "utf8");
+    } catch {
+      txt = undefined;
+    }
+    this.textCache.set(rel, txt);
+    return txt;
+  }
+
+  hashExportSubset(rel: string, usedExports: string[]): string | null {
+    // Ensure raw hash is recorded for `traceStableAcrossRun`.
+    if (!this.hashFile(rel)) return null;
+    let map = this.exportMapCache.get(rel);
+    if (map === undefined) {
+      const src = this.readText(rel);
+      map = src !== undefined ? (decomposeExportHashes(rel, src) ?? null) : null;
+      this.exportMapCache.set(rel, map);
+    }
+    if (!map) return null;
+    const h = createHash("sha256");
+    h.update("proctor-exp-subset:v1\n");
+    for (const sym of usedExports) {
+      const digest = map.get(sym);
+      if (!digest) return null;
+      h.update(`${sym}:${digest}\n`);
+    }
+    return `ex:${h.digest("hex")}`;
   }
 
   hashFile(rel: string): string | null {
@@ -199,7 +234,18 @@ export function computeTraceVerdictKey({ baseContextHash, trace, hasher, semanti
   const h = createHash("sha256");
   h.update(`proctor-rts-verdict:v1\nctx:${baseContextHash}\nfile:${trace.file}\n`);
   const fsSet = semantic && trace.fsFiles ? new Set(trace.fsFiles) : undefined;
+  const usedExports = fsSet
+    ? collectStaticNamedExports(trace.file, trace.files, fsSet, (r) => hasher.readText(r))
+    : undefined;
   for (const rel of trace.files) {
+    const syms = usedExports?.get(rel);
+    if (syms && syms.length > 0) {
+      const expDigest = hasher.hashExportSubset(rel, syms);
+      if (expDigest) {
+        h.update(`e:${rel}:${expDigest}\n`);
+        continue;
+      }
+    }
     const useSem = fsSet !== undefined && !fsSet.has(rel) && isTsModule(rel);
     const digest = useSem ? hasher.hashSemantic(rel) : hasher.hashFile(rel);
     if (!digest) return undefined;
