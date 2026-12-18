@@ -5,7 +5,7 @@
 // instantly or join the in-flight shadow run via single-flight with zero duplicate work.
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 
 import * as v from "valibot";
@@ -25,6 +25,58 @@ const ShadowRecord = v.object({
 type ShadowRecord = v.InferOutput<typeof ShadowRecord>;
 
 const DEFAULT_DEBOUNCE_MS = 350;
+const NON_CODE_EDIT_RE = /\.(?:md|mdx|txt|png|jpe?g|gif|webp|svg|ico|pdf|mp4|mov|webm|woff2?|ttf|eot|log|lock|lockb)$/i;
+
+/**
+ * Extracts target directory and optional edited file path from Claude Code, Codex,
+ * Antigravity (Gemini), or Gemini CLI PostToolUse/AfterTool stdin JSON payloads.
+ */
+export function parseHookPayload(raw: string): { dir?: string; filePath?: string } {
+  if (!raw.trim()) return {};
+  let obj: Record<string, unknown>;
+  try {
+    obj = JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    return {};
+  }
+  const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+  const toolInput = (obj.tool_input ?? (obj.toolCall as Record<string, unknown> | undefined)?.args) as Record<string, unknown> | undefined;
+  const filePath =
+    str(toolInput?.file_path) ??
+    str(toolInput?.path) ??
+    str(toolInput?.Path) ??
+    str(toolInput?.TargetFile) ??
+    str(toolInput?.target_file) ??
+    str(obj.file_path);
+  const wsPaths = Array.isArray(obj.workspacePaths) ? obj.workspacePaths : undefined;
+  const cwd = str(obj.cwd) ?? str(wsPaths?.[0]);
+  if (filePath) {
+    const abs = path.isAbsolute(filePath) ? filePath : cwd ? path.resolve(cwd, filePath) : path.resolve(filePath);
+    const dir = existsSync(abs) && statSync(abs).isDirectory() ? abs : path.dirname(abs);
+    return { dir, filePath: abs };
+  }
+  return cwd ? { dir: path.resolve(cwd) } : {};
+}
+
+async function readStdinFast(timeoutMs = 50): Promise<string> {
+  if (process.stdin.isTTY) return "";
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      process.stdin.pause();
+      resolve(Buffer.concat(chunks).toString("utf8"));
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    process.stdin.on("data", (c: Buffer) => chunks.push(c));
+    process.stdin.once("end", finish);
+    process.stdin.once("error", finish);
+    process.stdin.resume();
+  });
+}
 
 function shadowDir(home: string): string {
   return path.join(home, "shadow");
@@ -47,6 +99,18 @@ function killGroup(pid: number): boolean {
     } catch { /* already dead */ }
   }
   return killed;
+}
+
+function packageRootOf(startDir: string, worktree: string): string {
+  let cur = path.resolve(startDir);
+  const root = path.resolve(worktree);
+  for (;;) {
+    if (existsSync(path.join(cur, "package.json"))) return cur;
+    if (cur === root) return root;
+    const parent = path.dirname(cur);
+    if (parent === cur) return root;
+    cur = parent;
+  }
 }
 
 function defaultShadowCommand(cwd: string): string[] {
@@ -81,12 +145,30 @@ export function stopShadowRuns(home: string): number {
  */
 export async function shadowCmd(argv: string[], { home, cliFile }: { home: string; cliFile: string }): Promise<void> {
   if (argv.includes("--help") || argv.includes("-h")) {
-    console.log("usage: proctor shadow [dir] [--debounce <ms>] [-- <command...>] | proctor shadow stop");
+    console.log("usage: proctor shadow [dir] [--debounce <ms>] [--hook] [-- <command...>] | proctor shadow stop");
     return;
   }
   if (argv[0] === "stop") {
     const n = stopShadowRuns(home);
     console.log(n > 0 ? `shadow: stopped ${n}` : "No active shadow runs.");
+    return;
+  }
+
+  // Agent PostToolUse / AfterTool hook adapter: reads stdin JSON (Claude, Codex, Antigravity, Gemini CLI),
+  // skips non-code/non-git edits, launches detached shadow pre-run, and always emits `{}` on stdout.
+  if (argv.includes("--hook")) {
+    const raw = await readStdinFast();
+    const { dir, filePath } = parseHookPayload(raw);
+    const cleanArgs = argv.filter((a) => a !== "--hook");
+    const shouldSkip = filePath !== undefined && NON_CODE_EDIT_RE.test(filePath);
+    if (!shouldSkip) {
+      const target = dir ?? process.cwd();
+      const dash = cleanArgs.indexOf("--");
+      const flags = dash >= 0 ? cleanArgs.slice(0, dash) : cleanArgs;
+      const tail = dash >= 0 ? cleanArgs.slice(dash) : [];
+      await shadowCmd([target, ...flags, ...tail], { home, cliFile });
+    }
+    process.stdout.write("{}\n");
     return;
   }
 
@@ -163,7 +245,8 @@ export async function shadowCmd(argv: string[], { home, cliFile }: { home: strin
   const place = gitPlace(targetDir);
   if (!place?.worktree) return;
   if (sampleMemoryPressure({ home }).tier === "critical") return;
-  if (cmdArgv.length === 0) cmdArgv = defaultShadowCommand(targetDir);
+  const runCwd = packageRootOf(targetDir, place.worktree);
+  if (cmdArgv.length === 0) cmdArgv = defaultShadowCommand(runCwd);
 
   const recFile = recordPath(home, place.worktree);
   const prev = readJson(recFile, ShadowRecord);
@@ -175,9 +258,9 @@ export async function shadowCmd(argv: string[], { home, cliFile }: { home: strin
   writeAtomic(recFile, JSON.stringify({ pid: 0, token, worktree: place.worktree, cmd: cmdArgv, at: Date.now() } satisfies ShadowRecord));
   const child = spawn(
     process.execPath,
-    [cliFile, "shadow", "--worker", "--worktree", place.worktree, "--cwd", targetDir, "--token", token, "--debounce", String(debounceMs), "--", ...cmdArgv],
+    [cliFile, "shadow", "--worker", "--worktree", place.worktree, "--cwd", runCwd, "--token", token, "--debounce", String(debounceMs), "--", ...cmdArgv],
     {
-      cwd: targetDir,
+      cwd: runCwd,
       detached: true,
       stdio: "ignore",
       env: { ...process.env, PROCTOR_HOME: home },

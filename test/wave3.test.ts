@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { decomposeExportHashes } from "../src/export-hash.ts";
+import { parseHookPayload } from "../src/shadow.ts";
 
 const CLI = path.resolve(import.meta.dir, "..", "src", "cli.ts");
 const REAL_BUN = process.execPath;
@@ -184,3 +185,31 @@ test("shadowed", () => { appendFileSync(${JSON.stringify(callsLog)}, "ran:" + V 
   expect(fg.stderr).toContain("[proctor-cas] hit");
   expect(readFileSync(callsLog, "utf8").trim()).toBe("");
 }, 30_000);
+
+test("proctor shadow --hook parses Claude, Codex, Antigravity, and Gemini CLI payloads, skips docs, and emits {}", () => {
+  const srcFile = path.join(repo, "src/v.ts");
+  writeFileSync(srcFile, "export const V = 1;\n");
+  expect(parseHookPayload(JSON.stringify({ cwd: repo, tool_input: { file_path: srcFile } }))).toEqual({
+    dir: path.join(repo, "src"),
+    filePath: srcFile,
+  });
+  expect(parseHookPayload(JSON.stringify({ workspacePaths: [repo], toolCall: { args: { Path: srcFile } } }))).toEqual({
+    dir: path.join(repo, "src"),
+    filePath: srcFile,
+  });
+  expect(parseHookPayload(JSON.stringify({ cwd: repo, tool_input: { path: "src/v.ts" } }))).toEqual({
+    dir: path.join(repo, "src"),
+    filePath: srcFile,
+  });
+
+  // Non-code edit (.md) returns {} immediately without failing.
+  const mdPayload = JSON.stringify({ cwd: repo, tool_input: { file_path: path.join(repo, "README.md") } });
+  const r = spawnSync(REAL_BUN, [CLI, "shadow", "--hook", "--debounce", "0"], {
+    cwd: repo,
+    input: mdPayload,
+    encoding: "utf8",
+    env: cleanEnv(),
+  });
+  expect(r.status).toBe(0);
+  expect(r.stdout.trim()).toBe("{}");
+});
