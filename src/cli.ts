@@ -14,9 +14,10 @@ import path from "node:path";
 import * as v from "valibot";
 
 import type { ExpandedBunTest, WorkspaceTestTarget } from "./bun-test.ts";
-import { bunTestOfScript, discoverTestFiles, expandBunTestCommand, expandBunWorkspaceTestCommand } from "./bun-test.ts";
-import { casEligible, clearVerdicts, computeCasKey, tierOf, type VerdictKey, verdictsDir, verdictStats } from "./cas.ts";
+import { casEligible, casKeyFromSnapshot, clearVerdicts, computeCasKey, tierOf, type VerdictKey, verdictsDir, verdictStats } from "./cas.ts";
+import type { CompoundPlan } from "./compound.ts";
 import { type CasMode, configOf, GateTier, Lane, type Role } from "./config.ts";
+import { runtimeVersionOf, worktreeSnapshot } from "./hash.ts";
 import { type Invocation, invocationOf } from "./invocation.ts";
 import type { Tee } from "./job.ts";
 import {
@@ -38,38 +39,10 @@ import {
   spawnJob,
   startTee,
 } from "./job.ts";
+import { acquire, type Lease, stillHeld, waitForDirChange } from "./lease.js";
 import { bunParallelFor, pgliteSnapEnabled, sampleMemoryPressure } from "./pressure.ts";
-import {
-  appendPlaywrightArgs,
-  applyE2eFailFast,
-  changedFilesInWorktree,
-  expandPlaywrightCommand,
-  hybridEnabled,
-  loadE2eManifest,
-  planHybridShards,
-  runHybridPlaywright,
-  selectE2eSpecs,
-} from "./playwright.ts";
-import type { FileVerdict, JunitFileResult } from "./rts.ts";
-import {
-  computeBaseContextHash,
-  computeTraceVerdictKey,
-  dropFileVerdict,
-  FileHasher,
-  loadFileTimings,
-  makeWholeTreeKeyFactory,
-  parseJunitReport,
-  FileTrace,
-  readFileTrace,
-  readFileVerdict,
-  fileClaimFile,
-  rtsEnabled,
-  rtsStats,
-  saveFileTimings,
-  traceStableAcrossRun,
-  writeFileTrace,
-  writeFileVerdict,
-} from "./rts.ts";
+import type { RemoteReason } from "./remote.ts";
+import type { FileHasher, FileVerdict, JunitFileResult } from "./rts.ts";
 import type { GitPlace } from "./runs.ts";
 import {
   commandFor,
@@ -77,122 +50,49 @@ import {
   injectBunParallel,
   laneOf,
   lastFailOf,
-  runRows,
   repoConfigOf,
   roleOf,
+  runRows,
   slotCountFor,
   slotPolicyForLane,
   typicalMsOf,
 } from "./runs.ts";
-import type { RemoteReason } from "./remote.ts";
-import { acquire, type Lease, stillHeld } from "./lease.js";
-import { NOT_STARTED, remoteArgvOf, remoteIsIdle, remoteReasonOf, remoteRuntime, runRemote } from "./remote.ts";
 import { countHeldSlots, hasQueuedWaiters } from "./slots.js";
 import { readJson } from "./store.ts";
-import { sweepOrphanPostgres } from "./sweeper.ts";
-import { listWarm, reapWarm, stopWarm, useWarm } from "./warm.ts";
 import type { ExpandedVitest, VitestSelection, VitestWorkspaceContext, WorkspaceVitestTarget } from "./vitest.ts";
-import {
-  buildVitestArgv,
-  computeVitestPackageKey,
-  computeVitestSelection,
-  createVitestWorkspaceContext,
-  expandVitestCommand,
-  expandVitestWorkspaceCommand,
-  saveVitestState,
-  vitestCacheDir,
-  vitestSnapshotStable,
-  vitestVersionOf,
-} from "./vitest.ts";
 
 const preloadFile = path.join(path.dirname(cliFile), `preload${path.extname(cliFile)}`);
 
-/** One `proctor run` as every strategy sees it. */
 type Job = {
-  queued: Date;
-  cmd: string;
-  inv: Invocation;
-  cwd: string;
-  place: GitPlace | undefined;
-  role: Role;
-  lane: Lane;
-  explicitLane: boolean;
-  tier: GateTier;
-  casMode: CasMode;
-  casDir: string;
-  eligible: boolean;
-  /** Optional Phase 2 command run in the same slot when Phase 1 (e.g., fail-first probe) exits 0. */
-  followUpArgv?: string[];
+  queued: Date; cmd: string; inv: Invocation; cwd: string; place: GitPlace | undefined;
+  role: Role; lane: Lane; explicitLane: boolean; tier: GateTier;
+  casMode: CasMode; casDir: string; eligible: boolean; followUpArgv?: string[];
 };
 type WorktreeJob = Job & { place: GitPlace };
 
-/** The fields a job's runs.jsonl line opens with. */
 const headOf = (job: Job) => runHead({ ...job, argv: job.inv.argv });
-
 type Slot = Awaited<ReturnType<typeof enterSlot>>;
-/** The machine as a job found it when its slot opened. */
 type Before = ReturnType<Slot["before"]>;
 
 type RtsCounts = { total: number; hit: number; ran: number; joined: number; verified: number; mismatches: number; failed?: string[] };
-/** What `runRts` hands a workspace run, with `exitOnDone: false`. */
-type RtsReplaySummary = {
-  outcome: "replayed";
-  cas: string;
-  rts: RtsCounts;
-  savedMs: number;
-  waitMs: number;
-  ms: number;
-  exit: number;
-  signal: null;
-};
+type RtsReplaySummary = { outcome: "replayed"; cas: string; rts: RtsCounts; savedMs: number; waitMs: number; ms: number; exit: number; signal: null };
 type RtsRunSummary = {
-  outcome: "ran";
-  cas: string;
-  casVerify: "match" | "mismatch" | undefined;
-  logPath: string | undefined;
-  rts: RtsCounts;
-  savedMs: number;
-  arm: Slot["arm"];
-  clamped: boolean;
-  goThreads: number | undefined;
-  goMemLimit: string | undefined;
-  bunParallel: number | undefined;
-  slotCount: number | undefined;
-  waitMs: number;
-  ms: number;
-  exit: number | null;
-  signal: NodeJS.Signals | null;
-  firstBefore: Before | undefined;
+  outcome: "ran"; cas: string; casVerify: "match" | "mismatch" | undefined; logPath: string | undefined;
+  rts: RtsCounts; savedMs: number; arm: Slot["arm"]; clamped: boolean;
+  goThreads: number | undefined; goMemLimit: string | undefined; bunParallel: number | undefined;
+  slotCount: number | undefined; waitMs: number; ms: number; exit: number | null; signal: NodeJS.Signals | null; firstBefore: Before | undefined;
 };
-/** `no-files`: no test file matched, so the run falls through to another strategy. */
 type RtsResult = { outcome: "no-files" } | RtsReplaySummary | RtsRunSummary;
 
-/** What `runVitest` hands a workspace run, with `exitOnDone: false`. */
 type VitestReplaySummary = {
-  outcome: "replayed";
-  cas: string;
-  savedMs: number;
-  waitMs: number;
-  ms: number;
-  exit: number;
-  signal: NodeJS.Signals | null;
+  outcome: "replayed"; cas: string; savedMs: number; waitMs: number; ms: number; exit: number; signal: NodeJS.Signals | null;
   vitest: { mode: "cas-hit"; reason: string; changedFiles: number };
 };
 type VitestRunSummary = {
-  outcome: "ran";
-  cas: string;
-  vitest: { mode: VitestSelection["mode"]; reason: string; changedFiles: number; maxWorkers?: number; fsCache?: boolean };
-  savedMs: number;
-  arm: Slot["arm"];
-  clamped: boolean;
-  slotCount: number | undefined;
-  waitMs: number;
-  ms: number;
-  exit: number | null;
-  signal: NodeJS.Signals | null;
-  before: Before;
+  outcome: "ran"; cas: string; vitest: { mode: VitestSelection["mode"]; reason: string; changedFiles: number; maxWorkers?: number; fsCache?: boolean };
+  savedMs: number; arm: Slot["arm"]; clamped: boolean; slotCount: number | undefined;
+  waitMs: number; ms: number; exit: number | null; signal: NodeJS.Signals | null; before: Before;
 };
-/** `passthrough`: a workspace package that runs something other than Vitest. */
 type VitestResult = VitestReplaySummary | VitestRunSummary | { outcome: "passthrough"; exit: number | null; signal: NodeJS.Signals | null };
 
 /**
@@ -231,25 +131,15 @@ function estimateCommandPriorityMs({ argv, tool, sub, e2e }: Invocation, lane: L
 }
 
 function parseRunArgs(raw: string[]) {
-  let lane: Lane | undefined;
-  let tier: GateTier | undefined;
-  let noCas = false;
-  let remote = false;
-  let hybrid = false;
-  let i = 0;
+  let lane: Lane | undefined, tier: GateTier | undefined, noCas = false, remote = false, hybrid = false, i = 0;
   for (; i < raw.length; i++) {
-    const a = raw[i];
-    const next = raw[i + 1];
-    if (a === "--") {
-      i++;
-      break;
-    }
+    const a = raw[i], next = raw[i + 1];
+    if (a === "--") { i++; break; }
     if (a === "--lane" && v.is(Lane, next)) (lane = next), i++;
     else if (a === "--tier" && v.is(GateTier, next)) (tier = next), i++;
     else if (a === "--no-cas") noCas = true;
     else if (a === "--remote") remote = true;
     else if (a === "--hybrid") hybrid = true;
-    // An unknown option (`--help`, `--lane bogus`) is not a command: only after `--` may a command start with "-".
     else if (a?.startsWith("-")) return { lane, tier, noCas, remote, hybrid, argv: [] };
     else break;
   }
@@ -271,90 +161,44 @@ async function run(raw: string[]) {
   const tier = opts.tier ?? tierOf(inv);
   const explicitGate = opts.tier === "gate" || configOf().PROCTOR_TIER === "gate";
 
-  // Playwright E2E intelligence: inner-loop E2E-RTS, fail-first + --max-failures, and hybrid local+remote sharding.
-  const expandedPw = place?.worktree ? expandPlaywrightCommand({ inv, cwd }) : undefined;
-  let e2eRtsSelectedSpecs: string[] | undefined;
-  let followUpArgv: string[] | undefined;
-  // The whole command with proctor's flags, before fail-first splits it into two phases. Only a
-  // local run has a second phase, so a hybrid or remote run gets this one.
-  let unsplit = inv;
-  if (expandedPw && place?.worktree) {
+  const runPlaywrightPre = async () => {
+    if (!place?.worktree || !inv.e2e) return { pwMod: undefined, expandedPw: undefined, followUpArgv: undefined, unsplit: inv };
+    const pwMod = await import("./playwright.ts");
+    const expandedPw = pwMod.expandPlaywrightCommand({ inv, cwd });
+    if (!expandedPw) return { pwMod, expandedPw: undefined, followUpArgv: undefined, unsplit: inv };
     const cfg = configOf();
-    if (
-      !explicitGate &&
-      cfg.PROCTOR_RTS &&
-      cfg.PROCTOR_E2E_RTS &&
-      expandedPw.explicitSpecs.length === 0 &&
-      !expandedPw.hasGrep &&
-      !expandedPw.hasShard &&
-      !expandedPw.isInteractiveOrList
-    ) {
-      const manifest = loadE2eManifest(home, place.worktree, place.repo);
+    let selectedSpecs: string[] | undefined;
+    if (!explicitGate && cfg.PROCTOR_RTS && cfg.PROCTOR_E2E_RTS && !expandedPw.explicitSpecs.length && !expandedPw.hasGrep && !expandedPw.hasShard && !expandedPw.isInteractiveOrList) {
+      const manifest = pwMod.loadE2eManifest(home, place.worktree, place.repo);
       if (manifest) {
-        const decision = selectE2eSpecs({
-          changed: changedFilesInWorktree(place.worktree),
-          manifest,
-          explicitGate,
-        });
+        const decision = pwMod.selectE2eSpecs({ changed: pwMod.changedFilesInWorktree(place.worktree), manifest, explicitGate });
         if (decision.kind === "skip") {
           if (!quiet()) process.stderr.write(`[proctor-e2e] skipped (${decision.reason})\n`);
-          appendLog({
-            v: 1,
-            at: new Date().toISOString(),
-            cmd,
-            argv: inv.argv,
-            cwd,
-            worktree: place.worktree,
-            repo: place.repo,
-            role: roleOf(place),
-            lane: opts.lane ?? "heavy",
-            tier,
-            cas: "skip",
-            e2eRts: "skip",
-            waitMs: 0,
-            ms: 0,
-            exit: 0,
-            signal: null,
-          });
+          appendLog({ v: 1, at: new Date().toISOString(), cmd, argv: inv.argv, cwd, worktree: place.worktree, repo: place.repo, role: roleOf(place), lane: opts.lane ?? "heavy", tier, cas: "skip", e2eRts: "skip", waitMs: 0, ms: 0, exit: 0, signal: null });
           process.exit(0);
         }
         if (decision.kind === "subset") {
-          e2eRtsSelectedSpecs = decision.specs;
-          if (!quiet()) {
-            process.stderr.write(
-              `[proctor-e2e] rts selected ${decision.specs.length}/${decision.totalSpecs} specs (${decision.skipped} skipped)\n`,
-            );
-          }
+          selectedSpecs = decision.specs;
+          if (!quiet()) process.stderr.write(`[proctor-e2e] rts selected ${decision.specs.length}/${decision.totalSpecs} specs (${decision.skipped} skipped)\n`);
         }
       }
     }
-
-    const failFast = applyE2eFailFast({
-      expanded: expandedPw,
-      explicitGate,
-      logFile,
-      worktree: place.worktree,
-    });
+    const failFast = pwMod.applyE2eFailFast({ expanded: expandedPw, explicitGate, logFile, worktree: place.worktree });
     const base = inv;
-    unsplit = invocationOf(appendPlaywrightArgs(base, [...failFast.extraArgs, ...(e2eRtsSelectedSpecs ?? [])]));
-    if (e2eRtsSelectedSpecs) {
-      inv = unsplit;
-    } else if (failFast.prioritized.length > 0 && failFast.remainingSpecs.length > 0) {
-      // Playwright sorts positional file filters alphabetically, so run previously failing specs
-      // in Phase 1 and the remaining specs in Phase 2 (zero coverage dropped when Phase 1 passes).
-      inv = invocationOf(appendPlaywrightArgs(base, [...failFast.extraArgs, ...failFast.prioritized]));
-      followUpArgv = appendPlaywrightArgs(base, [...failFast.extraArgs, ...failFast.remainingSpecs]);
-    } else if (failFast.extraArgs.length > 0) {
-      inv = invocationOf(appendPlaywrightArgs(base, failFast.extraArgs));
-    }
-    if (!quiet() && (failFast.injectedMaxFailures || failFast.prioritized.length > 0)) {
-      const parts = [
-        ...(failFast.injectedMaxFailures ? [`--max-failures=${failFast.injectedMaxFailures}`] : []),
-        ...(failFast.prioritized.length > 0 ? [`fail-first=${failFast.prioritized.join(",")}`] : []),
-      ];
+    const unsplit = invocationOf(pwMod.appendPlaywrightArgs(base, [...failFast.extraArgs, ...(selectedSpecs ?? [])]));
+    let followUpArgv: string[] | undefined;
+    if (selectedSpecs) inv = unsplit;
+    else if (failFast.prioritized.length && failFast.remainingSpecs.length) {
+      inv = invocationOf(pwMod.appendPlaywrightArgs(base, [...failFast.extraArgs, ...failFast.prioritized]));
+      followUpArgv = pwMod.appendPlaywrightArgs(base, [...failFast.extraArgs, ...failFast.remainingSpecs]);
+    } else if (failFast.extraArgs.length) inv = invocationOf(pwMod.appendPlaywrightArgs(base, failFast.extraArgs));
+    if (!quiet() && (failFast.injectedMaxFailures || failFast.prioritized.length)) {
+      const parts = [...(failFast.injectedMaxFailures ? [`--max-failures=${failFast.injectedMaxFailures}`] : []), ...(failFast.prioritized.length ? [`fail-first=${failFast.prioritized.join(",")}`] : [])];
       process.stderr.write(`[proctor-e2e] ${parts.join(", ")}\n`);
     }
-  }
+    return { pwMod, expandedPw, followUpArgv, unsplit };
+  };
+  const { pwMod, expandedPw, followUpArgv, unsplit } = await runPlaywrightPre();
 
   const job: Job = {
     queued: new Date(),
@@ -367,7 +211,7 @@ async function run(raw: string[]) {
       opts.lane ??
       laneOf(inv, process.env, {
         lanes: repoConfig.lanes,
-        typicalMs: place ? typicalMsOf(logFile, { repo: place.repo, cmd }) : undefined,
+        typicalMs: place ? () => typicalMsOf(logFile, { repo: place.repo, cmd }) : undefined,
       }),
     explicitLane: Boolean(opts.lane ?? configOf().PROCTOR_LANE),
     tier,
@@ -381,10 +225,11 @@ async function run(raw: string[]) {
   if (
     place?.worktree &&
     !opts.remote &&
+    pwMod &&
     expandedPw &&
     !expandedPw.hasShard &&
     !expandedPw.isInteractiveOrList &&
-    hybridEnabled({ asked: opts.hybrid, repo: place.repo })
+    pwMod.hybridEnabled({ asked: opts.hybrid, repo: place.repo })
   ) {
     await runOnHybrid({ ...job, inv: unsplit, place });
   }
@@ -397,7 +242,8 @@ async function run(raw: string[]) {
     process.exit(2);
   }
 
-  if (place?.worktree) {
+  if (place?.worktree && (configOf().PROCTOR_REMOTE || opts.remote)) {
+    const { remoteIsIdle, remoteReasonOf } = await import("./remote.ts");
     // Remote lane: a job asked for with --remote, an e2e run of a listed repo, or a heavy job that
     // would wait here (or that an idle host can take), runs on
     // PROCTOR_REMOTE instead, before any local warm service, RTS, CAS or slot is taken for it.
@@ -427,14 +273,25 @@ async function run(raw: string[]) {
   }
   if (!place?.worktree) return runWhole(job);
 
-  const warm = useWarm({ home, cliFile, repo: place.repo, worktree: place.worktree, config: repoConfig.warm });
-  Object.assign(process.env, warm.env);
-  process.on("exit", warm.release);
+  if (repoConfig.warm && configOf().PROCTOR_WARM) {
+    const { useWarm } = await import("./warm.ts");
+    const warm = useWarm({ home, cliFile, repo: place.repo, worktree: place.worktree, config: repoConfig.warm });
+    Object.assign(process.env, warm.env);
+    process.on("exit", warm.release);
+  }
 
   const wt: WorktreeJob = { ...job, place };
-  if (rtsEnabled()) {
+  const cfg = configOf();
+  // Parallel + per-step cached compound `&&` checks (e.g. `bun run check` -> `oxlint && oxfmt --check && tsrs --noEmit`).
+  if (cfg.PROCTOR_COMPOUND && inv.exe === "bun" && inv.sub === "run" && inv.argv.length === 3) {
+    const { expandCompoundCheck } = await import("./compound.ts");
+    const compoundPlan = expandCompoundCheck({ inv, cwd });
+    if (compoundPlan) return runCompound(wt, compoundPlan);
+  }
+  if (cfg.PROCTOR_RTS && cfg.PROCTOR_CAS !== "off") {
     // Ekstazi per-file RTS for `bun test` and simple `bun run test*` scripts.
-    if (job.eligible) {
+    if (job.eligible && inv.exe === "bun" && (inv.sub === "test" || inv.script !== undefined)) {
+      const { expandBunTestCommand, expandBunWorkspaceTestCommand } = await import("./bun-test.ts");
       const expanded = expandBunTestCommand({ inv, cwd });
       if (expanded) {
         if ((await runRts(wt, expanded)).outcome !== "no-files") return;
@@ -445,10 +302,13 @@ async function run(raw: string[]) {
     }
     // Vitest: native `related` selection, a per-worktree module cache and `--maxWorkers`,
     // with the pass cache and queueing on top.
-    const expandedVitest = expandVitestCommand({ inv, cwd });
-    if (expandedVitest) return void (await runVitest(wt, expandedVitest));
-    const vitestTargets = expandVitestWorkspaceCommand({ inv, cwd });
-    if (vitestTargets) return runWorkspaceVitest(wt, vitestTargets);
+    if (inv.launches?.exe === "vitest" || inv.script !== undefined || inv.sub === "test") {
+      const { expandVitestCommand, expandVitestWorkspaceCommand } = await import("./vitest.ts");
+      const expandedVitest = expandVitestCommand({ inv, cwd });
+      if (expandedVitest) return void (await runVitest(wt, expandedVitest));
+      const vitestTargets = expandVitestWorkspaceCommand({ inv, cwd });
+      if (vitestTargets) return runWorkspaceVitest(wt, vitestTargets);
+    }
   }
   return runWhole(job);
 }
@@ -468,20 +328,33 @@ const WHY_REMOTE: Record<RemoteReason, string> = {
  * never started, in which case it returns so the job runs here.
  */
 async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
+  const [{ NOT_STARTED, remoteArgvOf, remoteRuntime, runRemote }, { bunTestOfScript }] = await Promise.all([
+    import("./remote.ts"),
+    import("./bun-test.ts"),
+  ]);
   const { place, casMode, casDir, tier } = job;
   const config = configOf();
   // remoteReasonOf sent the job here only with PROCTOR_REMOTE set.
   const program = config.PROCTOR_REMOTE!;
   const argv = injectBunParallel(invocationOf(remoteArgvOf(bunTestOfScript(job.inv, job.cwd))), config.PROCTOR_REMOTE_CORES);
   const head = { ...runHead({ ...job, argv }), remote: reason };
-  // A remote pass is keyed on the machine and runtime the program reports, asked again on
-  // every run, so it replays only for a remote run that reports the same, and never here.
-  const remote = job.eligible ? await remoteRuntime({ program, worktree: place.worktree, bin: argv[0] ?? "" }) : undefined;
+  // Overlap the remote `--runtime` round trip with local working-tree hashing so network RTT hides behind git/stat.
+  const [remote, preSnap] = job.eligible
+    ? await Promise.all([
+        remoteRuntime({ program, worktree: place.worktree, bin: argv[0] ?? "" }),
+        worktreeSnapshot(place.worktree, process.env, place).catch(() => undefined),
+      ])
+    : [undefined, undefined];
   if (job.eligible && !remote && !quiet()) {
     process.stderr.write(`[proctor-cas] ${path.basename(program)} --runtime gave no answer, so this run is not cached\n`);
   }
   const rekey = () => computeCasKey({ inv: job.inv, cwd: job.cwd, place, tier, remote });
-  const casKey = remote ? await rekey() : undefined;
+  const casKey =
+    remote && preSnap
+      ? casKeyFromSnapshot({ inv: job.inv, cwd: job.cwd, place, tier, runtime: `remote ${remote}`, snapshot: preSnap })
+      : remote
+        ? await rekey()
+        : undefined;
   const claim = casKey ? await replayOrClaim({ casKey, casMode, casDir }) : undefined;
   if (claim?.replay) exitReplayed({ ...head, cas: claim.replay.joined ? "joined" : "hit", casKey }, claim.replay);
 
@@ -527,6 +400,7 @@ async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
  * Splits a Playwright e2e job across local slots and PROCTOR_REMOTE concurrently.
  */
 async function runOnHybrid(job: WorktreeJob): Promise<never> {
+  const { planHybridShards, runHybridPlaywright } = await import("./playwright.ts");
   const config = configOf();
   const program = config.PROCTOR_REMOTE!;
   const plan = planHybridShards({
@@ -654,9 +528,83 @@ async function runWhole(job: Job) {
     exit: code,
     signal,
     ...usage,
-    ...runTail(lane, before),
+    ...(await runTail(lane, before)),
   });
   process.exit(exitCodeOf(code, signal));
+}
+
+/**
+ * Executes a decomposed compound `&&` check script (`oxlint && oxfmt --check && tsrs --noEmit`)
+ * with whole-command CAS, per-step CAS, and concurrent execution of pure read-only stages.
+ */
+async function runCompound(job: WorktreeJob, plan: CompoundPlan) {
+  const { executeCompoundPlan } = await import("./compound.ts");
+  const { inv, cwd, place, role, lane, tier, casMode, casDir } = job;
+  const worktree = realpathSync(place.worktree);
+  const [preSnap, runtime] = job.eligible
+    ? await Promise.all([
+        worktreeSnapshot(worktree, process.env, place).catch(() => undefined),
+        runtimeVersionOf(inv.argv[0] ?? "", { exe: inv.exe }),
+      ])
+    : [undefined, undefined];
+  const casKey =
+    preSnap && runtime !== undefined ? casKeyFromSnapshot({ inv, cwd, place, tier, runtime, snapshot: preSnap }) : undefined;
+  const claim = casKey ? await replayOrClaim({ casKey, casMode, casDir }) : undefined;
+  if (claim?.replay) exitReplayed({ ...headOf(job), cas: claim.replay.joined ? "joined" : "hit", casKey }, claim.replay);
+
+  const slot = await enterSlot({ lane, priority: estimateCommandPriorityMs(inv, lane), e2e: false, role, tier, cmd: job.cmd });
+  const { goThreads, goMemLimit } = slot;
+  const before = slot.before();
+  const spawnEnv = { ...process.env, ...jobEnv({ lane, tier, goThreads, goMemLimit }) };
+  const result = await executeCompoundPlan({
+    plan,
+    cwd,
+    place,
+    role,
+    arm: slot.arm,
+    tier,
+    casMode,
+    casDir,
+    verifying: claim?.verifying ?? false,
+    baseEnv: spawnEnv,
+    initialSnapshot: preSnap,
+  });
+  slot.release();
+  const ms = Date.now() - slot.started.getTime();
+  const rekey = async () => {
+    if (result.postSnapshot && runtime !== undefined) {
+      return casKeyFromSnapshot({ inv, cwd, place, tier, runtime, snapshot: result.postSnapshot });
+    }
+    return computeCasKey({ inv, cwd, place, tier });
+  };
+  const cas = await settleVerdict({
+    casKey,
+    casMode,
+    casDir,
+    verifying: claim?.verifying ?? false,
+    code: result.code,
+    output: { stdout: result.stdout, stderr: result.stderr, overflowed: false },
+    rekey,
+    verdict: { cmd: job.cmd, repo: place.repo, tier, ms },
+  });
+  claim?.release();
+  appendLog({
+    ...headOf(job),
+    ...cas,
+    ...(casKey && { casKey }),
+    compound: { steps: plan.totalSteps, hit: result.hitSteps, ran: result.ranSteps },
+    arm: slot.arm,
+    clamped: false,
+    goThreads,
+    goMemLimit,
+    slotCount: slot.slotCount,
+    waitMs: slot.started.getTime() - job.queued.getTime(),
+    ms,
+    exit: result.code,
+    signal: result.signal,
+    ...(await runTail(lane, before)),
+  });
+  process.exit(exitCodeOf(result.code, result.signal));
 }
 
 /**
@@ -682,6 +630,26 @@ async function runRts(
   expanded: ExpandedBunTest,
   { preHasher: sharedHasher, exitOnDone = true }: { preHasher?: FileHasher; exitOnDone?: boolean } = {},
 ): Promise<RtsResult> {
+  const [
+    { discoverTestFiles },
+    {
+      computeBaseContextHash,
+      computeTraceVerdictKey,
+      dropFileVerdict,
+      FileHasher: FileHasherCtor,
+      FileTrace,
+      fileClaimFile,
+      loadFileTimings,
+      makeWholeTreeKeyFactory,
+      parseJunitReport,
+      readFileTrace,
+      readFileVerdict,
+      saveFileTimings,
+      traceStableAcrossRun,
+      writeFileTrace,
+      writeFileVerdict,
+    },
+  ] = await Promise.all([import("./bun-test.ts"), import("./rts.ts")]);
   const { inv, place, role, lane, explicitLane, tier, cmd, casMode, casDir } = job;
   const worktree = realpathSync(place.worktree);
   const realCwd = realpathSync(job.cwd);
@@ -696,7 +664,7 @@ async function runRts(
   const replaying = casMode === "on" || casMode === "force";
   const repoId = place.repo || path.basename(worktree);
   const effectiveEnv = { ...process.env, ...expanded.scriptEnv };
-  const preHasher = sharedHasher ?? new FileHasher(worktree);
+  const preHasher = sharedHasher ?? new FileHasherCtor(worktree);
   const baseContextHash = await computeBaseContextHash({
     worktree,
     cwd: realCwd,
@@ -778,7 +746,10 @@ async function runRts(
     exitReplayed({ ...headOf(job), cas: summary.cas, rts: summary.rts }, summary);
   };
 
-  if (misses.length === 0 && verifySet.size === 0) return finishReplay(0, 0);
+  if (misses.length === 0 && verifySet.size === 0) {
+    preHasher.save();
+    return finishReplay(0, 0);
+  }
 
   // Slowest first (LPT), so stragglers start first.
   misses.sort((a, b) => (timings[b.file] ?? 2_000) - (timings[a.file] ?? 2_000));
@@ -880,7 +851,7 @@ async function runRts(
     if (code !== 0 && finalExit === 0) finalExit = code;
 
     const junitMap = existsSync(junitPath) ? parseJunitReport(readFileSync(junitPath, "utf8")) : new Map<string, JunitFileResult>();
-    const postHasher = new FileHasher(worktree);
+    const postHasher = new FileHasherCtor(worktree);
     const postWholeTreeKeyFor = makeWholeTreeKeyFactory({ inv, cwd: realCwd, place, tier, env: effectiveEnv });
     const timingUpdates: Record<string, number> = {};
 
@@ -935,6 +906,7 @@ async function runRts(
       }
     }
 
+    postHasher.save();
     saveFileTimings(home, repoId, timingUpdates);
     rmSync(scratchDir, { recursive: true, force: true });
     // Released after the verdicts are written, so waiting peers read hits at once.
@@ -996,7 +968,7 @@ async function runRts(
 
     // Nothing to run here now: wait outside admission for live leaders to finish their files.
     const stillWaiting: typeof waiting = [];
-    const freshHasher = new FileHasher(worktree);
+    const freshHasher = new FileHasherCtor(worktree);
     for (const w of waiting) {
       const fresh = await hitOf(w.file, freshHasher);
       if (fresh) {
@@ -1009,9 +981,11 @@ async function runRts(
         stillWaiting.push(w);
       }
     }
+    freshHasher.save();
     waiting = stillWaiting;
-    if (pendingMisses.length === 0 && waiting.length > 0) await new Promise((resolve) => setTimeout(resolve, 150));
+    if (pendingMisses.length === 0 && waiting.length > 0) await waitForDirChange(path.join(casDir, "rts-claims"), 150);
   }
+  preHasher.save();
 
   const logPath = tee?.end() && tee.logPath;
   process.off("exit", onProcessExit);
@@ -1074,7 +1048,7 @@ async function runRts(
     ...fields,
     ...(casVerify && { casVerify }),
     ...(logPath && { logPath }),
-    ...runTail(admitted, firstBefore),
+    ...(await runTail(admitted, firstBefore)),
   });
   process.exit(exitCodeOf(finalExit, finalSignal));
 }
@@ -1091,7 +1065,8 @@ const workspaceCasOf = ({ ran, hit, joined }: { ran: number; hit: number; joined
  * Returns false when no package had test files.
  */
 async function runWorkspaceRts(job: WorktreeJob, targets: WorkspaceTestTarget[]) {
-  const preHasher = new FileHasher(realpathSync(job.place.worktree));
+  const { FileHasher: FileHasherCtor } = await import("./rts.ts");
+  const preHasher = new FileHasherCtor(realpathSync(job.place.worktree));
   const rts = { total: 0, hit: 0, ran: 0, joined: 0, verified: 0, mismatches: 0 };
   const sum = { savedMs: 0, waitMs: 0, ms: 0 };
   let exit: number | null = 0;
@@ -1140,7 +1115,7 @@ async function runWorkspaceRts(job: WorktreeJob, targets: WorkspaceTestTarget[])
     ms: sum.ms,
     exit,
     signal,
-    ...runTail(job.lane, firstBefore),
+    ...(await runTail(job.lane, firstBefore)),
   });
   process.exit(exitCodeOf(exit, signal));
 }
@@ -1156,6 +1131,15 @@ async function runVitest(
   expanded: ExpandedVitest,
   { workspaceCtx, exitOnDone = true }: { workspaceCtx?: VitestWorkspaceContext; exitOnDone?: boolean } = {},
 ): Promise<VitestResult> {
+  const {
+    buildVitestArgv,
+    computeVitestPackageKey,
+    computeVitestSelection,
+    saveVitestState,
+    vitestCacheDir,
+    vitestSnapshotStable,
+    vitestVersionOf,
+  } = await import("./vitest.ts");
   const { inv, place, role, lane, explicitLane, tier, cmd, casMode } = job;
   const worktree = realpathSync(place.worktree);
   const realCwd = realpathSync(job.cwd);
@@ -1279,7 +1263,7 @@ async function runVitest(
     ms,
     exit: code,
     signal,
-    ...runTail(lane, before),
+    ...(await runTail(lane, before)),
   });
   process.exit(exitCodeOf(code, signal));
 }
@@ -1290,6 +1274,7 @@ async function runVitest(
  * slots), and any other package's test script as it is.
  */
 async function runWorkspaceVitest(job: WorktreeJob, targets: WorkspaceVitestTarget[]) {
+  const { createVitestWorkspaceContext } = await import("./vitest.ts");
   const { inv, cwd, place, lane, tier, casMode, casDir } = job;
   const rekey = () => computeCasKey({ inv, cwd, place, tier });
   const casKey = job.eligible ? await rekey() : undefined;
@@ -1369,7 +1354,7 @@ async function runWorkspaceVitest(job: WorktreeJob, targets: WorkspaceVitestTarg
     ms,
     exit,
     signal,
-    ...runTail(lane, firstBefore),
+    ...(await runTail(lane, firstBefore)),
   });
   process.exit(exitCodeOf(exit, signal));
 }
@@ -1383,31 +1368,23 @@ function report(argv: string[]) {
   const sinceAt = argv.indexOf("--since");
   const since = sinceAt >= 0 ? new Date(argv[sinceAt + 1] ?? "") : new Date(0);
   let rows = runRows(logFile);
-  if (!rows) {
-    console.log(`No runs logged yet in ${logFile}.`);
-    return;
-  }
+  if (!rows) return console.log(`No runs logged yet in ${logFile}.`);
   rows = rows.filter((row) => new Date(row.at ?? "") >= since);
   const verified = rows.filter((r) => r.casVerify);
   const mismatches = verified.filter((r) => r.casVerify === "mismatch");
   rows = rows.filter((row) => row.exit === 0);
 
-  // A joined run waited for an identical run and replayed its pass, so it counts as a hit.
   const casHits = rows.filter((r) => r.cas === "hit" || r.cas === "joined");
   const casPartial = rows.filter((r) => r.cas === "partial");
   const casJoined = casHits.filter((r) => r.cas === "joined").length;
   const casMisses = rows.filter((r) => r.cas === "miss" || r.cas === "shadow" || r.cas === "shadow-stored" || r.cas === "changed");
   const casChanged = casMisses.filter((r) => r.cas === "changed").length;
   const savedSec = rows.reduce((sum, r) => sum + (r.savedMs ?? 0), 0) / 1000;
-  if (casHits.length + casPartial.length + casMisses.length > 0) {
-    const denom = casHits.length + casPartial.length + casMisses.length;
+  const denom = casHits.length + casPartial.length + casMisses.length;
+  if (denom > 0) {
     const rate = (((casHits.length + casPartial.length) / denom) * 100).toFixed(1);
-    console.log(
-      `CAS cache: ${casHits.length} hits / ${casPartial.length} partial / ${casMisses.length} misses (${rate}% hit+partial, ${savedSec.toFixed(1)}s saved)`,
-    );
-    if (casJoined + casChanged > 0) {
-      console.log(`  ${casJoined} hits joined an identical run in flight; ${casChanged} passes not stored because files changed during the run`);
-    }
+    console.log(`CAS cache: ${casHits.length} hits / ${casPartial.length} partial / ${casMisses.length} misses (${rate}% hit+partial, ${savedSec.toFixed(1)}s saved)`);
+    if (casJoined + casChanged > 0) console.log(`  ${casJoined} hits joined an identical run in flight; ${casChanged} passes not stored because files changed during the run`);
   }
   if (verified.length > 0) {
     console.log(`CAS verify: ${verified.length} sampled hits rerun, ${mismatches.length} failed where the cache said pass`);
@@ -1418,114 +1395,81 @@ function report(argv: string[]) {
   const groups = new Map<string, Record<string, number[]>>();
   for (const row of rows) {
     if (row.role === "fg" && row.activeBg === 0 && !row.lane) continue;
-    const lane = row.lane ?? "legacy";
-    const key = `${row.repo ?? "-"}  ${lane}  ${row.role}  ${row.cmd}`;
+    const key = `${row.repo ?? "-"}  ${row.lane ?? "legacy"}  ${row.role}  ${row.cmd}`;
     const arms = groups.get(key) ?? { none: [], clamp: [] };
     arms[row.arm ?? "none"]?.push((row.ms ?? 0) / 1000);
     groups.set(key, arms);
   }
   console.log("repo  lane  role  command | unclamped n p50 p90 | clamped n p50 p90");
-  for (const [key, arms] of [...groups].sort()) {
-    const cell = (v: number[]) =>
-      v.length ? `${v.length} ${quantile(v, 0.5).toFixed(1)}s ${quantile(v, 0.9).toFixed(1)}s` : "0 - -";
-    console.log(`${key} | ${cell(arms.none ?? [])} | ${cell(arms.clamp ?? [])}`);
-  }
+  const cell = (vals: number[]) => (vals.length ? `${vals.length} ${quantile(vals, 0.5).toFixed(1)}s ${quantile(vals, 0.9).toFixed(1)}s` : "0 - -");
+  for (const [key, arms] of [...groups].sort()) console.log(`${key} | ${cell(arms.none ?? [])} | ${cell(arms.clamp ?? [])}`);
 }
 
-function status() {
-  const pressure = sampleMemoryPressure({ home });
-  const jobs = activeJobs();
-  const fastPolicy = slotPolicyForLane("fast");
-  const heavyPolicy = slotPolicyForLane("heavy");
-  const cores = availableParallelism();
-  const load1 = loadavg()[0] ?? 0;
-  const stats = verdictStats(verdictsDir());
-  const rts = rtsStats(verdictsDir());
-
-  console.log(`proctor status (${home})`);
-  console.log(
+async function status() {
+  const { rtsStats } = await import("./rts.ts");
+  const pressure = sampleMemoryPressure({ home }), jobs = activeJobs(), cores = availableParallelism(), load1 = loadavg()[0] ?? 0;
+  const fastPolicy = slotPolicyForLane("fast"), heavyPolicy = slotPolicyForLane("heavy");
+  const stats = verdictStats(verdictsDir()), rts = rtsStats(verdictsDir());
+  const cap = (p: ReturnType<typeof slotPolicyForLane>) => (p ? slotCountFor(p, { cores, load1, pressureTier: pressure.tier }) : "off");
+  console.log([
+    `proctor status (${home})`,
     `  Memory pressure: ${pressure.tier} (xnu_level=${pressure.level}, compressed=${(pressure.compressedRatio * 100).toFixed(1)}%, swapouts/s=${pressure.swapoutsPerSec})`,
-  );
-  console.log(`  CPU load1:       ${load1.toFixed(2)} / ${cores} cores`);
-  console.log(
-    `  Fast lane cap:   ${fastPolicy ? slotCountFor(fastPolicy, { cores, load1, pressureTier: pressure.tier }) : "off"}`,
-  );
-  console.log(
-    `  Heavy lane cap:  ${heavyPolicy ? slotCountFor(heavyPolicy, { cores, load1, pressureTier: pressure.tier }) : "off"}`,
-  );
-  console.log(`  E2E at once:     ${heavyPolicy ? configOf().PROCTOR_E2E_SLOTS || "no limit" : "off"}`);
-  console.log(`  CAS verdicts:    ${stats.count} entries (${(stats.totalBytes / 1024 / 1024).toFixed(2)} MiB) in ${stats.dir}`);
-  console.log(
+    `  CPU load1:       ${load1.toFixed(2)} / ${cores} cores`,
+    `  Fast lane cap:   ${cap(fastPolicy)}`,
+    `  Heavy lane cap:  ${cap(heavyPolicy)}`,
+    `  E2E at once:     ${heavyPolicy ? configOf().PROCTOR_E2E_SLOTS || "no limit" : "off"}`,
+    `  CAS verdicts:    ${stats.count} entries (${(stats.totalBytes / 1024 / 1024).toFixed(2)} MiB) in ${stats.dir}`,
     `  RTS per-file:    ${rts.verdictCount} verdicts, ${rts.traceCount} traces (${(rts.totalBytes / 1024 / 1024).toFixed(2)} MiB)`,
-  );
-  console.log(`  Active jobs:     ${jobs.length}`);
-  for (const j of jobs) {
-    console.log(`    - [${j.lane}/${j.role}] pid=${j.pid} ${j.cmd}`);
-  }
+    `  Active jobs:     ${jobs.length}`,
+    ...jobs.map((j) => `    - [${j.lane}/${j.role}] pid=${j.pid} ${j.cmd}`),
+  ].join("\n"));
 }
 
-function sweepCmd(argv: string[]) {
-  const dryRun = argv.includes("--dry-run");
-  const quiet = argv.includes("--quiet");
+async function sweepCmd(argv: string[]) {
+  const { sweepOrphanPostgres } = await import("./sweeper.ts");
+  const dryRun = argv.includes("--dry-run"), quietFlag = argv.includes("--quiet");
   const ageIdx = argv.indexOf("--max-age");
   const flagMin = ageIdx >= 0 ? Number(argv[ageIdx + 1]) : Number.NaN;
-  const maxAgeMin = Number.isFinite(flagMin) ? flagMin : configOf().PROCTOR_SWEEP_MAX_AGE_MIN;
-  const res = sweepOrphanPostgres({ dryRun, maxAgeMin });
-  if (quiet) return;
-  console.log(
-    `Scanned ${res.scanned} running containers: ${res.candidates.length} orphan test Postgres candidates, ${dryRun ? "0 reaped (dry-run)" : `${res.reaped.length} reaped`}, ${res.skippedActive.length} skipped (active).`,
-  );
+  const res = sweepOrphanPostgres({ dryRun, maxAgeMin: Number.isFinite(flagMin) ? flagMin : configOf().PROCTOR_SWEEP_MAX_AGE_MIN });
+  if (quietFlag) return;
+  console.log(`Scanned ${res.scanned} running containers: ${res.candidates.length} orphan test Postgres candidates, ${dryRun ? "0 reaped (dry-run)" : `${res.reaped.length} reaped`}, ${res.skippedActive.length} skipped (active).`);
   for (const c of res.candidates) {
     const tag = dryRun ? "would-reap" : res.reaped.some((r) => r.id === c.id) ? "reaped" : "skipped";
     console.log(`  - [${tag}] ${c.name} (${c.image}, created ${c.createdAt})`);
   }
-  for (const e of res.errors) {
-    console.error(`  ! error removing ${e.name}: ${e.error}`);
-  }
+  for (const e of res.errors) console.error(`  ! error removing ${e.name}: ${e.error}`);
 }
 
 function casCmd(argv: string[]) {
-  const sub = argv[0] ?? "stats";
-  const dir = verdictsDir();
+  const sub = argv[0] ?? "stats", dir = verdictsDir();
   if (sub === "stats") {
     const s = verdictStats(dir);
-    console.log(`CAS verdicts: ${s.count} entries (${(s.totalBytes / 1024 / 1024).toFixed(2)} MiB) in ${s.dir}`);
-    return;
+    return console.log(`CAS verdicts: ${s.count} entries (${(s.totalBytes / 1024 / 1024).toFixed(2)} MiB) in ${s.dir}`);
   }
-  if (sub === "clear") {
-    const removed = clearVerdicts(dir);
-    console.log(`Cleared ${removed} CAS verdict entries from ${dir}`);
-    return;
-  }
+  if (sub === "clear") return console.log(`Cleared ${clearVerdicts(dir)} CAS verdict entries from ${dir}`);
   console.error("usage: proctor cas <stats|clear>");
   process.exit(2);
 }
 
 async function warmCmd(argv: string[]) {
+  const { listWarm, reapWarm, stopWarm } = await import("./warm.ts");
   const sub = argv[0] ?? "list";
   if (sub === "list") {
     const leases = listWarm(home);
-    if (leases.length === 0) console.log("No warm services.");
-    for (const lease of leases) {
-      const state =
-        lease.users.length > 0
-          ? `in use by ${lease.users.join(", ")}`
-          : `idle ${Math.round(lease.idleForMs / 1000)}s, stops in ${Math.max(0, Math.round((lease.idleMs - lease.idleForMs) / 1000))}s`;
-      console.log(`${lease.repo}/${lease.name}: ${state} (stop: ${lease.stop} in ${lease.cwd})`);
+    if (!leases.length) return console.log("No warm services.");
+    for (const l of leases) {
+      const state = l.users.length ? `in use by ${l.users.join(", ")}` : `idle ${Math.round(l.idleForMs / 1000)}s, stops in ${Math.max(0, Math.round((l.idleMs - l.idleForMs) / 1000))}s`;
+      console.log(`${l.repo}/${l.name}: ${state} (stop: ${l.stop} in ${l.cwd})`);
     }
     return;
   }
   if (sub === "stop") {
-    const name = argv.slice(1).find((arg) => !arg.startsWith("-"));
-    const results = await stopWarm(home, { name, force: argv.includes("--force") });
-    if (results.length === 0) console.log("No warm services.");
+    const results = await stopWarm(home, { name: argv.slice(1).find((a) => !a.startsWith("-")), force: argv.includes("--force") });
+    if (!results.length) return console.log("No warm services.");
     for (const r of results) console.log(`${r.repo}/${r.name}: ${r.outcome}${r.detail ? ` (${r.detail})` : ""}`);
     return;
   }
-  if (sub === "reap") {
-    await reapWarm(home);
-    return;
-  }
+  if (sub === "reap") return reapWarm(home);
   console.error("usage: proctor warm [list|stop [<name>] [--force]]");
   process.exit(2);
 }
@@ -1568,9 +1512,9 @@ function lastFailCmd() {
 
 const [command, ...rest] = process.argv.slice(2);
 if (command === "run") await run(rest);
-else if (command === "status") status();
+else if (command === "status") await status();
 else if (command === "report") report(rest);
-else if (command === "sweep") sweepCmd(rest);
+else if (command === "sweep") await sweepCmd(rest);
 else if (command === "cas") casCmd(rest);
 else if (command === "warm") await warmCmd(rest);
 else if (command === "last-fail") lastFailCmd();

@@ -16,9 +16,10 @@ import * as v from "valibot";
 
 import { lenient, type PackageJson, readPackage } from "./command.ts";
 import { type Cap, configOf, Lane, Role } from "./config.ts";
+import { findGitDirs } from "./hash.ts";
 import type { Invocation } from "./invocation.ts";
 import type { PressureTier } from "./pressure.ts";
-import { jsonLines } from "./store.ts";
+import { jsonLines, readJson, writeAtomic } from "./store.ts";
 
 /** Whether a background job runs under `taskpolicy -c utility`. */
 export const Arm = v.picklist(["clamp", "none"]);
@@ -31,6 +32,10 @@ export interface GitPlace {
   repo: string;
   /** True in a linked worktree (`git worktree add`), false in the main checkout. */
   linked: boolean;
+  /** Resolved `.git` dir for this checkout, cached to skip spawning `git rev-parse`. */
+  gitDir?: string;
+  /** Resolved shared `.git` dir across worktrees. */
+  commonDir?: string;
 }
 
 export type RepoConfig = NonNullable<PackageJson["proctor"]>;
@@ -38,8 +43,8 @@ export type RepoConfig = NonNullable<PackageJson["proctor"]>;
 /** What the lane decision knows beyond the command: the repository's declarations and how long the command usually runs. */
 export interface LaneHints {
   lanes?: RepoConfig["lanes"];
-  /** The middle run time of the command's recent runs in this repository, in ms. */
-  typicalMs?: number | undefined;
+  /** The middle run time of the command's recent runs in this repository, in ms (or a lazy getter). */
+  typicalMs?: number | (() => number | undefined) | undefined;
 }
 
 const text = v.optional(v.string());
@@ -92,8 +97,19 @@ export function proctorHome(env: NodeJS.ProcessEnv = process.env): string {
   return path.join(env.XDG_CACHE_HOME || path.join(homedir(), ".cache"), "proctor");
 }
 
-/** The git checkout `cwd` is in, or undefined outside git. */
+/** The git checkout `cwd` is in, or undefined outside git. Resolves `.git` directly in ~0.05 ms without spawning `git`. */
 export function gitPlace(cwd: string): GitPlace | undefined {
+  if (!process.env.GIT_DIR && !process.env.GIT_WORK_TREE) {
+    const dirs = findGitDirs(cwd);
+    if (!dirs) return undefined;
+    return {
+      worktree: dirs.worktree,
+      repo: path.basename(path.dirname(dirs.commonDir)),
+      linked: dirs.gitDir !== dirs.commonDir,
+      gitDir: dirs.gitDir,
+      commonDir: dirs.commonDir,
+    };
+  }
   try {
     const [top, gitDir, commonDir] = execFileSync(
       "git",
@@ -102,7 +118,7 @@ export function gitPlace(cwd: string): GitPlace | undefined {
     )
       .trim()
       .split("\n");
-    return { worktree: top!, repo: path.basename(path.dirname(commonDir!)), linked: gitDir !== commonDir };
+    return { worktree: top!, repo: path.basename(path.dirname(commonDir!)), linked: gitDir !== commonDir, gitDir, commonDir };
   } catch {
     return undefined;
   }
@@ -134,18 +150,71 @@ export function laneOf(inv: Invocation, env: NodeJS.ProcessEnv = process.env, hi
   // large diff once made it run; anything else a fast name hides is heavy once its
   // recent runs say so (a whole-repo `check` that runs the test suite).
   const affected = script !== undefined && /(^|:)affected$/.test(script);
-  if (byName === "fast" && !affected && (hints.typicalMs ?? 0) > HEAVY_AFTER_MS) return "heavy";
+  if (byName === "fast" && !affected) {
+    const typical = typeof hints.typicalMs === "function" ? hints.typicalMs() : hints.typicalMs;
+    if ((typical ?? 0) > HEAVY_AFTER_MS) return "heavy";
+  }
   return byName;
 }
 
 /** The `proctor` field of the package.json in `dir`, or an empty config. */
 export const repoConfigOf = (dir: string): RepoConfig => readPackage(dir)?.proctor ?? {};
 
+const CmdMedians = v.record(v.string(), v.array(v.number()));
+const MAX_MEDIAN_KEYS = 256;
+const MEDIAN_WINDOW = 20;
+const mediansFileOf = (logFile: string) => path.join(path.dirname(logFile), "cmd-medians.json");
+
+/**
+ * Updates the O(1) rolling duration index beside `runs.jsonl` so `typicalMsOf` does not
+ * scan 4 MiB of JSONL on every fast-lane run.
+ */
+export function recordCmdDuration(logFile: string, { repo, cmd, ms }: { repo: string; cmd: string; ms: number }): void {
+  if (!repo || !cmd || !Number.isFinite(ms) || ms <= 0) return;
+  const file = mediansFileOf(logFile);
+  try {
+    const cur = readJson(file, CmdMedians) ?? {};
+    const key = `${repo}\0${cmd}`;
+    const list = cur[key] ?? [];
+    list.push(Math.round(ms));
+    if (list.length > MEDIAN_WINDOW) list.splice(0, list.length - MEDIAN_WINDOW);
+    cur[key] = list;
+    const keys = Object.keys(cur);
+    if (keys.length > MAX_MEDIAN_KEYS) delete cur[keys[0]!];
+    writeAtomic(file, JSON.stringify(cur));
+  } catch {
+    // Best-effort index update.
+  }
+}
+
 /** The middle `ms` of the newest `limit` runs of `cmd` in `repo` that ran (not replayed), from the run log's tail; undefined under 3 runs. */
 export function typicalMsOf(
   logFile: string,
   { repo, cmd, limit = 20, tailBytes = 4 * 1024 * 1024 }: { repo: string; cmd: string; limit?: number; tailBytes?: number },
 ): number | undefined {
+  const mFile = mediansFileOf(logFile);
+  const key = `${repo}\0${cmd}`;
+  const medianOf = (vals: number[]): number | undefined => {
+    if (vals.length < 3) return undefined;
+    const sorted = [...vals].sort((a, b) => a - b);
+    return sorted[Math.floor(sorted.length / 2)];
+  };
+  let cachedMap: Record<string, number[]> | undefined;
+  let logMtimeMs: number | undefined;
+  if (limit === MEDIAN_WINDOW) {
+    try {
+      logMtimeMs = statSync(logFile).mtimeMs;
+      const medSt = statSync(mFile);
+      if (medSt.mtimeMs >= logMtimeMs - 50) {
+        cachedMap = readJson(mFile, CmdMedians) ?? {};
+        if (Object.prototype.hasOwnProperty.call(cachedMap, key)) {
+          return medianOf(cachedMap[key]!);
+        }
+      }
+    } catch {
+      // Index absent or log missing: fall through to scanning `runs.jsonl`.
+    }
+  }
   const ms: number[] = [];
   // The newest runs count; a replayed or joined pass ran nothing, so it says nothing about cost.
   for (const row of newestRows(logFile, tailBytes, (line) => line.includes(cmd))) {
@@ -153,9 +222,18 @@ export function typicalMsOf(
     if (row.repo !== repo || row.cmd !== cmd || row.cas === "hit" || row.cas === "joined") continue;
     if (typeof row.ms === "number" && row.ms > 0) ms.push(row.ms);
   }
-  if (ms.length < 3) return undefined;
-  ms.sort((a, b) => a - b);
-  return ms[Math.floor(ms.length / 2)];
+  if (limit === MEDIAN_WINDOW && logMtimeMs !== undefined) {
+    try {
+      const next = cachedMap ?? {};
+      next[key] = [...ms].reverse();
+      const keys = Object.keys(next);
+      if (keys.length > MAX_MEDIAN_KEYS) delete next[keys[0]!];
+      writeAtomic(mFile, JSON.stringify(next));
+    } catch {
+      // Best-effort seed.
+    }
+  }
+  return medianOf(ms);
 }
 
 /**

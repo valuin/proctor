@@ -41,21 +41,19 @@
 //   PROCTOR_REMOTE_SILENT_LIMIT  seconds a run may go without a byte from the host, outside the wait for a slot,
 //                                before it is stopped (default: 900; 0 or off for no limit)
 //   PROCTOR_REMOTE_TIMING=1      print how long connecting, the snapshot, the sync and the job took
-import { execFile, spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 
 import * as v from "valibot";
 
-import { copyIndex, ignoredInputs } from "./cas.ts";
 import { type Config, configOf } from "./config.ts";
+import { git as gitRaw, ignoredInputs } from "./hash.ts";
 import { NOT_STARTED } from "./remote.ts";
 import { readJson, writeAtomic } from "./store.ts";
 
-const execFileAsync = promisify(execFile);
 const HISTORY_DEPTH = 30;
 const HEADER = "PROCTOR-LINK ";
 /** Once the job runs, this end writes a line this often; the remote stops a job whose lines stop for QUIET_S. */
@@ -276,10 +274,17 @@ exit $code
 const runtimeCommand = (label: string, bin: string) =>
   `v=$(${shq(bin)} --version 2>/dev/null | head -n 1); echo ${shq(label)} "$(uname -sm) \${v:-unknown}"`;
 
-async function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv, input?: string): Promise<string> {
-  const run = execFileAsync("git", args, { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, ...(env && { env }) });
-  if (input !== undefined) run.child.stdin?.end(input);
-  return (await run).stdout.trim();
+const git = async (cwd: string, args: string[], env?: NodeJS.ProcessEnv, input?: string): Promise<string> =>
+  (await gitRaw(cwd, args, env, input)).trim();
+
+/**
+ * Copies a git index file and keeps its modification time so Git's racy-git check still sees
+ * edits made in the same second the index was written.
+ */
+function copyIndex(from: string, to: string): void {
+  copyFileSync(from, to);
+  const { atime, mtimeMs } = statSync(from);
+  utimesSync(to, atime, Math.floor(mtimeMs) / 1000);
 }
 
 /**

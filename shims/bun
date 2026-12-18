@@ -13,23 +13,44 @@
 #
 # Put this folder first on PATH. The real tool is the next one of its name on PATH after it.
 name=${0##*/}
-here=$(cd "$(dirname "$0")" && pwd -P)
+here=${0%/*}
+[ "$here" != "$0" ] || here=.
 
+# Find the next executable of the same name on PATH without forking subshells (`cd`/`pwd`/`head`/`grep`).
+# Every proctor shim starts with `#!/bin/sh` and mentions `proctor run` in line 2, so reading two
+# lines with the shell builtin skips both this folder (even via symlinks) and any other proctor shim.
 real=
+real_script=
+oldifs=$IFS
 IFS=:
 for dir in $PATH; do
   [ -n "$dir" ] || continue
-  [ "$(cd "$dir" 2>/dev/null && pwd -P)" = "$here" ] && continue
-  if [ -x "$dir/$name" ] && [ ! -d "$dir/$name" ]; then
-    # Skip other proctor shims on PATH (e.g. a worktree shim ahead of ~/.local/share/proctor/shims).
-    if head -n 5 "$dir/$name" 2>/dev/null | grep -q "proctor run"; then
-      continue
+  [ "$dir" = "$here" ] && continue
+  cand="$dir/$name"
+  if [ -x "$cand" ] && [ ! -d "$cand" ]; then
+    l1=
+    l2=
+    if IFS= read -r l1 < "$cand" 2>/dev/null; then
+      case "$l1" in
+        "#!"*)
+          real_script=1
+          case "$l1" in
+            "#!/bin/sh"*)
+              { IFS= read -r _; IFS= read -r l2; } < "$cand" 2>/dev/null || l2=
+              case "$l2" in *"proctor run"*) real_script=; continue ;; esac
+              ;;
+          esac
+          ;;
+        *) real_script= ;;
+      esac
+    else
+      real_script=
     fi
-    real="$dir/$name"
+    real="$cand"
     break
   fi
 done
-unset IFS
+IFS=$oldifs
 if [ -z "$real" ]; then
   echo "proctor shim: no $name on PATH besides $here" >&2
   exit 127
@@ -107,6 +128,16 @@ if [ -z "$PROCTOR_JOB" ] && [ -z "$endless" ]; then
 fi
 
 if [ -n "$route" ]; then
+  here=$(cd "$here" && pwd -P)
+  # When routing `bun` and `$real` is the native bun binary (not a `#!` wrapper/test stand-in),
+  # run proctor's CLI directly under Bun (~3 ms startup vs ~20 ms for Node).
+  if [ "$name" = bun ] && [ -z "$real_script" ]; then
+    if [ -f "$here/../src/cli.js" ]; then
+      exec "$real" "$here/../src/cli.js" run -- "$real" "$@"
+    elif [ -f "$here/../src/cli.ts" ]; then
+      exec "$real" "$here/../src/cli.ts" run -- "$real" "$@"
+    fi
+  fi
   exec node "$here/../src/proctor.js" run -- "$real" "$@"
 fi
 exec "$real" "$@"

@@ -19,6 +19,7 @@ import * as v from "valibot";
 
 import { forwardedAfter, globToRegExp, readPackage, tokenizeSimpleCommand, toPosix, workspacePackages } from "./command.ts";
 import { configOf } from "./config.ts";
+import { LOCKFILES, SKIP_DIRS } from "./hash.ts";
 import { spawnJob } from "./job.ts";
 import { NOT_STARTED, remoteArgvOf, runRemote } from "./remote.ts";
 import { type Invocation, invocationOf, toolName } from "./invocation.ts";
@@ -63,56 +64,17 @@ export interface ExpandedPlaywright {
   isInteractiveOrList: boolean;
 }
 
-const DEFAULT_IGNORE_GLOBS = [
-  "**/*.md",
-  "docs/**",
-  "decks/**",
-  ".github/ISSUE_TEMPLATE/**",
-  "LICENSE",
-];
-
-const DEFAULT_CORE_GLOBS = [
-  "package.json",
-  "**/package.json",
-  "bun.lock",
-  "bun.lockb",
-  "package-lock.json",
-  "pnpm-lock.yaml",
-  "yarn.lock",
-  "**/playwright.config.*",
-  "**/vite.config.*",
-  "**/tsconfig*.json",
-];
-
+const DEFAULT_IGNORE_GLOBS = ["**/*.md", "docs/**", "decks/**", ".github/ISSUE_TEMPLATE/**", "LICENSE"];
+const DEFAULT_CORE_GLOBS = ["package.json", "**/package.json", ...LOCKFILES, "**/playwright.config.*", "**/vite.config.*", "**/tsconfig*.json"];
 const PW_VALUE_FLAGS = new Set([
-  "-c",
-  "--config",
-  "-g",
-  "--grep",
-  "--grep-invert",
-  "-j",
-  "--workers",
-  "--project",
-  "--reporter",
-  "--retries",
-  "--timeout",
-  "--global-timeout",
-  "--max-failures",
-  "--shard",
-  "--output",
-  "--repeat-each",
-  "--trace",
-  "--tsconfig",
-  "--ui-host",
-  "--ui-port",
+  "-c", "--config", "-g", "--grep", "--grep-invert", "-j", "--workers", "--project", "--reporter",
+  "--retries", "--timeout", "--global-timeout", "--max-failures", "--shard", "--output",
+  "--repeat-each", "--trace", "--tsconfig", "--ui-host", "--ui-port",
 ]);
-
 const PW_SKIP_MODES = new Set(["--list", "--ui", "--debug", "--headed", "-h", "--help", "--version"]);
 
 const SPEC_FILE_RE = /(?:^|\/)[^/]+\.(?:e2e|spec|test)\.(?:[cm]?[jt]sx?)$/;
 const LOG_SPEC_RE = /(?:\b|›\s*)([A-Za-z0-9_./-]+\.(?:e2e|spec|test)\.(?:[cm]?[jt]sx?))(?::\d+(?::\d+)?)?/g;
-
-const SKIP_DIRS = new Set([".git", "node_modules", "dist", "build", "out", ".next", ".turbo", ".cache", "test-results", "playwright-report"]);
 
 /**
  * Expands a `playwright test` or `bun run [--filter <pkg>] e2e*` invocation into structured
@@ -319,8 +281,7 @@ export function applyE2eFailFast({
   return { extraArgs, orderedSpecs, remainingSpecs, injectedMaxFailures, prioritized };
 }
 
-/** Path to a repository's cached E2E trace manifest in `PROCTOR_HOME`. */
-export function e2eManifestPath(home: string, repo: string): string {
+function e2eManifestPath(home: string, repo: string): string {
   return path.join(home, "e2e-rts", `${repo}.json`);
 }
 
@@ -343,15 +304,24 @@ export function changedFilesInWorktree(worktree: string, baseRef = "HEAD"): stri
   const runGit = (args: string[]) => {
     try {
       return execFileSync("git", args, { cwd: worktree, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
-        .split("\n")
-        .map((s) => s.trim())
+        .split("\0")
         .filter(Boolean);
     } catch {
       return [];
     }
   };
-  for (const f of runGit(["diff", "--name-only", baseRef])) out.add(toPosix(f));
-  for (const f of runGit(["ls-files", "--others", "--exclude-standard"])) out.add(toPosix(f));
+  if (baseRef === "HEAD") {
+    const tokens = runGit(["status", "--porcelain=v1", "-z", "-uall"]);
+    for (let i = 0; i < tokens.length; i++) {
+      const entry = tokens[i]!;
+      if (entry.length < 4) continue;
+      out.add(toPosix(entry.slice(3)));
+      if ((entry.slice(0, 2).includes("R") || entry.slice(0, 2).includes("C")) && tokens[i + 1]) out.add(toPosix(tokens[++i]!));
+    }
+    return [...out].sort();
+  }
+  for (const f of runGit(["diff", "--name-only", "-z", baseRef])) out.add(toPosix(f));
+  for (const f of runGit(["ls-files", "-z", "--others", "--exclude-standard"])) out.add(toPosix(f));
   return [...out].sort();
 }
 
