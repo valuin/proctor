@@ -140,7 +140,8 @@ test("tokenizeSimpleCommand and expandBunTestCommand parse simple scripts and re
 
   expect(expandBunTestCommand({ inv: invocationOf([bunBin, "run", "test:complex"]), cwd: repo })).toBeUndefined();
   expect(expandBunTestCommand({ inv: invocationOf([bunBin, "test", "--watch"]), cwd: repo })).toBeUndefined();
-  expect(expandBunTestCommand({ inv: invocationOf([bunBin, "test", "-t", "foo"]), cwd: repo })).toBeUndefined();
+  expect(expandBunTestCommand({ inv: invocationOf([bunBin, "test", "--bail"]), cwd: repo })).toBeUndefined();
+  expect(expandBunTestCommand({ inv: invocationOf([bunBin, "test", "-t", "foo"]), cwd: repo })?.namePattern).toBe("foo");
   expect(expandBunTestCommand({ inv: invocationOf([bunBin, "test", "--coverage"]), cwd: repo })).toBeUndefined();
   const files = discoverTestFiles({ worktree: repo, cwd: repo, ignorePatterns: exp?.ignorePatterns });
   expect(files).toEqual(["src/a.test.ts", "src/b.test.ts", "src/c.test.ts"]);

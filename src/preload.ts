@@ -5,7 +5,7 @@
 // node:fs/promises, Bun.file, and Bun.Glob). Marks a file `untraceable` if it
 // spawns a subprocess, performs a fetch, writes into the worktree, or reads
 // non-system files outside the worktree so proctor falls back to whole-tree keys.
-import { afterAll, afterEach, mock } from "bun:test";
+import * as bunTestOrig from "bun:test";
 import * as realCp from "node:child_process";
 import { createHash } from "node:crypto";
 import * as realFs from "node:fs";
@@ -15,8 +15,29 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
+const { afterAll, afterEach, mock } = bunTestOrig;
 const traceDir = process.env.PROCTOR_TRACE_DIR;
 const worktreeEnv = process.env.PROCTOR_WORKTREE;
+
+// Optional intra-file sharding (`PROCTOR_FILE_SHARD=<i>/<N>`): executes every N-th test()
+// block in this worker and marks the rest skipped so one slow file runs across N cores.
+const fileShardMatch = process.env.PROCTOR_FILE_SHARD?.match(/^(\d+)\/(\d+)$/);
+if (fileShardMatch) {
+  const shardIdx = Number(fileShardMatch[1]);
+  const shardCount = Number(fileShardMatch[2]);
+  if (shardCount > 1 && shardIdx >= 0 && shardIdx < shardCount) {
+    let testCounter = 0;
+    const origTest = bunTestOrig.test;
+    const shardedTest = Object.assign(
+      function (this: unknown, ...args: unknown[]) {
+        const mine = testCounter++ % shardCount === shardIdx;
+        return mine ? Reflect.apply(origTest, this, args) : Reflect.apply(origTest.skip, this, args);
+      },
+      origTest,
+    );
+    mock.module("bun:test", () => ({ ...bunTestOrig, test: shardedTest, it: shardedTest }));
+  }
+}
 
 type PgliteOptions = {
   dataDir?: string;

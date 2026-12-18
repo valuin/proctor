@@ -1,7 +1,7 @@
 // Expands `bun test` and simple `bun run test*` scripts into structured test
 // invocations and discovers matching test files for per-file Ekstazi RTS.
 import { execFileSync } from "node:child_process";
-import { readdirSync, realpathSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 
 import { forwardedAfter, globToRegExp, type PackageJson, testScriptOf, tokenizeSimpleCommand, toPosix, workspaceScriptOf } from "./command.ts";
@@ -26,6 +26,7 @@ export type ExpandedBunTest = {
   positionals: string[];
   requestedParallel?: number | undefined;
   timingsPath?: string | undefined;
+  namePattern?: string | undefined;
 };
 
 export type WorkspaceTestTarget = {
@@ -40,7 +41,7 @@ const TEST_FILE_RE = /[^/]+[._](?:test|spec)\.(?:[cm]?[jt]sx?)$/;
 const INELIGIBLE_FLAGS = new Set([
   "--watch", "--hot", "--only", "--bail", "--coverage", "--update-snapshots", "-u", "--rerun-each",
   "--dots", "--todo", "--help", "-h", "--version", "--reporter", "--reporter-outfile",
-  "--randomize", "--seed", "-t", "--test-name-pattern", "--only-failures",
+  "--randomize", "--seed", "--only-failures",
 ]);
 
 const VALUE_FLAGS = new Set([
@@ -94,6 +95,7 @@ export function expandBunTestCommand({ inv, cwd }: { inv: Invocation; cwd: strin
   const positionals: string[] = [];
   let requestedParallel: number | undefined;
   let timingsPath: string | undefined;
+  let namePattern: string | undefined;
 
   for (let i = 0; i < rawArgs.length; i++) {
     const a = rawArgs[i] ?? "";
@@ -133,6 +135,15 @@ export function expandBunTestCommand({ inv, cwd }: { inv: Invocation; cwd: strin
       continue;
     }
 
+    if (flag === "-t" || flag === "--test-name-pattern") {
+      const val = inlineVal ?? rawArgs[++i];
+      if (val === undefined) return undefined;
+      namePattern = val;
+      passThroughFlags.push(`--test-name-pattern=${val}`);
+      keyFlags.push(`--test-name-pattern=${val}`);
+      continue;
+    }
+
     if (VALUE_FLAGS.has(flag)) {
       if (inlineVal !== undefined) {
         passThroughFlags.push(a);
@@ -167,7 +178,24 @@ export function expandBunTestCommand({ inv, cwd }: { inv: Invocation; cwd: strin
     positionals,
     requestedParallel,
     timingsPath,
+    namePattern,
   };
+}
+
+/**
+ * Static safety check for intra-file test sharding: requires at least 4 `test(`/`it(` blocks
+ * and rejects files with `beforeAll`/`afterAll` hooks or `.serial`/`.only`/`.each` modifiers.
+ */
+export function canShardTestFile(absFile: string): boolean {
+  let src: string;
+  try {
+    src = readFileSync(absFile, "utf8");
+  } catch {
+    return false;
+  }
+  if (/\b(?:beforeAll|afterAll)\s*\(|\.(?:serial|only|each)\s*\(/.test(src)) return false;
+  const matches = src.match(/\b(?:test|it)\s*\(/g);
+  return (matches?.length ?? 0) >= 4;
 }
 
 /**
