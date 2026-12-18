@@ -166,7 +166,8 @@ export async function shadowCmd(argv: string[], { home, cliFile }: { home: strin
       const dash = cleanArgs.indexOf("--");
       const flags = dash >= 0 ? cleanArgs.slice(0, dash) : cleanArgs;
       const tail = dash >= 0 ? cleanArgs.slice(dash) : [];
-      await shadowCmd([target, ...flags, ...tail], { home, cliFile });
+      const hasDebounce = flags.includes("--debounce");
+      await shadowCmd([target, ...(hasDebounce ? [] : ["--debounce", "80"]), ...flags, ...tail], { home, cliFile });
     }
     process.stdout.write("{}\n");
     return;
