@@ -8,8 +8,9 @@
 // (tracked and untracked files, plus the gitignored inputs proctor-cas keys on), sends only the
 // objects the remote lacks since the last run, and checks that tree out in
 // ~/proctor/<repo>/<worktree name> on PROCTOR_REMOTE_HOST. When HEAD moved, the remote fetches the
-// newest commit origin has from origin itself (history cut at 30 commits), and only the commits
-// after it go from here. It fetches, and installs dependencies from git, with the token
+// newest commit origin has from origin itself (history cut at 30 commits), along with any older
+// commit HEAD's own commits branch off from, such as the base of a branch merged in, and only the
+// commits after those go from here. It fetches, and installs dependencies from git, with the token
 // PROCTOR_REMOTE_TOKEN prints, when that is set, or else with its own credentials; a remote that can't fetch gets HEAD and its
 // last 30 commits from here instead. `bun install` runs only when bun.lock or a package.json
 // changed. All of it and the command share one SSH command on a connection kept open between runs,
@@ -20,8 +21,9 @@
 // end is alive. When that input ends, or goes quiet for 30s, the remote stops the job and
 // everything it started, so a dropped connection leaves nothing running there to hold the worktree.
 // Exits with the command's exit code, or 75 when the job never started there: the host did not
-// answer, the upload took too long, or the link went silent before the job started. A link that
-// goes silent while the job runs ends the run with 124, naming the stage it went silent in.
+// answer, the upload took too long, the link went silent before the job started, or the program
+// the job runs is not on the host. A link that goes silent while the job runs ends the run with
+// 124, naming the stage it went silent in.
 // With --runtime it syncs nothing and prints one line naming the host, its OS and <bin>'s
 // version there, which proctor keys the run's cached pass on.
 //
@@ -95,32 +97,45 @@ export function shallowTails(revListParents: string): string[] {
 }
 
 /**
+ * The commits origin has that a pack of `sha` without `pushed`'s history builds on: `pushed`, then
+ * each other commit HEAD's own commits have as a parent. A merge of a branch made from an older
+ * base has that base among them, which can lie deeper under `pushed` than the remote fetches.
+ */
+export function pushedEdges(revListBoundary: string, pushed: string): string[] {
+  const edges = revListBoundary.split("\n").filter((line) => line.startsWith("-")).map((line) => line.slice(1));
+  return [pushed, ...edges.filter((edge) => edge !== pushed)];
+}
+
+/**
  * What to send for a snapshot, given what the remote confirmed last time.
  * `none`: it has the tree already. `loose`: HEAD stayed, so the tree's new objects go as a thin
  * pack against the last tree. `pack`: HEAD moved or nothing is known, so HEAD's history goes too.
- * With `pushed` (a commit origin has), the remote fetches that from origin itself and only
- * the commits after it go, with `fetch` set to it; without, HEAD's history down to `tails` goes too.
- * `revs` is the input for `git pack-objects --revs`.
+ * With `pushed` (commits origin has, from `pushedEdges`), the remote fetches those from origin
+ * itself and only the commits after them go, with `fetch` naming them; without, HEAD's history
+ * down to `tails` goes too. `revs` is the input for `git pack-objects --revs`.
  */
 export function planSync({
   last,
   tree,
   sha,
   tails,
-  pushed = "",
+  pushed = [],
 }: {
   last: Synced | undefined;
   tree: string;
   sha: string;
   tails: string[];
-  pushed?: string;
+  pushed?: string[];
 }): { mode: "none" | "loose" | "pack"; revs: string; fetch: string } {
   if (last && last.tree === tree && last.sha === sha) return { mode: "none", revs: "", fetch: "" };
   if (last && last.sha === sha) return { mode: "loose", revs: `${tree}\n^${last.tree}\n`, fetch: "" };
   const known = last ? [`^${last.tree}`] : [];
-  // The remote fetches `pushed` from origin itself, so only the commits after it and the tree go.
-  // Its tree is named too: a commit that is also HEAD is no edge, so its tree would go otherwise.
-  if (pushed) return { mode: "pack", revs: `${[sha, tree, `^${pushed}`, `^${pushed}^{tree}`, ...known].join("\n")}\n`, fetch: pushed };
+  // The remote fetches `pushed` from origin itself, so only the commits after them and the tree go.
+  // Their trees are named too: a commit that is also HEAD is no edge, so its tree would go otherwise.
+  if (pushed.length > 0) {
+    const have = pushed.flatMap((commit) => [`^${commit}`, `^${commit}^{tree}`]);
+    return { mode: "pack", revs: `${[sha, tree, ...have, ...known].join("\n")}\n`, fetch: pushed.join(" ") };
+  }
   const lines = [...tails.map((tail) => `--shallow ${tail}`), ...(sha ? [sha] : []), tree, ...known];
   return { mode: "pack", revs: `${lines.join("\n")}\n`, fetch: "" };
 }
@@ -153,9 +168,11 @@ export async function pushedBase(worktree: string): Promise<{ sha: string; url: 
  * end of stdin, or no line on it for QUIET_S seconds, stops the job and every process under it.
  * It prints `PROCTOR-LINK resync` and exits 96 when it lacks the tree `base` the pack builds on.
  * With `fetch`, it first reads one line from stdin, a token to fetch with (empty for the remote's
- * own credentials), then fetches that commit from `url` (history cut at 30 commits) unless it has
- * it, and prints `PROCTOR-LINK nofetch` and exits 95 when that fails. It prints `PROCTOR-LINK recv`
- * just before it reads the pack.
+ * own credentials), then fetches the commits `fetch` names (space-separated) that it lacks from
+ * `url` (history cut at 30 commits), and prints `PROCTOR-LINK nofetch` and exits 95 when that
+ * fails. It prints `PROCTOR-LINK recv` just before it reads the pack. It prints
+ * `PROCTOR-LINK nobin <program>` and exits 94 when the program `argv` runs (past `env` and its
+ * NAME=value words) is not on the host's PATH from `cwd`.
  */
 export function remoteCommand({
   dir,
@@ -196,8 +213,10 @@ token=
 [ "$token_host" = - ] || IFS= read -r token || exit 97
 helper='!f() { echo username=x-access-token; echo "password=$PROCTOR_GIT_TOKEN"; }; f'
 # Its own function, so its "$@" is not the job's. The token goes in through the environment, not argv.
-from_origin() { PROCTOR_GIT_TOKEN=$token GIT_TERMINAL_PROMPT=0 git "$@" fetch -q --no-tags --depth=${HISTORY_DEPTH} "$url" "$fetch" </dev/null >.proctor-fetch.log 2>&1; }
-if [ "$fetch" != - ] && ! git cat-file -e "$fetch^{commit}" 2>/dev/null; then
+missing=
+[ "$fetch" = - ] || for c in $fetch; do git cat-file -e "$c^{commit}" 2>/dev/null || missing="$missing $c"; done
+from_origin() { PROCTOR_GIT_TOKEN=$token GIT_TERMINAL_PROMPT=0 git "$@" fetch -q --no-tags --depth=${HISTORY_DEPTH} "$url" $missing </dev/null >.proctor-fetch.log 2>&1; }
+if [ -n "$missing" ]; then
   if [ -n "$token" ]; then
     from_origin -c credential.helper= -c "credential.helper=$helper"
   else
@@ -232,6 +251,10 @@ if [ -f bun.lock ]; then
     echo "$deps" >.git/proctor-deps
   fi
 fi
+# A program missing here is the host's gap, not the job's failure: the job can still run elsewhere.
+bin=
+for word in "$@"; do case $word in env | -* | *=*) ;; *) bin=$word; break ;; esac; done
+if [ -n "$bin" ] && ! (cd "$cwd" 2>/dev/null && command -v "$bin" >/dev/null 2>&1); then echo "${HEADER}nobin $bin"; exit 94; fi
 if [ "$slots" != off ]; then
   if [ "$slots" = auto ]; then slots=$(($(getconf _NPROCESSORS_ONLN) / 4)); [ "$slots" -ge 1 ] || slots=1; fi
   mkdir -p "$HOME/proctor/.slots"
@@ -339,7 +362,8 @@ const FetchFailed = v.object({ host: v.string(), at: v.number() });
 /**
  * Sends the snapshot and runs the job in one SSH command. Resolves with the job's exit code, or
  * with why it should go again: `resync` when the remote no longer has the objects the pack was
- * built against, `nofetch` when it could not fetch the pushed commits from origin, `lost` when
+ * built against, `nofetch` when it could not fetch the pushed commits from origin, `nobin` when
+ * the program the job runs is not on the host, `lost` when
  * the connection failed before the remote answered, and `slow` when the remote was reading the
  * pack but it had not all gone after `limitMs`. `children` holds the running processes, so a signal
  * can reach them. Nothing at all from the host for `silentMs`, outside the wait for a slot, stops the
@@ -367,7 +391,7 @@ function runOnce({
   silentMs: number;
   children: Set<ChildProcess>;
   onSynced: () => void;
-}): Promise<{ again: "resync" | "nofetch" | "lost" | "slow" } | { again: undefined; code: number; signal: NodeJS.Signals | null }> {
+}): Promise<{ again: "resync" | "nofetch" | "nobin" | "lost" | "slow" } | { again: undefined; code: number; signal: NodeJS.Signals | null }> {
   const child = spawn(ssh[0] ?? "ssh", [...ssh.slice(1), host, command], { stdio: ["pipe", "pipe", "pipe"] });
   children.add(child);
   child.stdin.on("error", () => {});
@@ -387,7 +411,7 @@ function runOnce({
   let started: number | undefined;
   let beat: ReturnType<typeof setInterval> | undefined;
 
-  let again: "resync" | "nofetch" | "slow" | undefined;
+  let again: "resync" | "nofetch" | "nobin" | "slow" | undefined;
   let waiting = false;
   let deadline: ReturnType<typeof setTimeout> | undefined;
   // What the run was doing when the host last sent anything: the job's stderr and stdout both count,
@@ -451,6 +475,10 @@ function runOnce({
       head = undefined;
       if (line === `${HEADER}resync`) again = "resync";
       else if (line === `${HEADER}nofetch`) again = "nofetch";
+      else if (line.startsWith(`${HEADER}nobin `)) {
+        again = "nobin";
+        process.stderr.write(`proctor remote: ${line.slice(`${HEADER}nobin `.length)} is not on ${host}, so the job did not start there\n`);
+      }
       else if (line === `${HEADER}ok`) {
         started = Date.now();
         stage = "the job was running";
@@ -611,7 +639,8 @@ async function main(raw: string[], env: NodeJS.ProcessEnv): Promise<number> {
     if (last && !(await git(worktree, ["cat-file", "-e", `${last.tree}^{tree}`]).then(() => true, () => false))) last = undefined;
     const moved = !last || last.sha !== sha;
     const tails = moved && sha && !pushed.sha ? shallowTails(await git(worktree, ["rev-list", "--parents", "-n", String(HISTORY_DEPTH), sha])) : [];
-    const plan = planSync({ last, tree, sha, tails, pushed: pushed.sha });
+    const edges = moved && pushed.sha ? pushedEdges(await git(worktree, ["rev-list", "--boundary", sha, `^${pushed.sha}`]), pushed.sha) : [];
+    const plan = planSync({ last, tree, sha, tails, pushed: edges });
     const token = await minting;
     marks.push(Date.now());
     const command = remoteCommand({
@@ -649,6 +678,7 @@ async function main(raw: string[], env: NodeJS.ProcessEnv): Promise<number> {
       process.stderr.write(`proctor remote: the upload to ${host} took over ${limit}s, so the job did not start there\n`);
       return NOT_STARTED;
     }
+    if (result.again === "nobin") return NOT_STARTED;
     if (result.again) {
       // Each is tried once: send everything, send the pushed commits too, or open the connection
       // anew (a paused host keeps the old one).

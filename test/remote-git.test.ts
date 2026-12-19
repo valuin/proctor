@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { hostOf, httpsUrl, planSync, shallowTails, shq, snapshotTree } from "../src/remote-git.ts";
+import { hostOf, httpsUrl, planSync, pushedEdges, shallowTails, shq, snapshotTree } from "../src/remote-git.ts";
 
 const program = path.join(import.meta.dir, "..", "scripts", "remote-git");
 
@@ -30,14 +30,28 @@ describe("planSync", () => {
   });
 
   test("leaves what origin has to the remote's own fetch when HEAD has a pushed ancestor", () => {
-    expect(planSync({ last, tree: "t2", sha: "c2", tails: [], pushed: "p1" })).toEqual({
+    expect(planSync({ last, tree: "t2", sha: "c2", tails: [], pushed: ["p1"] })).toEqual({
       mode: "pack",
       revs: "c2\nt2\n^p1\n^p1^{tree}\n^t1\n",
       fetch: "p1",
     });
     // HEAD that stayed still sends only the tree, whatever origin has.
-    expect(planSync({ last, tree: "t2", sha: "c1", tails: [], pushed: "c1" }).mode).toBe("loose");
+    expect(planSync({ last, tree: "t2", sha: "c1", tails: [], pushed: ["c1"] }).mode).toBe("loose");
   });
+
+  test("has the remote fetch every commit origin has that the pack builds on", () => {
+    expect(planSync({ last: undefined, tree: "t2", sha: "m1", tails: [], pushed: ["p1", "b0"] })).toEqual({
+      mode: "pack",
+      revs: "m1\nt2\n^p1\n^p1^{tree}\n^b0\n^b0^{tree}\n",
+      fetch: "p1 b0",
+    });
+  });
+});
+
+test("pushedEdges puts the pushed commit first, then the other commits the branch grew from", () => {
+  expect(pushedEdges("m1\ns1\n-b0\n-p1\n", "p1")).toEqual(["p1", "b0"]);
+  // HEAD is the pushed commit: nothing comes before it.
+  expect(pushedEdges("", "p1")).toEqual(["p1"]);
 });
 
 test("shallowTails names the commits with a parent outside the list", () => {
@@ -347,6 +361,15 @@ exec @ARGV;
     expect(existsSync(woke)).toBe(true);
   });
 
+  test("a program the host doesn't have ends the run as not started there, so it can run elsewhere", () => {
+    const res = run(["env", "A=1", "proctor-no-such-tool", "--version"]);
+    expect(res.status).toBe(75);
+    expect(res.stderr).toContain("proctor-no-such-tool is not on box, so the job did not start there");
+    // A program the job's folder holds counts as there.
+    writeFileSync(path.join(repo, "src", "tool"), "#!/bin/sh\necho ran\n", { mode: 0o755 });
+    expect(run(["./tool"], { PROCTOR_REMOTE_CWD: "src" }).stdout).toBe("ran\n");
+  });
+
   // A commit origin has, holding 1 MB that doesn't compress, then an edit not yet committed.
   const pushBigCommit = () => {
     execFileSync("git", ["init", "-q", "--bare", path.join(home, "origin.git")]);
@@ -374,6 +397,32 @@ exec @ARGV;
     const next = run(["git", "log", "--format=%s", "-n", "2"]);
     expect(next.stdout).toBe("local only\nbig\n");
     expect(sentBytes()).toBeLessThan(50_000);
+  });
+
+  test("a merge of a branch from far below what origin has gets that branch's base from origin too", { timeout: 30_000 }, () => {
+    // notes.txt is on the old base only: main drops it, and the branch edits it, so the pack sends
+    // the branch's copy as a delta against the base's, 32 commits under what origin has.
+    writeFileSync(path.join(repo, "notes.txt"), `${randomBytes(20_000).toString("hex").replace(/(.{80})/g, "$1\n")}\n`);
+    commit("notes");
+    git("checkout", "-q", "-b", "side");
+    writeFileSync(path.join(repo, "notes.txt"), `${readFileSync(path.join(repo, "notes.txt"), "utf8")}one more line\n`);
+    commit("side");
+    git("checkout", "-q", "-");
+    git("rm", "-q", "notes.txt");
+    for (let i = 0; i < 31; i++) commit(`main ${i}`);
+    execFileSync("git", ["init", "-q", "--bare", path.join(home, "origin.git")]);
+    git("remote", "add", "origin", path.join(home, "origin.git"));
+    git("push", "-q", "-u", "origin", "HEAD:main");
+    git("remote", "set-head", "origin", "main");
+    spawnSync("git", ["merge", "-q", "--no-edit", "side"], { cwd: repo });
+    git("checkout", "side", "--", "notes.txt");
+    commit("merge side");
+
+    const res = run(["tail", "-n", "1", "notes.txt"]);
+    expect(res.stderr).not.toContain("unresolved");
+    expect(res.status).toBe(0);
+    expect(res.stdout).toBe("one more line\n");
+    expect(gitThere("rev-parse", "HEAD")).toBe(git("rev-parse", "HEAD"));
   });
 
   test("with PROCTOR_REMOTE_FETCH=off the pushed commits are sent from here", () => {
