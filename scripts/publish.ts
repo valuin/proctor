@@ -65,9 +65,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const flags = mode === "dry-run" ? ["--dry-run"] : ["--provenance"];
     execFileSync("npm", ["publish", pkg.file, "--access", "public", "--ignore-scripts", ...flags], { stdio: "inherit" });
     if (mode === "dry-run") continue;
-    for (let attempt = 0; !(await check(pkg)); attempt++) {
-      assert(attempt < 12, `${pkg.name}@${version} not visible on npm`);
-      await delay(5000);
+    // npm may accept an upload several minutes before serving its tarball.
+    const deadline = Date.now() + 10 * 60_000;
+    while (!(await check(pkg))) {
+      assert(Date.now() < deadline, `${pkg.name}@${version} not visible on npm after 10 minutes. Re-run failed jobs to reuse these tarballs.`);
+      console.log(`Waiting for npm to serve ${pkg.name}@${version}`);
+      await delay(10_000);
     }
   }
 }
