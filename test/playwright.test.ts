@@ -326,6 +326,12 @@ exit 0
     expect(fallback.status).toBe(0);
     expect(fallback.stderr).toContain("remote did not start, running locally");
     expect(fallback.stdout).toContain("[fallback ");
+    const row = JSON.parse(readFileSync(path.join(home, "runs.jsonl"), "utf8").trim().split("\n").at(-1)!);
+    const attempts = row.hybrid.attempts;
+    expect(attempts.length).toBeGreaterThan(0);
+    expect(attempts.length).toBe(row.hybrid.fallbacks);
+    expect(new Set(attempts.map((a: { attemptId: string }) => a.attemptId)).size).toBe(attempts.length);
+    expect(attempts[0].exit).toBe(75);
   });
 });
 

@@ -19,6 +19,14 @@ mkdir dist/scripts && cp scripts/remote-git scripts/remote-rsync scripts/github-
 cp README.md LICENSE dist/
 node -e '
 const p = JSON.parse(require("fs").readFileSync("package.json", "utf8"));
+const fs = require("node:fs");
+const hash = require("node:crypto").createHash("sha256");
+for (const name of fs.readdirSync("dist/src").sort()) {
+  hash.update(name).update(fs.readFileSync("dist/src/" + name));
+}
+p.build = { digest: hash.digest("hex") };
+const git = require("node:child_process").spawnSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" });
+if (git.status === 0) p.build.revision = git.stdout.trim();
 delete p.private; delete p.scripts; delete p.devDependencies;
 require("fs").writeFileSync("dist/package.json", JSON.stringify(p, null, 2) + "\n");
 '

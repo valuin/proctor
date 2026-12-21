@@ -292,10 +292,18 @@ describe("proctor run with a remote heavy lane", () => {
     expect(lines.at(-2)).toMatchObject({ remote: "forced", exit: 75, fallback: "local" });
     expect(lines.at(-1)).toMatchObject({ exit: 0 });
     expect(lines.at(-1).remote).toBeUndefined();
+    expect(lines.at(-2).runId).toMatch(/^[a-f0-9]{32}$/);
+    expect(lines.at(-1).runId).toBe(lines.at(-2).runId);
+    expect(lines.at(-1).attemptId).not.toBe(lines.at(-2).attemptId);
+    expect(lines.at(-1).proctor.digest).toMatch(/^[a-f0-9]{64}$/);
+    expect(lines.at(-2).remoteReport).toBeUndefined();
 
     const next = proctor(["--lane", "heavy", "--", "sh", "-c", "echo next"], { PROCTOR_REMOTE: unstarted, PROCTOR_REMOTE_FORCE: "1" });
     expect(next.stdout).toContain("next");
     expect(next.stderr).not.toContain("running on");
+    const cooldown = JSON.parse(readFileSync(path.join(home, "runs.jsonl"), "utf8").trim().split("\n").at(-1)!);
+    expect(cooldown.remoteCooldown).toBe(true);
+    expect(cooldown.runId).not.toBe(lines.at(-1).runId);
     const asked = proctor(["--remote", "--", "sh", "-c", "echo here"], { PROCTOR_REMOTE: unstarted });
     expect(asked.status).toBe(75);
     expect(asked.stdout).not.toContain("here");

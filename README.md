@@ -155,6 +155,26 @@ Runs a check, tees its output, and adds a line to `runs.jsonl` in `~/Library/Cac
 
 `--tier gate` (or `PROCTOR_TIER=gate`) marks a merge-gate run, the final check before you merge. A run marked this way skips the cache (unless `PROCTOR_CAS=force`) and runs Playwright with no failure cap.
 
+#### Following a run
+
+Each invocation has a `runId`. A remote attempt and its local fallback share it, with different `attemptId` values. Match both IDs to the pool's lease and release records. Proctor passes them to adapters in `TRACEPARENT` (`00-<runId>-<attemptId>-01`). A runtime probe has a separate attempt ID. Hybrid runs keep each remote attempt under `hybrid.attempts[]`, including attempts that fell back. Count distinct run IDs for requests. Exclude cache hits, joins and skips when counting executions.
+
+`proctor.version` is the package label. `proctor.revision` is the checkout HEAD when known. Compare `proctor.digest` to distinguish source or compiled files even when a label or revision was reused. The Git adapter records its own `adapterDigest` because a wrapper can select a different installation. Older rows and adapters can lack this evidence.
+
+- `waitMs` covers local admission. `remoteCooldown: true` means automatic routing was suppressed during backoff.
+- `prepareMs` covers the remote cache probe, hashing and claim together. `ms` on a remote attempt measures the adapter round trip separately.
+- `remoteReport.startupMs` runs from Git adapter setup to the host's ready acknowledgment, or until setup failed. It includes `connectMs`, `snapshotMs` and observed `slotWaitMs` and `worktreeWaitMs`. These are portions of startup. `retries` records retried protocol outcomes in order.
+- `executionMs` runs from acknowledgment to adapter completion, including output and teardown. A lost connection can truncate this observation. Missing means no observed start. `stage` and optional `reason` explain the last protocol state. Exit status and fallback remain authoritative.
+
+For a single invocation, replace the example ID and use the paths for your machine. The projection leaves out arguments and working directories.
+
+```sh
+jq -c --arg id 'RUN_ID' 'select(.runId == $id) |
+  {at, attemptId, kind, repo, remote, fallback, exit, code, proctor, osbox,
+   templateVersion, waitMs, prepareMs, ms, remoteReport, attempts: .hybrid.attempts}' \
+  ~/Library/Caches/proctor/runs.jsonl ~/.cache/osbox/events/*.jsonl
+```
+
 #### Lanes
 
 - `fast`: `bun run check|lint|typecheck|format|knip`, `oxlint`, `tsrs`, `tsgo`, `tsc`, `biome`, `eslint`, `prettier`, `knip`.

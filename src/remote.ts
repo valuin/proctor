@@ -5,20 +5,46 @@
 // which is what a remote verdict is keyed on.
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { rmSync } from "node:fs";
 import path from "node:path";
 import * as v from "valibot";
-import { readJson, writeAtomic } from "./store.ts";
 
 import { configOf, type Lane } from "./config.ts";
 import type { Invocation } from "./invocation.ts";
+import { runId } from "./runs.ts";
 import { countHeldSlots, hasQueuedWaiters } from "./slots.js";
+import { readJson, writeAtomic } from "./store.ts";
 
 /**
  * The exit code a remote program gives when the job never started on the remote machine (it did not
  * answer, or the upload took too long). Proctor then runs a job it sent on its own (not `--remote`) here.
  */
 export const NOT_STARTED = 75;
+
+// Optional adapter receipt. Only bounded protocol facts cross into runs.jsonl.
+const ms = v.pipe(v.number(), v.integer(), v.minValue(0));
+export const RemoteReport = v.object({
+  stage: v.picklist(["connect", "snapshot", "sync", "install", "slot", "worktree", "execution"]),
+  reason: v.optional(v.picklist(["unreachable", "resync", "nofetch", "nobin", "lost", "slow", "silent", "install"])),
+  connectMs: ms,
+  snapshotMs: ms,
+  startupMs: ms,
+  executionMs: v.optional(ms),
+  retries: v.array(v.picklist(["resync", "nofetch", "lost"])),
+  slotWaitMs: ms,
+  worktreeWaitMs: ms,
+  adapterDigest: v.optional(v.pipe(v.string(), v.regex(/^[a-f0-9]{64}$/))),
+  mode: v.optional(v.picklist(["pack", "loose", "none"])),
+});
+export type RemoteReport = v.InferOutput<typeof RemoteReport>;
+export type RemoteResult = {
+  attemptId: string;
+  exit: number;
+  signal: NodeJS.Signals | null;
+  ms: number;
+  remoteReport?: RemoteReport;
+};
 
 // Share a short backoff across processes using the same remote adapter. A job that
 // lost contact after starting can be unsafe to repeat. Only 75 allows fallback.
@@ -112,7 +138,10 @@ export function remoteArgvOf({ argv, exe }: Invocation): string[] {
  * the remote machine and `bin`'s version there. Undefined when the program fails or prints nothing.
  */
 export function remoteRuntime({ program, worktree, bin }: { program: string; worktree: string; bin: string }): Promise<string | undefined> {
-  const child = spawn(program, ["--runtime", worktree, "--", bin], { stdio: ["ignore", "pipe", "inherit"] });
+  const child = spawn(program, ["--runtime", worktree, "--", bin], {
+    stdio: ["ignore", "pipe", "inherit"],
+    env: { ...process.env, TRACEPARENT: `00-${runId}-${randomBytes(8).toString("hex")}-01` },
+  });
   const out: Buffer[] = [];
   child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
   return new Promise<string | undefined>((resolve) => {
@@ -146,22 +175,33 @@ export function runRemote({
   piped?: boolean;
 }): {
   child: ChildProcess;
-  done: Promise<{ exit: number; signal: NodeJS.Signals | null; ms: number }>;
+  done: Promise<RemoteResult>;
 } {
-  const started = Date.now();
+  const attemptId = randomBytes(8).toString("hex");
+  const report = path.resolve(cacheDir, attemptId + ".report");
+  const started = performance.now();
   const child = spawn(program, [worktree, "--", ...argv], {
     stdio: piped ? ["inherit", "pipe", "pipe"] : "inherit",
-    env: { ...process.env, PROCTOR_REMOTE_CWD: path.relative(worktree, cwd), PROCTOR_REMOTE_CACHE: cacheDir },
+    env: {
+      ...process.env, PROCTOR_REMOTE_CWD: path.relative(worktree, cwd), PROCTOR_REMOTE_CACHE: cacheDir,
+      TRACEPARENT: `00-${runId}-${attemptId}-01`, PROCTOR_REMOTE_REPORT: report,
+    },
   });
   // A signal goes to the program, which stops the job on the host, and this process waits for it
   // to exit so the run is still logged. Without this, the default action ends proctor at once.
   const forwarded: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
   const forward = (signal: NodeJS.Signals) => child.kill(signal);
   for (const signal of forwarded) process.on(signal, forward);
-  const done = new Promise<{ exit: number; signal: NodeJS.Signals | null; ms: number }>((resolve) => {
+  const done = new Promise<RemoteResult>((resolve) => {
     const settle = (exit: number, signal: NodeJS.Signals | null) => {
       for (const s of forwarded) process.off(s, forward);
-      resolve({ exit, signal, ms: Date.now() - started });
+      const ms = Math.round(performance.now() - started);
+      let remoteReport;
+      try {
+        remoteReport = readJson(report, RemoteReport);
+        rmSync(report, { force: true });
+      } catch { /* Reporting cannot change the adapter result. */ }
+      resolve({ attemptId, exit, signal, ms, remoteReport });
     };
     child.on("error", (error) => {
       process.stderr.write(`[proctor] ${program}: ${error.message}\n`);
