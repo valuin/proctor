@@ -23,6 +23,8 @@ const PackageJson = v.looseObject({
   /** What a repository says about its own scripts (README: "Repo config"). */
   proctor: lenient(
     v.looseObject({
+      /** Optional five-minute host load ceiling per core, enforced before taking a browser slot. */
+      e2eMaxLoadPerCore: lenient(v.pipe(v.number(), v.gtValue(0))),
       testRunner: lenient(v.looseObject({ command: v.string(), inputs: lenient(v.array(v.string())) })),
       /** A lane per script name, which wins over the name and the run history. */
       lanes: lenient(v.record(v.string(), lenient(Lane))),

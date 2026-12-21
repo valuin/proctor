@@ -519,7 +519,12 @@ function runOnce({
             `proctor remote: ssh exited 255 ${s}s into the job: the connection to ${host} dropped (${host} stops the job within ${QUIET_S}s), or the job itself exited 255\n`,
           );
         }
-        resolve({ again: undefined, code: code ?? 1, signal });
+        // 75 is reserved by the adapter for jobs that provably never started.
+        // A program that actually ran (e.g. a load timeout) must not be run twice.
+        if (code === NOT_STARTED && started !== undefined) {
+          process.stderr.write("proctor remote: job exited 75 after starting, refusing local replay\n");
+          resolve({ again: undefined, code: 1, signal });
+        } else resolve({ again: undefined, code: code ?? 1, signal });
       }
     });
   });

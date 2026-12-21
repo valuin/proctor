@@ -243,11 +243,13 @@ async function run(raw: string[]) {
   }
 
   if (place?.worktree && (configOf().PROCTOR_REMOTE || opts.remote)) {
-    const { remoteIsIdle, remoteReasonOf } = await import("./remote.ts");
+    const { remoteIsIdle, remoteReasonOf, remoteCooldown } = await import("./remote.ts");
     // Remote lane: a job asked for with --remote, an e2e run of a listed repo, or a heavy job that
     // would wait here (or that an idle host can take), runs on
     // PROCTOR_REMOTE instead, before any local warm service, RTS, CAS or slot is taken for it.
-    const reason = remoteReasonOf({
+    const { PROCTOR_REMOTE: program, PROCTOR_REMOTE_HOST: host } = configOf();
+    const cooling = program && !opts.remote && remoteCooldown(home, program, host).active();
+    const reason = cooling ? undefined : remoteReasonOf({
       repo: place.repo,
       lane: job.lane,
       asked: opts.remote,
@@ -328,7 +330,7 @@ const WHY_REMOTE: Record<RemoteReason, string> = {
  * never started, in which case it returns so the job runs here.
  */
 async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
-  const [{ NOT_STARTED, remoteArgvOf, remoteRuntime, runRemote }, { bunTestOfScript }] = await Promise.all([
+  const [{ NOT_STARTED, remoteArgvOf, remoteRuntime, runRemote, remoteCooldown }, { bunTestOfScript }] = await Promise.all([
     import("./remote.ts"),
     import("./bun-test.ts"),
   ]);
@@ -361,10 +363,16 @@ async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
   const why = WHY_REMOTE[reason];
   process.stderr.write(`[proctor] ${why}: running on ${path.basename(program)}\n`);
   const tee = teeFor(Boolean(casKey) || job.inv.e2e);
-  const { child, done } = runRemote({ program, worktree: place.worktree, cwd: job.cwd, argv, cacheDir: path.join(home, "remote"), piped: Boolean(tee) });
+  const onHost = job.inv.e2e && config.PROCTOR_REMOTE_CORES
+    ? ["env", `PROCTOR_WORKERS=${config.PROCTOR_REMOTE_CORES}`, ...argv]
+    : argv;
+  const { child, done } = runRemote({
+    program, worktree: place.worktree, cwd: job.cwd, argv: onHost, cacheDir: path.join(home, "remote"), piped: Boolean(tee),
+  });
   tee?.attach(child);
   const result = await done;
   // A job proctor sent on its own that never started there runs here after all; --remote does not.
+  if (!result.signal) remoteCooldown(home, program, config.PROCTOR_REMOTE_HOST).record(result.exit);
   const fallBack = result.exit === NOT_STARTED && !result.signal && reason !== "asked";
   const output = tee?.end();
   const cas = fallBack
@@ -466,7 +474,9 @@ async function runWhole(job: Job) {
   const claim = casKey ? await replayOrClaim({ casKey, casMode, casDir }) : undefined;
   if (claim?.replay) exitReplayed({ ...headOf(job), cas: claim.replay.joined ? "joined" : "hit", casKey }, claim.replay);
 
-  const slot = await enterSlot({ lane, priority: estimateCommandPriorityMs(inv, lane), e2e: inv.e2e, role, tier, cmd: job.cmd });
+  const ceiling = inv.e2e && !inv.argv.includes("--list") ? repoConfigOf(place?.worktree ?? cwd).e2eMaxLoadPerCore : undefined;
+  const e2eMaxLoad = ceiling ? Number(process.env.E2E_MAX_LOAD ?? Math.round(availableParallelism() * ceiling)) : undefined;
+  const slot = await enterSlot({ lane, priority: estimateCommandPriorityMs(inv, lane), e2e: inv.e2e, e2eMaxLoad, role, tier, cmd: job.cmd });
   const { pressure, goThreads, goMemLimit } = slot;
   const bunParallel =
     lane === "heavy"
@@ -476,7 +486,11 @@ async function runWhole(job: Job) {
   const command = commandFor(effectiveArgv, role, slot.arm);
   const before = slot.before();
   const tee = teeFor(Boolean(casKey) || inv.e2e);
-  const spawnEnv = { ...process.env, ...jobEnv({ lane, tier, goThreads, goMemLimit, workers: bunParallel }) };
+  const spawnEnv = {
+    ...process.env,
+    ...jobEnv({ lane, tier, goThreads, goMemLimit, workers: bunParallel }),
+    ...(ceiling && slot.slotCount && configOf().PROCTOR_E2E_SLOTS ? { PROCTOR_E2E_ADMITTED: "1" } : {}),
+  };
   let { code, signal, usage } = await spawnJob(command, {
     slot,
     env: spawnEnv,

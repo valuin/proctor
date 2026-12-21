@@ -78,7 +78,7 @@ if [ -z "$PROCTOR_JOB" ] && [ -z "$endless" ]; then
   case "$name" in
     bun)
       case "$1" in
-        test) route=1 ;;
+        test | run-e2e.ts | */run-e2e.ts) route=1 ;;
         x | exec) verifies "${2##*/}" "$3" && route=1 ;;
         run | --filter | -F | --filter=*)
           # The script `bun [--filter x] run [--filter x] <script>` names, as invocationOf() in src/invocation.ts reads it.
@@ -103,7 +103,7 @@ if [ -z "$PROCTOR_JOB" ] && [ -z "$endless" ]; then
           # (SERVICE_SUFFIXES and SCRIPTS in src/invocation.ts).
           case "$script" in
             *:watch | *:up | *:down | *:status | *:start | *:stop) ;;
-            check | check:* | test | test:* | typecheck | typecheck:* | lint | lint:* | e2e | e2e:* | build | build:* | knip) route=1 ;;
+            run-e2e.ts | */run-e2e.ts | check | check:* | test | test:* | typecheck | typecheck:* | lint | lint:* | e2e | e2e:* | build | build:* | knip) route=1 ;;
           esac
           ;;
       esac

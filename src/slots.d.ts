@@ -29,6 +29,7 @@ export function takeSlot(options?: {
   count?: number | (() => number);
   root?: string;
   priority?: number;
+  ready?: () => boolean;
 }): Promise<SlotRelease>;
 
 /**

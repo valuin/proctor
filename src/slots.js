@@ -90,11 +90,11 @@ const noSlot = Object.assign(() => {}, { adopt: () => {} });
  * Waits for one of `count` slots (default `defaultSlotCount()`; 0 turns the
  * budget off) and returns its release. Pass `priority` (estimated work in ms,
  * lower runs first) for SRPT ordering with anti-starvation aging.
- * @param {{ count?: number | (() => number), root?: string, priority?: number }} [options]
+ * @param {{ count?: number | (() => number), root?: string, priority?: number, ready?: () => boolean }} [options]
  * Every held slot counts against `count`, also one above a cap that has since shrunk.
  * @returns {Promise<SlotRelease>}
  */
-export async function takeSlot({ count = defaultSlotCount(), root = SLOTS_ROOT, priority = DEFAULT_PRIORITY_MS } = {}) {
+export async function takeSlot({ count = defaultSlotCount(), root = SLOTS_ROOT, priority = DEFAULT_PRIORITY_MS, ready } = {}) {
   const countNow = typeof count === "function" ? count : () => count;
   if (countNow() === 0) return noSlot;
   mkdirSync(root, { recursive: true });
@@ -133,7 +133,7 @@ export async function takeSlot({ count = defaultSlotCount(), root = SLOTS_ROOT, 
         canTry = ahead === 0 || ahead < freeEst;
       }
 
-      if (canTry && freeEst > 0) {
+      if (canTry && freeEst > 0 && (!ready || ready())) {
         // Start at a random slot so equal-priority waiters don't all race for slot 0.
         const offset = Math.floor(Math.random() * n);
         for (let i = 0; i < n; i++) {

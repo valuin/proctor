@@ -54,6 +54,13 @@ test("anything that isn't a verification script goes straight to bun", () => {
   expect(logged()).toEqual([]);
 });
 
+test("a Bun browser wrapper is a gate only in command position", () => {
+  for (const args of [["scripts/run-e2e.ts"], ["run", "./scripts/run-e2e.ts"], ["helper.ts", "scripts/run-e2e.ts"]]) {
+    expect(standIn("bun", args).status).toBe(0);
+  }
+  expect(logged().map(line => line.tier)).toEqual(["gate", "gate"]);
+});
+
 test("a build runs through proctor", () => {
   const result = bun(["run", "build"]);
   expect(result.stdout).toContain("built");

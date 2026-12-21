@@ -63,6 +63,7 @@ export async function enterSlot({
   lane,
   priority,
   e2e = false,
+  e2eMaxLoad,
   role,
   tier,
   cmd,
@@ -70,6 +71,7 @@ export async function enterSlot({
   lane: Lane;
   priority?: number;
   e2e?: boolean;
+  e2eMaxLoad?: number | undefined;
   role: Role;
   tier: GateTier;
   cmd: string;
@@ -80,7 +82,19 @@ export async function enterSlot({
   let adopt = (_keeper: Keeper) => {};
   let slotCount: number | undefined;
   if (policy) {
-    const leaveE2e = e2e ? await takeSlot({ count: configOf().PROCTOR_E2E_SLOTS, root: slotsRoot("e2e"), priority }) : undefined;
+    let blockedAt: number | undefined;
+    const ready = () => {
+      if (!e2eMaxLoad || e2eMaxLoad < 0 || (loadavg()[1] ?? 0) <= e2eMaxLoad) return true;
+      if (!blockedAt) {
+        blockedAt = Date.now();
+        process.stderr.write(`[proctor] waiting for five-minute load <= ${e2eMaxLoad} before browser admission\n`);
+      } else if (Date.now() - blockedAt >= 900_000) {
+        process.stderr.write("[proctor] load stayed high for 15 minutes, browser did not start\n");
+        process.exit(75);
+      }
+      return false;
+    };
+    const leaveE2e = e2e ? await takeSlot({ count: configOf().PROCTOR_E2E_SLOTS, root: slotsRoot("e2e"), priority, ready }) : undefined;
     let sampledAt = 0;
     let count = policy.min;
     const countNow = () => {
@@ -263,6 +277,11 @@ export function appendLog(line: Record<string, unknown>) {
   try {
     mkdirSync(home, { recursive: true });
     appendFileSync(logFile, `${JSON.stringify(line)}\n`);
+    const receipt = configOf().PROCTOR_RECEIPT;
+    if (receipt) {
+      const { remote, waitMs, ms, exit, signal, fallback } = line;
+      appendFileSync(receipt, JSON.stringify({ remote, waitMs, ms, exit, signal, fallback }) + "\n", { mode: 0o600 });
+    }
     if (
       typeof line.repo === "string" &&
       typeof line.cmd === "string" &&
