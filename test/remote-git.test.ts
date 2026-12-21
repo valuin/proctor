@@ -192,6 +192,22 @@ exec @ARGV;
     expect(readFileSync(path.join(repo, ".git", "index")).equals(before)).toBe(true);
   });
 
+  test("the report separates execution, preflight and unreachable hosts without changing results", () => {
+    const file = path.join(home, "report");
+    const env = { PROCTOR_REMOTE_REPORT: file };
+    const report = () => JSON.parse(readFileSync(file, "utf8"));
+    expect(run(["sh", "-c", "sleep 0.05; exit 1"], env).status).toBe(1);
+    expect(report()).toMatchObject({ stage: "execution", mode: "pack", retries: [] });
+    expect(report().executionMs).toBeGreaterThanOrEqual(40);
+    expect(report().startupMs).toBeGreaterThanOrEqual(report().connectMs);
+    expect(run(["missing-binary-for-test"], env).status).toBe(75);
+    expect(report()).toMatchObject({ stage: "sync", reason: "nobin" });
+    expect(report().executionMs).toBeUndefined();
+    expect(run(["true"], { ...env, PROCTOR_REMOTE_SSH: "/usr/bin/false", PROCTOR_REMOTE_WAKE: "" }).status).toBe(75);
+    expect(report()).toMatchObject({ stage: "connect", reason: "unreachable" });
+    expect(run(["true"], { PROCTOR_REMOTE_REPORT: home }).status).toBe(0);
+  });
+
   test("a started program exiting 75 cannot trigger local fallback", () => {
     const result = run(["sh", "-c", "exit 75"]);
     expect(result.status).toBe(1);
@@ -284,6 +300,18 @@ exec @ARGV;
     expect(res.stdout.trim()).toBe("1000000");
   });
 
+  test("a frozen install failure never counts as execution", () => {
+    writeFileSync(path.join(repo, "bun.lock"), "{}\n");
+    writeFileSync(path.join(home, "bin", "bun"), "#!/bin/sh\necho frozen; exit 1\n");
+    const file = path.join(home, "install.report");
+    const result = run(["true"], { PROCTOR_REMOTE_REPORT: file });
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe("frozen\n");
+    const report = JSON.parse(readFileSync(file, "utf8"));
+    expect(report.stage).toBe("install");
+    expect(report.executionMs).toBeUndefined();
+  });
+
   test("bun install runs again only when bun.lock or a package.json changed", () => {
     writeFileSync(path.join(repo, "bun.lock"), "{}\n");
     writeFileSync(path.join(repo, "package.json"), '{ "name": "app" }\n');
@@ -300,13 +328,19 @@ exec @ARGV;
   test("the host runs only so many jobs at once, and the next one waits there for a slot", { timeout: 30_000 }, async () => {
     git("worktree", "add", "-q", "--detach", path.join(home, "other"));
     const log = path.join(home, "log");
+    // Hold the first slot until the second client actually observes contention.
+    const release = path.join(home, "release");
     const job = (worktree: string, name: string) =>
       new Promise<string>((resolve) => {
-        const child = spawn(program, [worktree, "--", "sh", "-c", `echo ${name}-start >>${log}; sleep 1; echo ${name}-end >>${log}`], {
-          env: { ...process.env, PROCTOR_REMOTE_HOST: "box", PROCTOR_REMOTE_SSH: ssh, PROCTOR_REMOTE_CACHE: path.join(home, "cache"), PROCTOR_REMOTE_SLOTS: "1" },
+        const wait = name === "a" ? `i=0; while [ ! -f "${release}" ] && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i+1)); done` : ":";
+        const child = spawn(program, [worktree, "--", "sh", "-c", `echo ${name}-start >>${log}; ${wait}; echo ${name}-end >>${log}`], {
+          env: { ...process.env, PROCTOR_REMOTE_HOST: "box", PROCTOR_REMOTE_SSH: ssh, PROCTOR_REMOTE_CACHE: path.join(home, "cache"), PROCTOR_REMOTE_SLOTS: "1", PROCTOR_REMOTE_REPORT: path.join(home, name + ".report") },
         });
         let err = "";
-        child.stderr.on("data", (chunk) => (err += chunk));
+        child.stderr.on("data", (chunk) => {
+          err += chunk;
+          if (name === "b" && err.includes("waiting for a slot")) writeFileSync(release, "");
+        });
         child.on("exit", () => resolve(err));
       });
     const first = job(repo, "a");
@@ -314,6 +348,7 @@ exec @ARGV;
     const second = await job(path.join(home, "other"), "b");
     await first;
     expect(second).toContain("waiting for a slot on box");
+    expect(JSON.parse(readFileSync(path.join(home, "b.report"), "utf8")).slotWaitMs).toBeGreaterThan(0);
     expect(readFileSync(log, "utf8")).toBe("a-start\na-end\nb-start\nb-end\n");
   });
 

@@ -7,8 +7,8 @@
 // - Real XNU memory pressure (`pressureTier`) drives dynamic slot scaling.
 //
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { closeSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { closeSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -20,6 +20,31 @@ import { findGitDirs } from "./hash.ts";
 import type { Invocation } from "./invocation.ts";
 import type { PressureTier } from "./pressure.ts";
 import { jsonLines, readJson, writeAtomic } from "./store.ts";
+
+// One CLI invocation may emit a remote attempt followed by its local fallback.
+export const runId = randomBytes(16).toString("hex");
+
+function identifyBuild() {
+  const root = new URL("../", import.meta.url);
+  const { version, build } = JSON.parse(readFileSync(new URL("package.json", root), "utf8"));
+  if (build) return { version, revision: build.revision, digest: build.digest };
+  const hash = createHash("sha256");
+  for (const name of readdirSync(new URL("src/", root)).sort()) {
+    if (/\.[jt]s$/.test(name)) hash.update(name).update(readFileSync(new URL("src/" + name, root)));
+  }
+  let revision: string | undefined;
+  if (import.meta.url.endsWith(".ts")) {
+    try {
+      revision = execFileSync("git", ["--git-dir=.git", "rev-parse", "HEAD"], { cwd: root, encoding: "utf8", stdio: "pipe", timeout: 1000 }).trim();
+    } catch { /* A standalone copy has no checkout. */ }
+  }
+  return { version, revision, digest: hash.digest("hex") };
+}
+
+// Capture at process start. The checkout or installation can change during a long job.
+export function proctorBuild() {
+  try { return identifyBuild(); } catch { return undefined; }
+}
 
 /** Whether a background job runs under `taskpolicy -c utility`. */
 export const Arm = v.picklist(["clamp", "none"]);

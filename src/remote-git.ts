@@ -53,7 +53,8 @@ import * as v from "valibot";
 
 import { type Config, configOf } from "./config.ts";
 import { git as gitRaw, ignoredInputs } from "./hash.ts";
-import { NOT_STARTED } from "./remote.ts";
+import { proctorBuild } from "./runs.ts";
+import { NOT_STARTED, type RemoteReport } from "./remote.ts";
 import { readJson, writeAtomic } from "./store.ts";
 
 const HISTORY_DEPTH = 30;
@@ -247,7 +248,7 @@ if [ -f bun.lock ]; then
       PROCTOR_GIT_TOKEN=$token GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0= GIT_CONFIG_KEY_1=credential.helper GIT_CONFIG_VALUE_1=$helper GIT_CONFIG_KEY_2="url.https://$token_host/.insteadOf" GIT_CONFIG_VALUE_2="ssh://git@$token_host/" GIT_CONFIG_KEY_3="url.https://$token_host/.insteadOf" GIT_CONFIG_VALUE_3="git@$token_host:" bun install --frozen-lockfile >.proctor-install.log 2>&1
     else
       bun install --frozen-lockfile >.proctor-install.log 2>&1
-    fi || { cat .proctor-install.log; exit 1; }
+    fi || { echo "${HEADER}install"; cat .proctor-install.log; exit 1; }
     echo "$deps" >.git/proctor-deps
   fi
 fi
@@ -379,6 +380,7 @@ function runOnce({
   limitMs,
   silentMs,
   children,
+  report,
   onSynced,
 }: {
   ssh: string[];
@@ -390,6 +392,7 @@ function runOnce({
   limitMs: number;
   silentMs: number;
   children: Set<ChildProcess>;
+  report: RemoteReport;
   onSynced: () => void;
 }): Promise<{ again: "resync" | "nofetch" | "nobin" | "lost" | "slow" } | { again: undefined; code: number; signal: NodeJS.Signals | null }> {
   const child = spawn(ssh[0] ?? "ssh", [...ssh.slice(1), host, command], { stdio: ["pipe", "pipe", "pipe"] });
@@ -413,6 +416,14 @@ function runOnce({
 
   let again: "resync" | "nofetch" | "nobin" | "slow" | undefined;
   let waiting = false;
+  // Measure observed waits on the client clock. Repeated heartbeat lines extend one interval.
+  let waitSince: number | undefined;
+  function finishWait() {
+    if (waitSince === undefined) return;
+    const key = report.stage === "slot" ? "slotWaitMs" : "worktreeWaitMs";
+    report[key] += Math.round(performance.now() - waitSince);
+    waitSince = undefined;
+  }
   let deadline: ReturnType<typeof setTimeout> | undefined;
   // What the run was doing when the host last sent anything: the job's stderr and stdout both count,
   // since a test runner may print only to stderr. Waiting for a slot is left out, as it can rightly
@@ -426,6 +437,7 @@ function runOnce({
           if (waiting && started === undefined) return void (heard = Date.now());
           if (Date.now() - heard < silentMs) return;
           silent = true;
+          report.reason = "silent";
           process.stderr.write(
             `proctor remote: nothing from ${host} for ${Math.round(silentMs / 1000)}s while ${stage}, so the run was stopped (PROCTOR_REMOTE_SILENT_LIMIT)\n`,
           );
@@ -447,7 +459,10 @@ function runOnce({
       const end = head.indexOf(10);
       if (end === -1 && head.length < 4096) return;
       const line = end === -1 ? "" : head.subarray(0, end).toString("utf8");
+      const waitStage = line === `${HEADER}wait` ? "slot" : line === `${HEADER}held` ? "worktree" : undefined;
+      if (waitStage !== report.stage) finishWait();
       if (line === `${HEADER}recv`) {
+        report.stage = "sync";
         stage = "the host was receiving the files";
         // The remote reads the pack from here on: on a link too slow to send it in time, the
         // job would wait longer for its files than it takes to run anywhere.
@@ -462,18 +477,23 @@ function runOnce({
         head = head.subarray(end + 1);
         continue;
       }
-      if (line === `${HEADER}wait` || line === `${HEADER}held`) {
+      if (waitStage) {
         if (!waiting) {
           const what = line === `${HEADER}wait` ? "a slot" : "the job before this one in the same worktree";
           process.stderr.write(`[proctor remote] waiting for ${what} on ${host}\n`);
         }
+        report.stage = waitStage;
+        waitSince ??= performance.now();
         waiting = true;
         head = head.subarray(end + 1);
         continue;
       }
       const rest = line.startsWith(HEADER) ? head.subarray(end + 1) : head;
       head = undefined;
-      if (line === `${HEADER}resync`) again = "resync";
+      if (line === `${HEADER}install`) {
+        report.stage = "install";
+        report.reason = "install";
+      } else if (line === `${HEADER}resync`) again = "resync";
       else if (line === `${HEADER}nofetch`) again = "nofetch";
       else if (line.startsWith(`${HEADER}nobin `)) {
         again = "nobin";
@@ -499,6 +519,7 @@ function runOnce({
       resolve({ again: undefined, code: 255, signal: null });
     });
     child.on("close", (code, signal) => {
+      finishWait();
       clearTimeout(deadline);
       clearInterval(beat);
       clearInterval(watch);
@@ -582,22 +603,51 @@ async function main(raw: string[], env: NodeJS.ProcessEnv): Promise<number> {
     process.stderr.write("proctor remote: set PROCTOR_REMOTE_HOST\n");
     return 2;
   }
-  // The remote script takes off, auto or a count of at least 1.
-  const slots = config.PROCTOR_REMOTE_SLOTS === 0 ? "off" : String(config.PROCTOR_REMOTE_SLOTS);
-  const limit = config.PROCTOR_REMOTE_UPLOAD_LIMIT;
-  const timing = config.PROCTOR_REMOTE_TIMING;
-  const marks = [Date.now()];
+  const report: RemoteReport = {
+    stage: "connect", connectMs: 0, snapshotMs: 0, startupMs: 0, retries: [], slotWaitMs: 0, worktreeWaitMs: 0,
+    adapterDigest: !probe && config.PROCTOR_REMOTE_REPORT ? proctorBuild()?.digest : undefined,
+  };
+  const start = performance.now();
+  try {
+    return await execute(worktreeArg, argv, config, host, probe, report, start);
+  } finally {
+    const elapsed = Math.round(performance.now() - start);
+    if (report.stage === "execution") {
+      report.executionMs = elapsed - report.startupMs;
+      if (config.PROCTOR_REMOTE_TIMING) {
+        const { connectMs, snapshotMs, startupMs, mode, executionMs } = report;
+        const syncMs = Math.max(0, startupMs - connectMs - snapshotMs);
+        process.stderr.write(`[proctor remote] connect ${connectMs}ms snapshot ${snapshotMs}ms sync(${mode}) ${syncMs}ms job ${executionMs}ms\n`);
+      }
+    } else report.startupMs = elapsed;
+    if (!probe && config.PROCTOR_REMOTE_REPORT) {
+      try { writeAtomic(config.PROCTOR_REMOTE_REPORT, JSON.stringify(report), { mode: 0o600 }); }
+      catch { /* Optional telemetry must never change fallback or exit status. */ }
+    }
+  }
+}
+
+async function execute(worktreeArg: string, argv: string[], config: Config, host: string, probe: boolean, report: RemoteReport, start: number) {
   const ssh = sshArgv(config);
-  if (!connect(ssh, host, config.PROCTOR_REMOTE_WAKE)) {
+  const establish = () => {
+    report.stage = "connect";
+    const t = performance.now();
+    const ok = connect(ssh, host, config.PROCTOR_REMOTE_WAKE);
+    report.connectMs += Math.round(performance.now() - t);
+    if (!ok) report.reason = "unreachable";
+    return ok;
+  };
+  if (!establish()) {
     process.stderr.write(`proctor remote: ${host} does not answer\n`);
     return NOT_STARTED;
   }
-  marks.push(Date.now());
   if (probe) {
     const label = config.PROCTOR_REMOTE_RUNTIME_HOST ?? host;
     return spawnSync(ssh[0] ?? "ssh", [...ssh.slice(1), host, runtimeCommand(label, argv[0] ?? "")], { stdio: "inherit" }).status ?? 255;
   }
-
+  const slots = config.PROCTOR_REMOTE_SLOTS === 0 ? "off" : String(config.PROCTOR_REMOTE_SLOTS);
+  const limit = config.PROCTOR_REMOTE_UPLOAD_LIMIT;
+  report.stage = "snapshot";
   const worktree = realpathSync(worktreeArg);
   const common = await git(worktree, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
   const repo = path.basename(path.dirname(common));
@@ -629,6 +679,8 @@ async function main(raw: string[], env: NodeJS.ProcessEnv): Promise<number> {
 
   const tried = new Set<string>();
   for (;;) {
+    report.stage = "snapshot";
+    const snapshot = performance.now();
     const asking = fetching ? pushedBase(worktree) : Promise.resolve({ sha: "", url: "" });
     // The token is asked for alongside the snapshot. The remote fetches with it and installs
     // dependencies from git with it, so a run that doesn't fetch still needs it.
@@ -647,7 +699,9 @@ async function main(raw: string[], env: NodeJS.ProcessEnv): Promise<number> {
     const edges = moved && pushed.sha ? pushedEdges(await git(worktree, ["rev-list", "--boundary", sha, `^${pushed.sha}`]), pushed.sha) : [];
     const plan = planSync({ last, tree, sha, tails, pushed: edges });
     const token = await minting;
-    marks.push(Date.now());
+    report.snapshotMs += Math.round(performance.now() - snapshot);
+    report.mode = plan.mode;
+    report.stage = "sync";
     const command = remoteCommand({
       dir: `proctor/${repo}/${name}`,
       base: last?.tree,
@@ -673,12 +727,15 @@ async function main(raw: string[], env: NodeJS.ProcessEnv): Promise<number> {
       limitMs: limit * 1000,
       silentMs: config.PROCTOR_REMOTE_SILENT_LIMIT * 1000,
       children,
+      report,
       onSynced: () => {
-        marks.push(Date.now());
+        report.stage = "execution";
+        report.startupMs = Math.round(performance.now() - start);
         writeAtomic(stateFile, JSON.stringify({ host, tree, sha }));
       },
     });
     if (stopped) return reraise(stopped), 128;
+    if (result.again) report.reason = result.again;
     if (result.again === "slow") {
       process.stderr.write(`proctor remote: the upload to ${host} took over ${limit}s, so the job did not start there\n`);
       return NOT_STARTED;
@@ -689,7 +746,8 @@ async function main(raw: string[], env: NodeJS.ProcessEnv): Promise<number> {
       // anew (a paused host keeps the old one).
       if (tried.has(result.again)) return NOT_STARTED;
       tried.add(result.again);
-      marks.length = 2;
+      report.retries.push(result.again);
+      delete report.reason;
       if (result.again === "resync") {
         last = undefined;
         rmSync(stateFile, { force: true });
@@ -700,16 +758,12 @@ async function main(raw: string[], env: NodeJS.ProcessEnv): Promise<number> {
       } else {
         // `stop`, not `exit`: other runs' jobs on the old connection keep going, new ones get a new one.
         master(ssh, host, "stop");
-        if (!connect(ssh, host, config.PROCTOR_REMOTE_WAKE)) {
+        if (!establish()) {
           process.stderr.write(`proctor remote: ${host} does not answer\n`);
           return NOT_STARTED;
         }
       }
       continue;
-    }
-    if (timing && marks.length === 4) {
-      const [t0 = 0, t1 = 0, t2 = 0, t3 = 0] = marks;
-      process.stderr.write(`[proctor remote] connect ${t1 - t0}ms snapshot ${t2 - t1}ms sync(${plan.mode}) ${t3 - t2}ms job ${Date.now() - t3}ms\n`);
     }
     if (result.signal) return reraise(result.signal), 128;
     return result.code;

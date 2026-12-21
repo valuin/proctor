@@ -21,7 +21,7 @@ import { forwardedAfter, globToRegExp, readPackage, tokenizeSimpleCommand, toPos
 import { configOf } from "./config.ts";
 import { LOCKFILES, SKIP_DIRS } from "./hash.ts";
 import { spawnJob } from "./job.ts";
-import { NOT_STARTED, remoteArgvOf, runRemote } from "./remote.ts";
+import { type RemoteResult, NOT_STARTED, remoteArgvOf, runRemote } from "./remote.ts";
 import { type Invocation, invocationOf, toolName } from "./invocation.ts";
 import { type GitPlace, lastFailOf } from "./runs.ts";
 import { readJson, writeAtomic } from "./store.ts";
@@ -526,6 +526,7 @@ export async function runHybridPlaywright({
   localMs: number;
   remoteMs: number;
   fallbacks: number;
+  attempts: (RemoteResult & { shard: number })[];
   shards: Array<{ shard: string; where: "local" | "remote" | "fallback-local"; exit: number; ms: number }>;
 }> {
   const started = Date.now();
@@ -533,6 +534,7 @@ export async function runHybridPlaywright({
   const remoteBase = invocationOf(remoteArgvOf(inv));
 
   const shardResults: Array<{ shard: string; where: "local" | "remote" | "fallback-local"; exit: number; ms: number }> = [];
+  const attempts: (RemoteResult & { shard: number })[] = [];
   let fallbacks = 0;
 
   // Run local shards sequentially on the laptop (preserving local slot budget) while remote shards run concurrently.
@@ -563,6 +565,7 @@ export async function runHybridPlaywright({
         prefixStream(child.stdout, process.stdout, tag);
         prefixStream(child.stderr, process.stderr, tag);
         const res = await done;
+        attempts.push({ shard: idx, ...res });
         if (res.exit === NOT_STARTED && !res.signal) {
           fallbacks++;
           fallbackQueue.push(idx);
@@ -583,7 +586,7 @@ export async function runHybridPlaywright({
   }
 
   const exit = shardResults.find((r) => r.exit !== 0)?.exit ?? 0;
-  return { exit, ms: Date.now() - started, localMs, remoteMs: remote.ms, fallbacks, shards: shardResults };
+  return { exit, ms: Date.now() - started, localMs, remoteMs: remote.ms, fallbacks, attempts, shards: shardResults };
 }
 
 /**

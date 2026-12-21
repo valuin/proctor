@@ -1,5 +1,6 @@
 // The order every run follows, written once: replay a stored pass or claim its key, wait for a
 // slot, spawn with output teed and signals forwarded, settle the verdict, log one line, exit.
+import { randomBytes } from "node:crypto";
 import { appendFileSync, closeSync, mkdirSync, openSync, writeSync } from "node:fs";
 import { availableParallelism, constants, loadavg } from "node:os";
 import path from "node:path";
@@ -12,7 +13,7 @@ import { dropVerdict, pruneLogs, readVerdict, runClaimFile, type VerdictKey, wri
 import { type CasMode, configOf, GateTier, Lane, Role } from "./config.ts";
 import { acquire, liveLeases, type Lease, stillHeld, waitForDirChange } from "./lease.js";
 import { goMemLimitFor, processSnapshotAsync, sampleMemoryPressure } from "./pressure.ts";
-import { Arm, armOf, type GitPlace, goThreadsFor, proctorHome, recordCmdDuration, slotCountFor, type SlotPolicy, slotPolicyForLane } from "./runs.ts";
+import { proctorBuild, runId, Arm, armOf, type GitPlace, goThreadsFor, proctorHome, recordCmdDuration, slotCountFor, type SlotPolicy, slotPolicyForLane } from "./runs.ts";
 import { countHeldSlots, takeSlot } from "./slots.js";
 import { type Keeper, spawnTree, type TreeExit } from "./tree.js";
 
@@ -273,7 +274,9 @@ export async function spawnJob(
 
 export const exitCodeOf = (code: number | null, signal: NodeJS.Signals | null) => code ?? 128 + (signal ? constants.signals[signal] : 1);
 
+const build = proctorBuild();
 export function appendLog(line: Record<string, unknown>) {
+  line = { runId, proctor: build, ...line, attemptId: line.attemptId ?? randomBytes(8).toString("hex") };
   try {
     mkdirSync(home, { recursive: true });
     appendFileSync(logFile, `${JSON.stringify(line)}\n`);

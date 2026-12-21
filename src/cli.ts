@@ -66,11 +66,15 @@ const preloadFile = path.join(path.dirname(cliFile), `preload${path.extname(cliF
 type Job = {
   queued: Date; cmd: string; inv: Invocation; cwd: string; place: GitPlace | undefined;
   role: Role; lane: Lane; explicitLane: boolean; tier: GateTier;
+  remoteCooldown?: true;
   casMode: CasMode; casDir: string; eligible: boolean; followUpArgv?: string[];
 };
 type WorktreeJob = Job & { place: GitPlace };
 
-const headOf = (job: Job) => runHead({ ...job, argv: job.inv.argv });
+const headOf = (job: Job) => ({
+  ...runHead({ ...job, argv: job.inv.argv }),
+  remoteCooldown: job.remoteCooldown,
+});
 type Slot = Awaited<ReturnType<typeof enterSlot>>;
 type Before = ReturnType<Slot["before"]>;
 
@@ -249,6 +253,7 @@ async function run(raw: string[]) {
     // PROCTOR_REMOTE instead, before any local warm service, RTS, CAS or slot is taken for it.
     const { PROCTOR_REMOTE: program, PROCTOR_REMOTE_HOST: host } = configOf();
     const cooling = program && !opts.remote && remoteCooldown(home, program, host).active();
+    if (cooling) job.remoteCooldown = true;
     const reason = cooling ? undefined : remoteReasonOf({
       repo: place.repo,
       lane: job.lane,
@@ -339,7 +344,7 @@ async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
   // remoteReasonOf sent the job here only with PROCTOR_REMOTE set.
   const program = config.PROCTOR_REMOTE!;
   const argv = injectBunParallel(invocationOf(remoteArgvOf(bunTestOfScript(job.inv, job.cwd))), config.PROCTOR_REMOTE_CORES);
-  const head = { ...runHead({ ...job, argv }), remote: reason };
+  const prepare = performance.now();
   // Overlap the remote `--runtime` round trip with local working-tree hashing so network RTT hides behind git/stat.
   const [remote, preSnap] = job.eligible
     ? await Promise.all([
@@ -358,6 +363,7 @@ async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
         ? await rekey()
         : undefined;
   const claim = casKey ? await replayOrClaim({ casKey, casMode, casDir }) : undefined;
+  const head = { ...runHead({ ...job, argv }), remote: reason, prepareMs: Math.round(performance.now() - prepare) };
   if (claim?.replay) exitReplayed({ ...head, cas: claim.replay.joined ? "joined" : "hit", casKey }, claim.replay);
 
   const why = WHY_REMOTE[reason];
@@ -393,9 +399,7 @@ async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
     ...(casKey && { casKey }),
     ...(tee?.logPath && { logPath: tee.logPath }),
     waitMs: 0,
-    ms: result.ms,
-    exit: result.exit,
-    signal: result.signal,
+    ...result,
     cores: availableParallelism(),
     ...(fallBack && { fallback: "local" }),
   });
@@ -445,6 +449,7 @@ async function runOnHybrid(job: WorktreeJob): Promise<never> {
       localMs: result.localMs,
       remoteMs: result.remoteMs,
       fallbacks: result.fallbacks,
+      attempts: result.attempts,
       shards: result.shards,
     },
     waitMs: slot.started.getTime() - job.queued.getTime(),
