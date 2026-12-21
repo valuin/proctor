@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { arches, cli, compare, stable } from "./release.ts";
@@ -15,7 +16,8 @@ type Package = { name: string; version: string; file: string; integrity: string 
 export function inspect(dir: string, version: string) {
   const helpers = arches.map(arch => `${cli}-win32-${arch}`);
   return [...helpers, cli].map((name, i) => {
-    const file = `${dir}/${name.slice(1).replace("/", "-")}-${stable(version)}.tgz`;
+    // npm interprets a bare directory/file pair as GitHub shorthand.
+    const file = resolve(dir, `${name.slice(1).replace("/", "-")}-${stable(version)}.tgz`);
     const tar = (...args: string[]) => execFileSync("tar", args, { encoding: "utf8" });
     const pkg = JSON.parse(tar("-xOzf", file, "package/package.json"));
     assert.equal(pkg.name, name);
