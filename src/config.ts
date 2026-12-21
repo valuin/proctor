@@ -57,6 +57,8 @@ const CommaList = v.pipe(
 const Env = v.object({
   // Where things live.
   PROCTOR_HOME: v.optional(v.string()),
+  /** Optional per-gate JSONL timing record. Never includes the command or environment. */
+  PROCTOR_RECEIPT: v.optional(v.string()),
   PROCTOR_CAS_DIR: v.optional(v.string()),
   PROCTOR_TRACE_DIR: v.optional(v.string()),
   PROCTOR_WORKTREE: v.optional(v.string()),

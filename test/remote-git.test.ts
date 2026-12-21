@@ -192,6 +192,12 @@ exec @ARGV;
     expect(readFileSync(path.join(repo, ".git", "index")).equals(before)).toBe(true);
   });
 
+  test("a started program exiting 75 cannot trigger local fallback", () => {
+    const result = run(["sh", "-c", "exit 75"]);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("refusing local replay");
+  });
+
   test("a later run sends only what changed: an edit, a rename and a removed file", () => {
     expect(run(["true"]).status).toBe(0);
     expect(run(["true"]).stderr).toContain("sync(none)");

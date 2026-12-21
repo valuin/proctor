@@ -301,6 +301,8 @@ test("with one slot, a second run waits for the first and logs the wait", async 
 test("e2e names e2e scripts and playwright test, but not a script that only serves", () => {
   for (const argv of [
     ["bun", "run", "e2e"],
+    ["bun", "scripts/run-e2e.ts"],
+    ["bun", "run", "./apps/web/scripts/run-e2e.ts"],
     ["bun", "run", "--filter", "web", "e2e:isolated", "--", "--last-failed"],
     ["/opt/bin/playwright", "test"],
     ["bunx", "--bun", "playwright", "test", "e2e/login.e2e.ts"],
@@ -315,6 +317,7 @@ test("e2e names e2e scripts and playwright test, but not a script that only serv
     ["bun", "run", "e2e:serve"],
     ["bun", "run", "test"],
     ["bun", "test", "playwright", "test"],
+    ["bun", "test", "scripts/run-e2e.ts"],
     ["npx", "playwright", "install"],
   ]) {
     expect(invocationOf(argv).e2e).toBe(false);

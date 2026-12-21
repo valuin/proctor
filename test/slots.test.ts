@@ -16,6 +16,17 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
+test("an admission check waits without occupying a slot", async () => {
+  let ready = false;
+  const pending = takeSlot({ root, count: 1, ready: () => ready });
+  await Bun.sleep(100);
+  expect(countHeldSlots(root)).toBe(0);
+  ready = true;
+  const release = await pending;
+  expect(countHeldSlots(root)).toBe(1);
+  release();
+});
+
 const settled = async <T>(promise: Promise<T>, ms = 400) =>
   Promise.race([promise.then(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), ms))]);
 

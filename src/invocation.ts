@@ -105,11 +105,12 @@ export function invocationOf(argv: string[], platform: NodeJS.Platform = process
   const sub = argv[1] ?? "";
   const script = PACKAGE_MANAGERS.has(tool) ? scriptOf(argv) : undefined;
   const launches = launchesOf(tool, argv, platform);
-  const e2e = script
+  const wrapper = tool === "bun" && path.win32.basename(script?.name ?? sub) === "run-e2e.ts";
+  const e2e = wrapper || (script
     ? inFamily(script.name, "e2e") && !script.name.endsWith(":serve")
-    : launches?.tool === "playwright" && argv[launches.at + 1] === "test";
+    : launches?.tool === "playwright" && argv[launches.at + 1] === "test");
   const exe = exeName(argv[0] ?? "", platform);
-  const routed = routedOf(argv, exe, sub, script, platform);
+  const routed = routedOf(argv, exe, sub, script, platform, wrapper);
   return { argv, tool, exe, sub, script, launches, namedLane: namedLaneOf(tool, sub, script, launches), e2e, routed };
 }
 
@@ -181,7 +182,7 @@ function namedLaneOf(tool: string, sub: string, script: Invocation["script"], la
   return (script && scriptRule(script.name)?.lane) ?? "heavy";
 }
 
-function routedOf(argv: string[], exe: string, sub: string, script: Invocation["script"], platform: NodeJS.Platform): boolean {
+function routedOf(argv: string[], exe: string, sub: string, script: Invocation["script"], platform: NodeJS.Platform, wrapper: boolean): boolean {
   if (argv.slice(1).some((word) => ENDLESS_FLAGS.has(word))) return false;
   // The shim's own reading of the tool, which `launches` improves on: the first word after
   // `bunx`/`npx` that isn't a flag (a `--package` value too), and the word right after `bun x`.
@@ -195,7 +196,7 @@ function routedOf(argv: string[], exe: string, sub: string, script: Invocation["
     return toolAt > 0 && rule !== undefined && (rule.routedWith === undefined || argv[toolAt + 1] === rule.routedWith);
   }
   if (exe !== "bun") return false;
-  if (sub === "test") return true;
+  if (wrapper || sub === "test") return true;
   const name = script?.name;
   return name !== undefined && Boolean(scriptRule(name)?.routed) && !SERVICE_SUFFIXES.some((suffix) => name.endsWith(suffix));
 }

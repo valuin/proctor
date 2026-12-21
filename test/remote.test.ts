@@ -171,6 +171,13 @@ describe("proctor run with a remote heavy lane", () => {
       },
     });
 
+  test("remote browser jobs receive the remote worker budget", () => {
+    proctor(["--remote", "--", "bun", "scripts/run-e2e.ts"], { PROCTOR_REMOTE_CORES: "4" });
+    expect(JSON.parse(readFileSync(record, "utf8")).args).toEqual([
+      repo, "--", "env", "PROCTOR_WORKERS=4", "bun", "scripts/run-e2e.ts",
+    ]);
+  });
+
   test("hands the job to the program from the same folder, and logs its exit", () => {
     const res = proctor(["--lane", "heavy", "--", "bun", "test", "a.test.ts"], {
       PROCTOR_REMOTE_FORCE: "1",
@@ -263,6 +270,16 @@ describe("proctor run with a remote heavy lane", () => {
     expect(refused.stderr).toContain(`${path.basename(repo)} in PROCTOR_REMOTE_REPOS when that is set`);
   });
 
+  test("an SSH disconnect backs off without replaying the interrupted job", () => {
+    const adapter = path.join(home, "disconnected");
+    writeFileSync(adapter, "#!/bin/sh\nexit 255\n", { mode: 0o755 });
+    const run = () => proctor(["--lane", "heavy", "--", "sh", "-c", "echo here"], { PROCTOR_REMOTE: adapter, PROCTOR_REMOTE_FORCE: "1" });
+    const first = run();
+    expect(first.status).toBe(255);
+    expect(first.stdout).not.toContain("here");
+    expect(run().stdout).toContain("here");
+  });
+
   test("a job the program could not start runs here, unless it was sent with --remote", () => {
     const unstarted = path.join(home, "unstarted");
     writeFileSync(unstarted, "#!/bin/sh\necho 'box does not answer' >&2\nexit 75\n");
@@ -276,6 +293,9 @@ describe("proctor run with a remote heavy lane", () => {
     expect(lines.at(-1)).toMatchObject({ exit: 0 });
     expect(lines.at(-1).remote).toBeUndefined();
 
+    const next = proctor(["--lane", "heavy", "--", "sh", "-c", "echo next"], { PROCTOR_REMOTE: unstarted, PROCTOR_REMOTE_FORCE: "1" });
+    expect(next.stdout).toContain("next");
+    expect(next.stderr).not.toContain("running on");
     const asked = proctor(["--remote", "--", "sh", "-c", "echo here"], { PROCTOR_REMOTE: unstarted });
     expect(asked.status).toBe(75);
     expect(asked.stdout).not.toContain("here");

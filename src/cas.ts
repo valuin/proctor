@@ -34,7 +34,7 @@ export function verdictsDir(env: NodeJS.ProcessEnv = process.env): string {
 export function tierOf(inv: Invocation, env: NodeJS.ProcessEnv = process.env): GateTier {
   const set = configOf(env).PROCTOR_TIER;
   if (set) return set;
-  if (inv.tool === "playwright") return "gate";
+  if (inv.e2e || inv.tool === "playwright") return "gate";
   const script = inv.tool === "bun" ? inv.script?.name : undefined;
   return script !== undefined && (script === "land" || inFamily(script, "e2e")) ? "gate" : "inner";
 }

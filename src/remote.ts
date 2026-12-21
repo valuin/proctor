@@ -5,7 +5,10 @@
 // which is what a remote verdict is keyed on.
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import path from "node:path";
+import * as v from "valibot";
+import { readJson, writeAtomic } from "./store.ts";
 
 import { configOf, type Lane } from "./config.ts";
 import type { Invocation } from "./invocation.ts";
@@ -16,6 +19,19 @@ import { countHeldSlots, hasQueuedWaiters } from "./slots.js";
  * answer, or the upload took too long). Proctor then runs a job it sent on its own (not `--remote`) here.
  */
 export const NOT_STARTED = 75;
+
+// Share a short backoff across processes using the same remote adapter. A job that
+// lost contact after starting can be unsafe to repeat. Only 75 allows fallback.
+export function remoteCooldown(home: string, program: string, host: string | undefined) {
+  const key = createHash("sha256").update(JSON.stringify([program, host])).digest("hex");
+  const file = path.join(home, "remote", key + ".retry");
+  return {
+    active: () => (readJson(file, v.number()) ?? 0) > Date.now(),
+    record: (exit: number | null) => {
+      if (exit === NOT_STARTED || exit === 255) writeAtomic(file, String(Date.now() + 60_000));
+    },
+  };
+}
 
 /**
  * Why a job runs remotely: `proctor run --remote` (any lane), an e2e run of a repo in
