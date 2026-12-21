@@ -74,8 +74,7 @@ cargo build --release --target x86_64-pc-windows-msvc --bin proctor-helper
 CI (`.github/workflows/helper.yml`) runs all of it on `windows-latest`, cross-builds arm64, and
 uploads each binary as `npm/win32-<arch>/` with `bin/proctor-helper.exe` in place.
 
-## Publishing (manual, not automated)
+## Publishing
 
-Download the two CI artifacts into `npm/win32-x64/` and `npm/win32-arm64/`, then from each
-folder run `npm publish --access public`, before publishing `@valuinn/proctor` itself (its
-`optionalDependencies` pin the same version; `test/helper.test.ts` keeps the versions in step).
+The [release workflow](../docs/releases.md) tests both builds and publishes the Windows
+packages before the CLI. All three packages and the Rust crate share one version.

@@ -1,8 +1,11 @@
 name: test
 
 on:
-  push:
-    branches: [main]
+  workflow_call:
+    inputs:
+      pack:
+        type: boolean
+        default: false
   pull_request:
 
 permissions:
@@ -28,3 +31,11 @@ jobs:
       - run: bun test
       # The npm package runs compiled JS: build it and start the CLI from it.
       - run: sh scripts/build && node dist/src/proctor.js run -- true
+      - if: inputs.pack && runner.os == 'Linux'
+        run: npm pack ./dist
+      - if: inputs.pack && runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: proctor-cli
+          path: valuinn-proctor-*.tgz
+          if-no-files-found: error

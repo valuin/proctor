@@ -2,12 +2,9 @@ name: helper
 
 # Builds and tests native/ (proctor-helper). Windows x64 runs the unit and end-to-end tests;
 # arm64 is cross-built and checked. Each Windows job uploads its binary laid out as the platform
-# package expects (npm/win32-<arch>/bin/proctor-helper.exe), ready for a manual `npm publish`.
+# package expects (npm/win32-<arch>/bin/proctor-helper.exe), for the release workflow.
 on:
-  push:
-    branches:
-      - main
-    paths: [native/**, npm/**, .github/workflows/helper.yml]
+  workflow_call:
   pull_request:
     paths: [native/**, npm/**, .github/workflows/helper.yml]
   workflow_dispatch:

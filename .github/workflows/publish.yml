@@ -1,0 +1,163 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [dry-run, publish, propose]
+        default: dry-run
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    if: github.repository == 'valuin/proctor' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      version: ${{ steps.plan.outputs.version }}
+      helper: ${{ steps.plan.outputs.helper }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - id: plan
+        env:
+          BEFORE: ${{ github.event.before }}
+          MODE: ${{ inputs.mode }}
+        run: node scripts/release.ts "$MODE" "$BEFORE" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: plan
+    uses: ./.github/workflows/test.yml
+    with:
+      pack: ${{ needs.plan.outputs.mode == 'publish' || needs.plan.outputs.mode == 'dry-run' }}
+
+  helper:
+    needs: plan
+    if: needs.plan.outputs.helper == 'true'
+    uses: ./.github/workflows/helper.yml
+
+  propose:
+    needs: [plan, test, helper]
+    if: >-
+      !cancelled() && needs.plan.outputs.mode == 'propose' && needs.test.result == 'success' &&
+      (needs.helper.result == 'success' || needs.helper.result == 'skipped')
+    runs-on: ubuntu-latest
+    concurrency: proctor-version-pr
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Keep one patch PR open until a maintainer merges it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ $(node -p "require('./package.json').version") != "$VERSION" ]]; then exit 0; fi
+          next=$(node scripts/release.ts bump)
+          branch="automation/release-$next"
+          open=$(gh pr list --base main --head "$branch" --json number --jq '.[0].number // empty')
+          if [[ -n "$open" ]]; then
+            echo "Release PR #$open already targets $next"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add package.json bun.lock native/Cargo.toml native/Cargo.lock npm/win32-{arm64,x64}/package.json
+          git commit -m "chore: release $next"
+          git push origin "HEAD:refs/heads/$branch"
+          gh pr create --base main --head "$branch" --title "chore: release $next" \
+            --body "Merge to test and publish both Windows helpers and the CLI at $next. This releases all changes on main at merge time. See [release instructions](https://github.com/valuin/proctor/blob/main/docs/releases.md)."
+
+  pack:
+    needs: [plan, test, helper]
+    if: needs.plan.outputs.mode == 'publish' || needs.plan.outputs.mode == 'dry-run'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: proctor-*
+      - run: |
+          npm pack ./proctor-win32-x64 ./proctor-win32-arm64 --ignore-scripts --pack-destination proctor-cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-packages
+          path: proctor-cli/*.tgz
+          if-no-files-found: error
+
+  dry-run:
+    needs: [plan, pack]
+    if: needs.plan.outputs.mode == 'dry-run'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@v6
+        with:
+          name: npm-packages
+          path: packages
+      - run: node scripts/publish.ts dry-run packages "${{ needs.plan.outputs.version }}"
+
+  publish:
+    needs: [plan, pack]
+    if: needs.plan.outputs.mode == 'publish'
+    runs-on: ubuntu-latest
+    concurrency: proctor-npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: npm-packages
+          path: packages
+      - run: node scripts/publish.ts publish packages "${{ needs.plan.outputs.version }}"
+
+  release:
+    needs: [plan, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v${{ needs.plan.outputs.version }}
+    steps:
+      - run: |
+          if gh api "repos/$GH_REPO/git/ref/tags/$TAG" --silent 2>/dev/null; then
+            test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
+          fi
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --target "$GITHUB_SHA" --generate-notes
+          fi
