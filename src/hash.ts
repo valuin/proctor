@@ -77,11 +77,16 @@ export function readHeadDirect(worktree: string, gitDir?: string, commonDir?: st
   }
   if (/^[0-9a-f]{40,64}$/i.test(headText)) return headText;
   if (!headText.startsWith("ref:")) return undefined;
-  const ref = headText.slice(4).trim();
+  return readRef(headText.slice(4).trim(), dirs);
+}
+
+/** The commit `ref` (its full name) is at, following a ref that names another, without a subprocess. */
+export function readRef(ref: string, dirs: { gitDir: string; commonDir: string }): string | undefined {
   for (const base of dirs.gitDir === dirs.commonDir ? [dirs.gitDir] : [dirs.gitDir, dirs.commonDir]) {
     try {
       const sha = readFileSync(path.join(base, ref), "utf8").trim();
       if (/^[0-9a-f]{40,64}$/i.test(sha)) return sha;
+      if (sha.startsWith("ref: ") && sha.slice(5) !== ref) return readRef(sha.slice(5), dirs);
     } catch {
       // Try packed-refs next.
     }

@@ -8,8 +8,8 @@ import path from "node:path";
 import * as v from "valibot";
 
 import { type CasMode, configOf, GateTier } from "./config.ts";
-import { runtimeVersionOf, worktreeSnapshot } from "./hash.ts";
-import { inFamily, type Invocation, isPackageManager } from "./invocation.ts";
+import { findGitDirs, readRef, runtimeVersionOf, worktreeSnapshot } from "./hash.ts";
+import { inFamily, type Invocation, isDiffScoped, isPackageManager } from "./invocation.ts";
 import type { GitPlace } from "./runs.ts";
 import { decode, writeAtomic } from "./store.ts";
 
@@ -108,6 +108,18 @@ export function envForKey(env: NodeJS.ProcessEnv = process.env): string {
     .join("\0");
 }
 
+/**
+ * The commits a diff-scoped script may compare with: origin's default branch, main, and any branch
+ * its arguments name. What it selects changes when one moves, though the worktree doesn't.
+ */
+function comparedCommits(inv: Invocation, worktree: string): string {
+  const dirs = findGitDirs(worktree);
+  if (!dirs) return "";
+  const named = inv.argv.flatMap((word) => word.split(/\.{2,3}|=/)).filter((word) => /^[\w][\w./-]*$/.test(word) && !word.includes(".."));
+  const refs = ["refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/heads/main", ...named.flatMap((word) => [`refs/remotes/${word}`, `refs/heads/${word}`])];
+  return refs.map((ref) => readRef(ref, dirs) ?? "").join(",");
+}
+
 export type WorktreeSnap = Awaited<ReturnType<typeof worktreeSnapshot>>;
 
 export function casKeyFromSnapshot({
@@ -122,6 +134,7 @@ export function casKeyFromSnapshot({
   h.update(`proctor-cas:v4\nrepo:${place.repo}\ncwd:${relCwd}\ntier:${tier}\nruntime:${runtime}\n`);
   h.update(`cmd:${JSON.stringify(normalizeCommandForKey(inv))}\ntree:${snapshot.treeHash}\nhead:${snapshot.head}\nignored:${snapshot.ignoredHash}\n`);
   h.update(`env:${createHash("sha256").update(envForKey(env)).digest("hex")}\n`);
+  if (isDiffScoped(inv)) h.update(`against:${comparedCommits(inv, worktree)}\n`);
   return verdictKeyOf(h);
 }
 

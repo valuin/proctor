@@ -129,6 +129,9 @@ export const isPackageManager = (tool: string): boolean => PACKAGE_MANAGERS.has(
 
 export const isLauncher = (tool: string): boolean => LAUNCHERS.has(tool);
 
+/** Whether the command is a package script that checks only what differs from a branch (`test:affected`). */
+export const isDiffScoped = ({ script }: Pick<Invocation, "script">): boolean => script !== undefined && /(^|:)affected$/.test(script.name);
+
 /** The rule for a package script: its own entry, else its family's (`check:affected` is `check`'s). */
 function scriptRule(name: string): ScriptRule | undefined {
   const exact = SCRIPTS.get(name);

@@ -28,6 +28,8 @@ const PackageJson = v.looseObject({
       testRunner: lenient(v.looseObject({ command: v.string(), inputs: lenient(v.array(v.string())) })),
       /** A lane per script name, which wins over the name and the run history. */
       lanes: lenient(v.record(v.string(), lenient(Lane))),
+      /** Git pathspecs of ignored files a remote run brings back, beside test reports (see remote-files.ts). */
+      artifacts: lenient(v.array(v.string())),
       /** Services kept running between runs and stopped once idle (see warm.ts). */
       warm: lenient(v.record(v.string(), v.unknown())),
     }),
