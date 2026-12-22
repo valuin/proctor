@@ -185,6 +185,21 @@ test("computeCasKey covers the environment but not per-session variables", async
   expect(envForKey(env)).toBe("DATABASE_URL=postgres://a\0HOME=/h");
 });
 
+test("computeCasKey of a diff-scoped script follows the branches it compares with, and no other command does", async () => {
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "ignore" });
+  const key = (...argv: string[]) => keyIn(repo, argv);
+  const affected = ["bun", "run", "test:affected"];
+  const [before, full] = [await key(...affected), await key("bun", "run", "test")];
+  git("update-ref", "refs/remotes/origin/main", "HEAD");
+  const pushed = await key(...affected);
+  expect(pushed).not.toBe(before);
+  expect(await key("bun", "run", "test")).toBe(full);
+  const named = await key(...affected, "dev");
+  git("update-ref", "refs/remotes/origin/HEAD", "HEAD");
+  git("branch", "dev");
+  expect(await key(...affected, "dev")).not.toBe(named);
+});
+
 test("computeCasKey follows the checked-out commit, so same-commit worktrees still share it", async () => {
   const shared = await keyIn(repo);
   expect(await keyIn(wt)).toBe(shared);

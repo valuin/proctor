@@ -17,7 +17,7 @@ import * as v from "valibot";
 import { lenient, type PackageJson, readPackage } from "./command.ts";
 import { type Cap, configOf, Lane, Role } from "./config.ts";
 import { findGitDirs } from "./hash.ts";
-import type { Invocation } from "./invocation.ts";
+import { type Invocation, isDiffScoped } from "./invocation.ts";
 import type { PressureTier } from "./pressure.ts";
 import { jsonLines, readJson, writeAtomic } from "./store.ts";
 
@@ -174,8 +174,7 @@ export function laneOf(inv: Invocation, env: NodeJS.ProcessEnv = process.env, hi
   // A diff-scoped `*:affected` script is the fast path by design, however long a
   // large diff once made it run; anything else a fast name hides is heavy once its
   // recent runs say so (a whole-repo `check` that runs the test suite).
-  const affected = script !== undefined && /(^|:)affected$/.test(script);
-  if (byName === "fast" && !affected) {
+  if (byName === "fast" && !isDiffScoped(inv)) {
     const typical = typeof hints.typicalMs === "function" ? hints.typicalMs() : hints.typicalMs;
     if ((typical ?? 0) > HEAVY_AFTER_MS) return "heavy";
   }

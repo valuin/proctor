@@ -26,7 +26,7 @@ export const NOT_STARTED = 75;
 const ms = v.pipe(v.number(), v.integer(), v.minValue(0));
 export const RemoteReport = v.object({
   stage: v.picklist(["connect", "snapshot", "sync", "install", "slot", "worktree", "execution"]),
-  reason: v.optional(v.picklist(["unreachable", "resync", "nofetch", "nobin", "lost", "slow", "silent", "install"])),
+  reason: v.optional(v.picklist(["unreachable", "resync", "nofetch", "nobin", "lost", "slow", "silent", "install", "setup"])),
   connectMs: ms,
   snapshotMs: ms,
   startupMs: ms,

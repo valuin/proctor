@@ -14,7 +14,9 @@
 // PROCTOR_REMOTE_TOKEN prints, when that is set, or else with its own credentials; a remote that can't fetch gets HEAD and its
 // last 30 commits from here instead. `bun install` runs only when bun.lock or a package.json
 // changed. All of it and the command share one SSH command on a connection kept open between runs,
-// so a run costs one round trip on top of the job. One job at a time runs in each remote worktree,
+// so a run costs one round trip on top of the job, and one more when it made files to copy back
+// (src/remote-files.ts). The remote also gets the refs a job may compare HEAD with (`branchRefs`),
+// with the history between them. One job at a time runs in each remote worktree,
 // and only so many at once on the host: a job past that waits there for a slot.
 //
 // The job reads no input: its stdin carries the objects, then a line every few seconds while this
@@ -42,8 +44,11 @@
 //   PROCTOR_REMOTE_UPLOAD_LIMIT  seconds the upload may take once the remote reads it (default: 60; 0 for no limit)
 //   PROCTOR_REMOTE_SILENT_LIMIT  seconds a run may go without a byte from the host, outside the wait for a slot,
 //                                before it is stopped (default: 900; 0 or off for no limit)
+//   PROCTOR_REMOTE_FILES=off     leave the files a run changed or created on the host, instead of copying them back
+//   PROCTOR_REMOTE_FILES_LIMIT   megabytes of report files that come back; over it they stay there (default: 100)
 //   PROCTOR_REMOTE_TIMING=1      print how long connecting, the snapshot, the sync and the job took
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -52,19 +57,29 @@ import { fileURLToPath } from "node:url";
 import * as v from "valibot";
 
 import { type Config, configOf } from "./config.ts";
+import { readPackage } from "./command.ts";
 import { git as gitRaw, ignoredInputs } from "./hash.ts";
+import { bringBack, COLLECT, type Collected, withoutFilesLine } from "./remote-files.ts";
 import { proctorBuild } from "./runs.ts";
 import { NOT_STARTED, type RemoteReport } from "./remote.ts";
 import { readJson, writeAtomic } from "./store.ts";
 
 const HISTORY_DEPTH = 30;
+/** A ref further from HEAD than this many commits is not sent: its history would outweigh the job. */
+const REF_DEPTH = 500;
 const HEADER = "PROCTOR-LINK ";
 /** Once the job runs, this end writes a line this often; the remote stops a job whose lines stop for QUIET_S. */
 const BEAT_MS = 5000;
 const QUIET_S = 30;
 
+/** The remote script's exit code when git failed there before the job, on a full disk for one. */
+const SETUP_FAILED = 97;
+
 /** What the remote confirmed it holds after the last run. */
-export type Synced = { tree: string; sha: string };
+export type Synced = { tree: string; sha: string; refs?: string };
+
+/** A branch the remote gets beside HEAD. `base` is where HEAD left it; `pushed` when origin has its commit. */
+export type BranchRef = { name: string; sha: string; base: string; pushed: boolean };
 
 /** Quotes one word for a POSIX shell. */
 export const shq = (s: string): string => `'${s.replace(/'/g, "'\\''")}'`;
@@ -111,9 +126,11 @@ export function pushedEdges(revListBoundary: string, pushed: string): string[] {
  * What to send for a snapshot, given what the remote confirmed last time.
  * `none`: it has the tree already. `loose`: HEAD stayed, so the tree's new objects go as a thin
  * pack against the last tree. `pack`: HEAD moved or nothing is known, so HEAD's history goes too.
- * With `pushed` (commits origin has, from `pushedEdges`), the remote fetches those from origin
- * itself and only the commits after them go, with `fetch` naming them; without, HEAD's history
- * down to `tails` goes too. `revs` is the input for `git pack-objects --revs`.
+ * `refs` names the branches that go along and `tips` those of their commits origin lacks; a branch
+ * that moved counts like HEAD moving. With `pushed` (commits origin has, from `pushedEdges`), the
+ * remote fetches those from origin itself and only the commits after them go, with `fetch` naming
+ * them; without, HEAD's history down to `tails` goes too. `revs` is the input for
+ * `git pack-objects --revs`.
  */
 export function planSync({
   last,
@@ -121,23 +138,28 @@ export function planSync({
   sha,
   tails,
   pushed = [],
+  refs = "",
+  tips = [],
 }: {
   last: Synced | undefined;
   tree: string;
   sha: string;
   tails: string[];
   pushed?: string[];
+  refs?: string;
+  tips?: string[];
 }): { mode: "none" | "loose" | "pack"; revs: string; fetch: string } {
-  if (last && last.tree === tree && last.sha === sha) return { mode: "none", revs: "", fetch: "" };
-  if (last && last.sha === sha) return { mode: "loose", revs: `${tree}\n^${last.tree}\n`, fetch: "" };
+  const still = last?.sha === sha && (last.refs ?? "") === refs;
+  if (last && still && last.tree === tree) return { mode: "none", revs: "", fetch: "" };
+  if (last && still) return { mode: "loose", revs: `${tree}\n^${last.tree}\n`, fetch: "" };
   const known = last ? [`^${last.tree}`] : [];
   // The remote fetches `pushed` from origin itself, so only the commits after them and the tree go.
   // Their trees are named too: a commit that is also HEAD is no edge, so its tree would go otherwise.
   if (pushed.length > 0) {
     const have = pushed.flatMap((commit) => [`^${commit}`, `^${commit}^{tree}`]);
-    return { mode: "pack", revs: `${[sha, tree, ...have, ...known].join("\n")}\n`, fetch: pushed.join(" ") };
+    return { mode: "pack", revs: `${[sha, ...tips, tree, ...have, ...known].join("\n")}\n`, fetch: pushed.join(" ") };
   }
-  const lines = [...tails.map((tail) => `--shallow ${tail}`), ...(sha ? [sha] : []), tree, ...known];
+  const lines = [...tails.map((tail) => `--shallow ${tail}`), ...(sha ? [sha] : []), ...tips, tree, ...known];
   return { mode: "pack", revs: `${lines.join("\n")}\n`, fetch: "" };
 }
 
@@ -159,6 +181,68 @@ export async function pushedBase(worktree: string): Promise<{ sha: string; url: 
 }
 
 /**
+ * The branches a job may compare HEAD with: origin's default branch, HEAD's upstream, the local
+ * copy of the default branch, and any branch `argv` names (`origin/dev`, `main...HEAD`, `--base=dev`).
+ * `head` is the branch origin's HEAD names, if any.
+ */
+export async function branchRefs(worktree: string, argv: string[]): Promise<{ refs: Omit<BranchRef, "base" | "pushed">[]; head: string }> {
+  const [listed, upstream] = await Promise.all([
+    git(worktree, ["for-each-ref", "--format=%(refname) %(objectname) %(symref)", "refs/heads", "refs/remotes/origin"]).catch(() => ""),
+    git(worktree, ["rev-parse", "--symbolic-full-name", "@{upstream}"]).catch(() => ""),
+  ]);
+  const shaOf = new Map<string, string>();
+  let head = "";
+  for (const row of listed.split("\n")) {
+    const [name = "", sha = "", target = ""] = row.split(" ");
+    if (name === "refs/remotes/origin/HEAD") head = target;
+    else if (sha) shaOf.set(name, sha);
+  }
+  if (!shaOf.has(head)) head = "";
+  const main = head || ["main", "master"].map((name) => `refs/remotes/origin/${name}`).find((name) => shaOf.has(name)) || "";
+  const locals = main ? [main.replace("refs/remotes/origin/", "refs/heads/")] : ["refs/heads/main", "refs/heads/master"];
+  const words = argv.flatMap((word) => word.split(/\.{2,3}|=|\s+/)).flatMap((word) => [word, `refs/remotes/${word}`, `refs/heads/${word}`]);
+  const names = [...new Set([main, upstream, ...locals, ...words])].filter((name) => shaOf.has(name));
+  return { refs: names.map((name) => ({ name, sha: shaOf.get(name)! })), head };
+}
+
+/** Where HEAD left each branch, and how many commits a history has to hold to reach all of those places. */
+async function measureRefs(worktree: string, sha: string, found: Omit<BranchRef, "base" | "pushed">[]): Promise<{ refs: BranchRef[]; depth: number }> {
+  const run = (args: string[]) => git(worktree, args).catch(() => "");
+  const main = found.find((ref) => ref.name.startsWith("refs/remotes/origin/"))?.sha;
+  const measured = await Promise.all(
+    found.map(async (ref) => {
+      const [base, onMain] = await Promise.all([
+        run(["merge-base", ref.sha, sha]),
+        main ? git(worktree, ["merge-base", "--is-ancestor", ref.sha, main]).then(() => true, () => false) : false,
+      ]);
+      const counts = await Promise.all([ref.sha, sha].map((tip) => run(["rev-list", "--count", tip, ...(base ? [`^${base}`] : [])])));
+      return { ref: { ...ref, base, pushed: onMain || ref.name.startsWith("refs/remotes/origin/") }, depth: 1 + Math.max(...counts.map(Number)) };
+    }),
+  );
+  const near = measured.filter(({ ref, depth }) => {
+    if (depth <= REF_DEPTH) return true;
+    // A local copy left far behind is no loss when origin's own goes.
+    if (!main || !ref.name.startsWith("refs/heads/")) {
+      process.stderr.write(`[proctor remote] ${ref.name} is ${depth} commits from HEAD, so the host does not get it\n`);
+    }
+    return false;
+  });
+  return { refs: near.map(({ ref }) => ref), depth: Math.max(HISTORY_DEPTH, ...near.map(({ depth }) => depth)) };
+}
+
+/**
+ * The commits to send, as `git rev-list --parents` rows, when origin can't supply any: HEAD's newest
+ * ones, and for each branch everything between it and HEAD with the commits that grew from.
+ */
+async function historyRows(worktree: string, sha: string, refs: BranchRef[]): Promise<string> {
+  const lists = await Promise.all([
+    git(worktree, ["rev-list", "--parents", "-n", String(HISTORY_DEPTH), sha]),
+    ...refs.map((ref) => git(worktree, ["rev-list", "--parents", "--boundary", sha, ref.sha, ...(ref.base ? [`^${ref.base}`] : [])])),
+  ]);
+  return [...new Set(lists.flatMap((list) => list.split("\n")).map((row) => row.replace(/^-/, "")).filter(Boolean))].join("\n");
+}
+
+/**
  * The shell command the remote runs: take the objects from stdin, check the tree out, install
  * dependencies when their manifests changed, print one header line, then run the job.
  * It reads the pack from stdin, checks `tree` out, moves HEAD to `sha`, runs `bun install` when
@@ -174,6 +258,10 @@ export async function pushedBase(worktree: string): Promise<{ sha: string; url: 
  * fails. It prints `PROCTOR-LINK recv` just before it reads the pack. It prints
  * `PROCTOR-LINK nobin <program>` and exits 94 when the program `argv` runs (past `env` and its
  * NAME=value words) is not on the host's PATH from `cwd`.
+ * `refs` (`<name>:<commit>:<merge base with HEAD>`, space-separated) become the only branches there,
+ * and `originHead` what origin/HEAD names. `extra` names their commits origin has: fetched with
+ * `fetch`, `depth` commits deep, but unlike those the run goes on without them, saying so.
+ * With `files` (an id), what the job made is collected under that id (see `COLLECT`).
  */
 export function remoteCommand({
   dir,
@@ -187,6 +275,13 @@ export function remoteCommand({
   fetch = "",
   url = "",
   tokenHost = "",
+  refs = "",
+  originHead = "",
+  extra = "",
+  depth = HISTORY_DEPTH,
+  files = "",
+  filesLimitMb = 0,
+  artifacts = "",
   argv,
 }: {
   dir: string;
@@ -200,10 +295,18 @@ export function remoteCommand({
   fetch?: string;
   url?: string;
   tokenHost?: string;
+  refs?: string;
+  originHead?: string;
+  extra?: string;
+  depth?: number;
+  files?: string;
+  filesLimitMb?: number;
+  artifacts?: string;
   argv: string[];
 }): string {
-  const script = `
-base=$1 tree=$2 sha=$3 mode=$4 shallow=$5 slots=$6 cwd=$7 fetch=$8 url=$9; shift 9; token_host=$1; shift
+  const script = `${COLLECT}
+base=$1 tree=$2 sha=$3 mode=$4 shallow=$5 slots=$6 cwd=$7 fetch=$8 url=$9; shift 9
+token_host=$1 refs=$2 origin_head=$3 extra=$4 depth=$5 files=$6 files_limit=$7 artifacts=$8; shift 8
 exec 9>.proctor-lock
 until flock -n 9; do echo "${HEADER}held" || exit 98; sleep 1; done
 [ -d .git ] || { git init -q . && echo ".proctor-*" >>.git/info/exclude; } || exit 97
@@ -214,15 +317,16 @@ token=
 [ "$token_host" = - ] || IFS= read -r token || exit 97
 helper='!f() { echo username=x-access-token; echo "password=$PROCTOR_GIT_TOKEN"; }; f'
 # Its own function, so its "$@" is not the job's. The token goes in through the environment, not argv.
-missing=
-[ "$fetch" = - ] || for c in $fetch; do git cat-file -e "$c^{commit}" 2>/dev/null || missing="$missing $c"; done
-from_origin() { PROCTOR_GIT_TOKEN=$token GIT_TERMINAL_PROMPT=0 git "$@" fetch -q --no-tags --depth=${HISTORY_DEPTH} "$url" $missing </dev/null >.proctor-fetch.log 2>&1; }
-if [ -n "$missing" ]; then
-  if [ -n "$token" ]; then
-    from_origin -c credential.helper= -c "credential.helper=$helper"
-  else
-    from_origin
-  fi ||
+from_origin() {
+  if [ -n "$token" ]; then set -- -c credential.helper= -c "credential.helper=$helper"; else set --; fi
+  PROCTOR_GIT_TOKEN=$token GIT_TERMINAL_PROMPT=0 git "$@" fetch -q --no-tags "--depth=$depth" "$url" $wanted </dev/null >.proctor-fetch.log 2>&1
+}
+lacking() { for c in "$@"; do [ "$c" = - ] || git cat-file -e "$c^{commit}" 2>/dev/null || printf ' %s' "$c"; done; }
+missing=$(lacking $fetch)
+wanted="$missing$(lacking $extra)"
+if [ "$fetch" != - ] && [ -n "$wanted" ]; then
+  # A branch origin no longer has must not cost the commits the run can't do without.
+  from_origin || { wanted=$missing; [ -z "$missing" ] || from_origin; } ||
     { cat .proctor-fetch.log >&2; echo "${HEADER}nofetch"; exit 95; }
 fi
 echo "${HEADER}recv"
@@ -230,10 +334,25 @@ case $mode in
   loose) git unpack-objects -q || exit 97 ;;
   pack) git index-pack --stdin --fix-thin >/dev/null || exit 97 ;;
 esac
+# After a fetch, git has written .git/shallow itself.
+if [ "$mode" = pack ] && [ "$sha" != - ] && [ "$fetch" = - ]; then
+  if [ "$shallow" = - ]; then rm -f .git/shallow; else printf "%s\\n" $shallow >.git/shallow; fi
+fi
 if [ "$sha" != - ] && [ "$(git rev-parse -q --verify HEAD 2>/dev/null)" != "$sha" ]; then
-  # After a fetch, git has written .git/shallow itself.
-  if [ "$fetch" != - ]; then :; elif [ "$shallow" = - ]; then rm -f .git/shallow; else printf "%s\\n" $shallow >.git/shallow; fi
   git update-ref --no-deref HEAD "$sha" && git read-tree "$sha" || exit 97
+fi
+if [ "$mode" = pack ]; then
+  git for-each-ref --format='delete %(refname)' refs/heads refs/remotes | git update-ref --no-deref --stdin
+  # Whether the commit is here and HEAD left it where it did on the machine that sent it.
+  joined() { git cat-file -e "$c^{commit}" 2>/dev/null && { [ -z "$from" ] || [ "$(git merge-base "$c" "$sha" 2>/dev/null)" = "$from" ]; }; }
+  deepened=
+  [ "$refs" = - ] || for ref in $refs; do
+    name=\${ref%%:*} c=\${ref#*:}; from=\${c#*:} c=\${c%%:*}
+    # An earlier fetch may have stopped short of where they part.
+    if ! joined && [ -z "$deepened" ] && [ "$fetch" != - ]; then deepened=1; wanted="$fetch $(printf '%s ' $extra)"; from_origin; fi
+    if joined; then git update-ref "$name" "$c"; else echo "[proctor remote] the host could not get $name, so a command that compares with it will fail or find no changes" >&2; fi
+  done
+  [ "$origin_head" = - ] || git symbolic-ref refs/remotes/origin/HEAD "$origin_head"
 fi
 GIT_INDEX_FILE=.git/proctor-index git read-tree --reset -u "$tree" || exit 97
 # What an earlier job wrote goes, unless the tree's own .gitignore keeps it (node_modules, build output).
@@ -270,7 +389,9 @@ if [ "$slots" != off ]; then
     [ -n "$held" ]
   do echo "${HEADER}wait" || exit 98; sleep 1; done
 fi
+[ "$files" = - ] || files_start
 echo "${HEADER}ok"
+root=$PWD
 beat=$PWD/.git/proctor-beat
 cd "$cwd" || exit 1
 # Nothing on the host ends a job whose connection dropped, so stdin is watched instead. The job
@@ -289,9 +410,12 @@ reader=$!
 quiet=$!
 wait $job; code=$?
 kill $reader $quiet 2>/dev/null
+# Still under the worktree's lock, so the next job can't change the files first.
+[ "$files" = - ] || { cd "$root" && files_collect "$files" "$files_limit" "\${artifacts#-}"; }
 exit $code
 `;
-  const args = [base ?? "-", tree, sha || "-", mode, tails.join(" ") || "-", slots, cwd || ".", fetch || "-", url || "-", tokenHost || "-", ...argv];
+  const args = [base ?? "-", tree, sha || "-", mode, tails.join(" ") || "-", slots, cwd || ".", fetch || "-", url || "-", tokenHost || "-",
+    refs || "-", originHead || "-", extra || "-", String(depth), files || "-", String(filesLimitMb), `-${artifacts}`, ...argv];
   return `mkdir -p ${shq(dir)} && cd ${shq(dir)} && exec sh -c ${shq(script)} proctor-link ${args.map(shq).join(" ")}`;
 }
 
@@ -356,7 +480,7 @@ function connect(ssh: string[], host: string, wake: string | undefined): boolean
 }
 
 /** What the remote last received from this worktree. */
-const LastSync = v.object({ host: v.string(), tree: v.string(), sha: v.string() });
+const LastSync = v.object({ host: v.string(), tree: v.string(), sha: v.string(), refs: v.optional(v.string()) });
 /** When fetching from origin last failed for a host, so it is not tried again for a while. */
 const FetchFailed = v.object({ host: v.string(), at: v.number() });
 
@@ -381,6 +505,7 @@ function runOnce({
   silentMs,
   children,
   report,
+  filesId,
   onSynced,
 }: {
   ssh: string[];
@@ -393,8 +518,13 @@ function runOnce({
   silentMs: number;
   children: Set<ChildProcess>;
   report: RemoteReport;
+  filesId: string;
   onSynced: () => void;
-}): Promise<{ again: "resync" | "nofetch" | "nobin" | "lost" | "slow" } | { again: undefined; code: number; signal: NodeJS.Signals | null }> {
+}): Promise<
+  | { again: "resync" | "nofetch" | "nobin" | "lost" | "slow" }
+  | { again: undefined; code: number; signal: NodeJS.Signals | null; collected?: Collected }
+> {
+  const jobOut = withoutFilesLine(filesId, (chunk) => void process.stdout.write(chunk));
   const child = spawn(ssh[0] ?? "ssh", [...ssh.slice(1), host, command], { stdio: ["pipe", "pipe", "pipe"] });
   children.add(child);
   child.stdin.on("error", () => {});
@@ -453,7 +583,7 @@ function runOnce({
   let head: Buffer | undefined = Buffer.alloc(0);
   child.stdout.on("data", (chunk: Buffer) => {
     heard = Date.now();
-    if (head === undefined) return void process.stdout.write(chunk);
+    if (head === undefined) return jobOut.push(chunk);
     head = Buffer.concat([head, chunk]);
     for (;;) {
       const end = head.indexOf(10);
@@ -505,7 +635,7 @@ function runOnce({
         beat = setInterval(() => child.stdin.write("\n"), BEAT_MS);
         onSynced();
       }
-      if (rest.length > 0) process.stdout.write(rest);
+      if (rest.length > 0) jobOut.push(rest);
       return;
     }
   });
@@ -529,6 +659,7 @@ function runOnce({
       child.stdin.destroy();
       children.delete(child);
       if (head?.length) process.stdout.write(head);
+      const collected = jobOut.end();
       if (silent) resolve({ again: undefined, code: started === undefined ? NOT_STARTED : 124, signal: null });
       else if (again) resolve({ again });
       // ssh itself exits 255, and nothing came back: the connection is gone, not the job.
@@ -544,8 +675,12 @@ function runOnce({
         // A program that actually ran (e.g. a load timeout) must not be run twice.
         if (code === NOT_STARTED && started !== undefined) {
           process.stderr.write("proctor remote: job exited 75 after starting, refusing local replay\n");
-          resolve({ again: undefined, code: 1, signal });
-        } else resolve({ again: undefined, code: code ?? 1, signal });
+          resolve({ again: undefined, code: 1, signal, collected });
+        } else if (code === SETUP_FAILED && started === undefined) {
+          report.reason = "setup";
+          process.stderr.write(`proctor remote: ${host} could not set the worktree up, so the job did not start there\n`);
+          resolve({ again: undefined, code: NOT_STARTED, signal });
+        } else resolve({ again: undefined, code: code ?? 1, signal, collected });
       }
     });
   });
@@ -677,27 +812,37 @@ async function execute(worktreeArg: string, argv: string[], config: Config, host
     process.kill(process.pid, signal);
   };
 
+  const files = config.PROCTOR_REMOTE_FILES ? randomBytes(8).toString("hex") : "";
+  const artifacts = readPackage(worktree)?.proctor?.artifacts?.join(" ") ?? "";
   const tried = new Set<string>();
   for (;;) {
     report.stage = "snapshot";
     const snapshot = performance.now();
+    const since = Date.now();
     const asking = fetching ? pushedBase(worktree) : Promise.resolve({ sha: "", url: "" });
     // The token is asked for alongside the snapshot. The remote fetches with it and installs
     // dependencies from git with it, so a run that doesn't fetch still needs it.
     const tokenCommand = config.PROCTOR_REMOTE_TOKEN;
     const minting = tokenCommand && fetching ? asking.then((p) => (p.sha ? tokenFor(tokenCommand, p.url) : "")) : Promise.resolve("");
-    const [tree, sha, pushed] = await Promise.all([
+    const [tree, sha, pushed, found] = await Promise.all([
       snapshotTree({ worktree, indexFile: path.join(stateDir, `${name}.index`) }),
       git(worktree, ["rev-parse", "-q", "--verify", "HEAD"]).catch(() => ""),
       asking,
+      branchRefs(worktree, argv),
     ]);
     if (stopped) return reraise(stopped), 128;
     // A pack is thin against the last tree, so that tree has to be here still (git prunes loose objects in time).
     if (last && !(await git(worktree, ["cat-file", "-e", `${last.tree}^{tree}`]).then(() => true, () => false))) last = undefined;
-    const moved = !last || last.sha !== sha;
-    const tails = moved && sha && !pushed.sha ? shallowTails(await git(worktree, ["rev-list", "--parents", "-n", String(HISTORY_DEPTH), sha])) : [];
-    const edges = moved && pushed.sha ? pushedEdges(await git(worktree, ["rev-list", "--boundary", sha, `^${pushed.sha}`]), pushed.sha) : [];
-    const plan = planSync({ last, tree, sha, tails, pushed: edges });
+    const refsKey = [found.head, ...found.refs.map((ref) => `${ref.name}:${ref.sha}`)].join(" ");
+    const moved = Boolean(sha) && (!last || last.sha !== sha || (last.refs ?? "") !== refsKey);
+    const { refs, depth } = moved ? await measureRefs(worktree, sha, found.refs) : { refs: [], depth: HISTORY_DEPTH };
+    const onOrigin = pushed.sha ? [...new Set(refs.filter((ref) => ref.pushed).map((ref) => ref.sha))] : [];
+    const tips = [...new Set(refs.map((ref) => ref.sha))].filter((tip) => !onOrigin.includes(tip));
+    const tails = moved && !pushed.sha ? shallowTails(await historyRows(worktree, sha, refs)) : [];
+    const edges = moved && pushed.sha
+      ? pushedEdges(await git(worktree, ["rev-list", "--boundary", sha, ...tips, `^${pushed.sha}`, ...onOrigin.map((tip) => `^${tip}`)]), pushed.sha)
+      : [];
+    const plan = planSync({ last, tree, sha, tails, pushed: edges, refs: refsKey, tips });
     const token = await minting;
     report.snapshotMs += Math.round(performance.now() - snapshot);
     report.mode = plan.mode;
@@ -715,6 +860,13 @@ async function execute(worktreeArg: string, argv: string[], config: Config, host
       // A token is a password, which git sends only over https.
       url: !plan.fetch ? "" : token ? httpsUrl(pushed.url) : pushed.url,
       tokenHost: token ? hostOf(httpsUrl(pushed.url)) || "." : "",
+      refs: refs.map((ref) => `${ref.name}:${ref.sha}:${ref.base}`).join(" "),
+      originHead: refs.some((ref) => ref.name === found.head) ? found.head : "",
+      extra: plan.fetch ? onOrigin.join(" ") : "",
+      depth,
+      files,
+      filesLimitMb: config.PROCTOR_REMOTE_FILES_LIMIT,
+      artifacts,
       argv,
     });
     const result = await runOnce({
@@ -728,10 +880,11 @@ async function execute(worktreeArg: string, argv: string[], config: Config, host
       silentMs: config.PROCTOR_REMOTE_SILENT_LIMIT * 1000,
       children,
       report,
+      filesId: files,
       onSynced: () => {
         report.stage = "execution";
         report.startupMs = Math.round(performance.now() - start);
-        writeAtomic(stateFile, JSON.stringify({ host, tree, sha }));
+        writeAtomic(stateFile, JSON.stringify({ host, tree, sha, refs: refsKey }));
       },
     });
     if (stopped) return reraise(stopped), 128;
@@ -766,6 +919,11 @@ async function execute(worktreeArg: string, argv: string[], config: Config, host
       continue;
     }
     if (result.signal) return reraise(result.signal), 128;
+    if (result.collected) {
+      const keptDir = path.join(stateDir, `${name}.kept`, files);
+      await bringBack({ ssh, host, dir: shq(`proctor/${repo}/${name}`), id: files, collected: result.collected, worktree, tree, since, keptDir, children });
+      if (stopped) return reraise(stopped), 128;
+    }
     return result.code;
   }
 }

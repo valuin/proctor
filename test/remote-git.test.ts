@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+import { listFiles, withoutFilesLine } from "../src/remote-files.ts";
 import { hostOf, httpsUrl, planSync, pushedEdges, shallowTails, shq, snapshotTree } from "../src/remote-git.ts";
 
 const program = path.join(import.meta.dir, "..", "scripts", "remote-git");
@@ -261,6 +262,7 @@ exec @ARGV;
 
   test("a file the last job left behind is gone before the next one runs", () => {
     expect(run(["sh", "-c", "echo made >left.txt; mkdir -p node_modules; echo dep >node_modules/kept"]).status).toBe(0);
+    rmSync(path.join(repo, "left.txt"));
     const res = run(["sh", "-c", "ls; cat node_modules/kept"]);
     expect(res.stdout).not.toContain("left.txt");
     expect(res.stdout).toContain("dep");
@@ -629,4 +631,187 @@ exec @ARGV;
     await Bun.sleep(1000);
     expect(readFileSync(log, "utf8")).toBe("start\n");
   });
+
+  describe("the branches a job compares with", () => {
+    // main, pushed, then a branch with a commit of its own, as an agent's worktree has it.
+    const branchOff = (behind = 0) => {
+      execFileSync("git", ["init", "-q", "--bare", path.join(home, "origin.git")]);
+      git("remote", "add", "origin", path.join(home, "origin.git"));
+      git("branch", "-M", "main");
+      git("push", "-q", "origin", "main");
+      git("remote", "set-head", "origin", "main");
+      git("checkout", "-q", "-b", "feature");
+      writeFileSync(path.join(repo, "src", "a.txt"), "changed\n");
+      commit("feature");
+      if (behind) {
+        git("checkout", "-q", "main");
+        for (let i = 0; i < behind; i++) commit(`main ${i}`);
+        git("push", "-q", "origin", "main");
+        git("checkout", "-q", "feature");
+      }
+    };
+    const DIFF = ["git", "diff", "--name-only", "origin/main...HEAD"];
+
+    for (const fetch of ["on", "off"]) {
+      test(`a diff against origin/main finds the branch's changes (PROCTOR_REMOTE_FETCH=${fetch})`, { timeout: 30_000 }, () => {
+        // Further from the branch than the 30 commits the remote gets by default.
+        branchOff(35);
+        const res = run(DIFF, { PROCTOR_REMOTE_FETCH: fetch });
+        expect(res.stdout).toBe("src/a.txt\n");
+        expect(run(["git", "diff", "--name-only", "main...HEAD"], { PROCTOR_REMOTE_FETCH: fetch }).stdout).toBe("src/a.txt\n");
+        expect(run(["git", "rev-parse", "--abbrev-ref", "origin/HEAD"], { PROCTOR_REMOTE_FETCH: fetch }).stdout).toBe("origin/main\n");
+      });
+    }
+
+    test("a branch that moves while HEAD and the files stay moves there too", { timeout: 30_000 }, () => {
+      branchOff();
+      expect(run(["git", "rev-parse", "origin/main"]).stdout.trim()).toBe(git("rev-parse", "origin/main"));
+      git("push", "-q", "origin", "feature:main");
+      expect(run(["git", "rev-parse", "origin/main"]).stdout.trim()).toBe(git("rev-parse", "feature"));
+      expect(run(DIFF).stdout).toBe("");
+    });
+
+    test("a branch the command names goes along, and one deleted here goes there", { timeout: 30_000 }, () => {
+      branchOff();
+      git("branch", "stacked", "feature");
+      commit("on top");
+      expect(run(["git", "log", "--format=%s", "stacked..HEAD"]).stdout).toBe("on top\n");
+      git("branch", "-D", "stacked");
+      expect(run(["git", "rev-parse", "-q", "--verify", "stacked"]).status).toBe(1);
+    });
+
+    test("a branch origin no longer has is named, and the run goes on with the rest", { timeout: 30_000 }, () => {
+      branchOff();
+      git("checkout", "-q", "--orphan", "lost");
+      commit("lost");
+      git("push", "-q", "origin", "lost");
+      git("checkout", "-q", "feature");
+      git("branch", "-q", "-D", "lost");
+      rmSync(path.join(home, "origin.git"), { recursive: true });
+      execFileSync("git", ["init", "-q", "--bare", path.join(home, "origin.git")]);
+      execFileSync("git", ["push", "-q", path.join(home, "origin.git"), "main"], { cwd: repo });
+      const res = run([...DIFF, "--", "src", "origin/lost"]);
+      expect(res.stdout).toBe("src/a.txt\n");
+      expect(res.stderr).toContain("could not get refs/remotes/origin/lost");
+      expect(res.stderr).not.toContain("could not fetch");
+    });
+  });
+
+  describe("the files a run makes", () => {
+    test("a run that made none says nothing and copies nothing", () => {
+      const res = run(["cat", "src/a.txt"]);
+      expect(res.stdout).toBe("one\n");
+      expect(res.stderr).not.toMatch(/copied|stayed|deleted/);
+      expect(git("status", "--short")).toBe("");
+    });
+
+    const here = (...parts: string[]) => path.join(repo, ...parts);
+    const read = (...parts: string[]) => readFileSync(here(...parts), "utf8");
+
+    test("what it changed or created comes back, with its reports, and is listed", () => {
+      writeFileSync(here(".gitignore"), ".env\n.cache/\nnode_modules/\n/e2e/.report\ndist/\n");
+      const res = run(["sh", "-c", `echo new >src/a.txt; echo made >"src/b c.txt"; chmod +x "src/b c.txt"
+        mkdir -p e2e/.report/data .cache dist; echo html >e2e/.report/index.html; echo png >e2e/.report/data/1.png
+        echo x >.cache/state; echo x >dist/app.js; rm gone.txt; printf 'no newline'; exit 3`]);
+      expect(res.status).toBe(3);
+      expect(res.stdout).toBe("no newline");
+      expect(read("src", "a.txt")).toBe("new\n");
+      expect(read("src", "b c.txt")).toBe("made\n");
+      expect(statSync(here("src", "b c.txt")).mode & 0o111).not.toBe(0);
+      expect(read("e2e", ".report", "index.html")).toBe("html\n");
+      expect(read("e2e", ".report", "data", "1.png")).toBe("png\n");
+      // Caches and builds belong to the host, and nothing here is deleted.
+      expect(existsSync(here(".cache"))).toBe(false);
+      expect(existsSync(here("dist"))).toBe(false);
+      expect(read("gone.txt")).toBe("old\n");
+      expect(res.stderr).toContain("copied 4 files this run made on box into this worktree:\n  e2e/.report/data/1.png\n");
+      expect(res.stderr).toContain("the run deleted 1 file on box but not in this worktree");
+    });
+
+    test("a file edited, created or deleted here during the run stays, and the run's copy is kept aside", () => {
+      // The job stands in for both sides: `repo` is this machine's worktree.
+      const res = run(["sh", "-c", `echo theirs >src/a.txt; echo theirs >new.txt; echo theirs >gone.txt
+        echo mine >"${repo}/src/a.txt"; echo mine >"${repo}/new.txt"; rm "${repo}/gone.txt"`]);
+      expect(res.status).toBe(0);
+      expect(read("src", "a.txt")).toBe("mine\n");
+      expect(read("new.txt")).toBe("mine\n");
+      expect(existsSync(here("gone.txt"))).toBe(false);
+      const kept = /the run's copies are in (\S+):/.exec(res.stderr)?.[1] ?? "";
+      expect(readFileSync(path.join(kept, "src", "a.txt"), "utf8")).toBe("theirs\n");
+      expect(readdirSync(kept).sort()).toEqual(["gone.txt", "new.txt", "src"]);
+    });
+
+    test("an uncommitted edit from before the run is what the run changed, so its version comes back", () => {
+      writeFileSync(here("src", "a.txt"), "edited\n");
+      expect(run(["sh", "-c", "cat src/a.txt; echo more >>src/a.txt"]).stdout).toBe("edited\n");
+      expect(read("src", "a.txt")).toBe("edited\nmore\n");
+    });
+
+    test("a later run brings back only its own reports, over the ones an earlier run left", () => {
+      writeFileSync(here(".gitignore"), "test-results/\n");
+      run(["sh", "-c", "mkdir -p test-results; echo 1 >test-results/one; echo 1 >test-results/two"]);
+      rmSync(here("test-results", "one"));
+      const res = run(["sh", "-c", "echo 2 >test-results/two"]);
+      expect(existsSync(here("test-results", "one"))).toBe(false);
+      expect(read("test-results", "two")).toBe("2\n");
+      expect(res.stderr).toContain("copied 1 file this run made on box into this worktree:\n  test-results/two\n");
+    });
+
+    test("a file never lands outside the worktree through a link", () => {
+      const outside = path.join(home, "outside");
+      mkdirSync(outside);
+      writeFileSync(here(".gitignore"), "test-results\n");
+      symlinkSync(outside, here("test-results"));
+      run(["sh", "-c", "rm -rf test-results; mkdir test-results; echo x >test-results/a; ln -s /etc/passwd link"]);
+      expect(readdirSync(outside)).toEqual([]);
+      expect(existsSync(here("link"))).toBe(false);
+    });
+
+    test("a package names more ignored files to bring back, and a setting leaves them all there", () => {
+      writeFileSync(here(".gitignore"), "out/\nnode_modules/\n");
+      writeFileSync(here("package.json"), JSON.stringify({ proctor: { artifacts: ["out/*.json"] } }));
+      const job = ["sh", "-c", "mkdir -p out; echo 1 >out/a.json; echo 1 >out/b.js"];
+      expect(run(job, { PROCTOR_REMOTE_FILES: "off" }).stderr).not.toContain("copied");
+      expect(existsSync(here("out"))).toBe(false);
+      run(job);
+      expect(readdirSync(here("out"))).toEqual(["a.json"]);
+    });
+
+    test("reports over the limit stay there, and a changed file still comes back", () => {
+      writeFileSync(here(".gitignore"), "test-results/\n");
+      const res = run(["sh", "-c", "echo new >src/a.txt; mkdir test-results; head -c 3000000 /dev/zero >test-results/trace"], { PROCTOR_REMOTE_FILES_LIMIT: "1" });
+      expect(read("src", "a.txt")).toBe("new\n");
+      expect(existsSync(here("test-results"))).toBe(false);
+      expect(res.stderr).toContain("3 MB of reports stayed on box, over PROCTOR_REMOTE_FILES_LIMIT");
+    });
+  });
+
+  test("a host that can't write the worktree ends the run as not started there, so it can run elsewhere", () => {
+    const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    writeFileSync(path.join(home, "bin", "git"), `#!/bin/sh\n[ "$1" = index-pack ] && { echo "fatal: write error: No space left on device" >&2; exit 128; }\nexec ${realGit} "$@"\n`, { mode: 0o755 });
+    const report = path.join(home, "report");
+    const res = run(["true"], { PROCTOR_REMOTE_REPORT: report });
+    expect(res.status).toBe(75);
+    expect(res.stderr).toContain("No space left on device");
+    expect(res.stderr).toContain("box could not set the worktree up, so the job did not start there");
+    expect(JSON.parse(readFileSync(report, "utf8")).reason).toBe("setup");
+  });
+});
+
+test("withoutFilesLine takes the line out wherever the chunks split it, and passes on what only looks like it", () => {
+  const text = "a\x1eproctor-files other 1 2\nb\x1eproctor-files id 3 4\n";
+  for (let cut = 0; cut <= text.length; cut++) {
+    const out: Buffer[] = [];
+    const filter = withoutFilesLine("id", (chunk) => out.push(Buffer.from(chunk)));
+    filter.push(Buffer.from(text.slice(0, cut)));
+    filter.push(Buffer.from(text.slice(cut)));
+    expect(filter.end()).toEqual({ leftMb: 3, deleted: 4 });
+    expect(Buffer.concat(out).toString()).toBe("a\x1eproctor-files other 1 2\nb");
+  }
+});
+
+test("listFiles names a few files, and counts many by folder", () => {
+  expect(listFiles(["a/1", "b"])).toBe("  a/1\n  b\n");
+  const many = Array.from({ length: 20 }, (_, i) => `e2e/.report/data/${i}`);
+  expect(listFiles([...many, "e2e/__snapshots__/x.yml"])).toBe("  e2e/.report/data/ (20 files)\n  e2e/__snapshots__/ (1 file)\n");
 });

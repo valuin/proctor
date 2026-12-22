@@ -138,6 +138,10 @@ const Env = v.object({
   /** Seconds the upload may take once the remote reads it; 0 for no limit. */
   PROCTOR_REMOTE_UPLOAD_LIMIT: v.optional(Limit, "60"),
   PROCTOR_REMOTE_SILENT_LIMIT: v.optional(Limit, "900"),
+  /** Copy the files a remote run changed or created back into the worktree. */
+  PROCTOR_REMOTE_FILES: v.optional(Switch, "on"),
+  /** Megabytes of ignored report files a remote run may bring back. */
+  PROCTOR_REMOTE_FILES_LIMIT: v.optional(WholeNumber, "100"),
   PROCTOR_REMOTE_TIMING: v.optional(Switch, "off"),
   PROCTOR_REMOTE_REPORT: v.optional(v.string()),
   PROCTOR_REMOTE_CACHE: v.optional(v.string()),
