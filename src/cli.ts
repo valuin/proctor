@@ -124,6 +124,13 @@ function namesFewTestFiles({ argv, tool, sub }: Invocation) {
   return named.length >= 1 && named.length <= 2 && named.every((arg) => /\.(test|spec)\.[cm]?[jt]sx?$/.test(arg));
 }
 
+/**
+ * The key a merge-gate run's inputs would have, for its log line only: a gate never replays a
+ * pass, and equal keys in `runs.jsonl` say how often one ran again on the same files.
+ */
+const gateInputKey = ({ inv, cwd, place, tier, eligible, casMode }: Job) =>
+  tier === "gate" && !eligible && casMode !== "off" ? computeCasKey({ inv, cwd, place, tier }) : undefined;
+
 /** Rough SRPT priority hint (ms) for non-RTS commands. */
 function estimateCommandPriorityMs({ argv, tool, sub, e2e }: Invocation, lane: Lane) {
   if (lane === "fast") return 5_000;
@@ -373,6 +380,7 @@ async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
   const onHost = job.inv.e2e && config.PROCTOR_REMOTE_CORES
     ? ["env", `PROCTOR_WORKERS=${config.PROCTOR_REMOTE_CORES}`, ...argv]
     : argv;
+  const inputKey = await gateInputKey(job);
   const { child, done } = runRemote({
     program, worktree: place.worktree, cwd: job.cwd, argv: onHost, cacheDir: path.join(home, "remote"), piped: Boolean(tee),
   });
@@ -398,6 +406,7 @@ async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
     ...head,
     ...cas,
     ...(casKey && { casKey }),
+    ...(inputKey && { inputKey }),
     ...(tee?.logPath && { logPath: tee.logPath }),
     waitMs: 0,
     ...result,
@@ -492,6 +501,7 @@ async function runWhole(job: Job) {
   const command = commandFor(effectiveArgv, role, slot.arm);
   const before = slot.before();
   const tee = teeFor(Boolean(casKey) || inv.e2e);
+  const inputKey = await gateInputKey(job);
   const spawnEnv = {
     ...process.env,
     ...jobEnv({ lane, tier, goThreads, goMemLimit, workers: bunParallel }),
@@ -536,6 +546,7 @@ async function runWhole(job: Job) {
     ...headOf(job),
     ...cas,
     ...(casKey && { casKey }),
+    ...(inputKey && { inputKey }),
     ...(tee?.logPath && { logPath: tee.logPath }),
     arm: slot.arm,
     clamped: command !== effectiveArgv,

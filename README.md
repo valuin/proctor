@@ -214,6 +214,7 @@ jq -c --arg id 'RUN_ID' 'select(.runId == $id) |
 - Environment variables count except session, terminal, token and agent variables (`PATH`, `TERM*`, `SSH_*`, `PROCTOR_*`, anything with `SESSION` or `TOKEN` in its name, and similar).
 - Outside state such as a running database isn't in the key, so a change there can replay a stale pass. See [When a cached pass looks wrong](#when-a-cached-pass-looks-wrong).
 - One hit in every `PROCTOR_CAS_VERIFY` (10 by default, `0` turns it off) runs instead of replaying and logs `cas: "verify"` with `casVerify: "match"` or `"mismatch"`. A mismatch deletes the saved pass and shows up in `proctor report`.
+- A merge-gate run logs `inputKey`, the key its inputs would have, and never replays by it. Rows with the same `inputKey` are gates that ran again on unchanged files.
 - Merge-gate runs skip the cache unless `PROCTOR_CAS=force`: `PROCTOR_TIER=gate`, `playwright`, `e2e*` and `bun run land`.
 - For a diff-scoped script (`test:affected`, `check:affected`), the key also covers the commits of origin's default branch, `main` and any branch its arguments name.
 - Commands that write output files skip it too: `bun run build*`, and `tsc` or `tsgo` without `--noEmit`.
