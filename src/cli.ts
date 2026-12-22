@@ -261,6 +261,7 @@ async function run(raw: string[]) {
       brief: namesFewTestFiles(inv),
       e2e: inv.e2e,
       heavyRoot: slotsRoot("heavy"),
+      e2eRoot: slotsRoot("e2e"),
       cap: () => {
         const policy = slotPolicyForLane("heavy");
         return policy ? slotCountNow(policy) : undefined;

@@ -261,7 +261,7 @@ jq -c --arg id 'RUN_ID' 'select(.runId == $id) |
 
 #### Remote lane
 
-- With `PROCTOR_REMOTE=<program>` set, heavy runs in any repo (or only the repos in comma-separated `PROCTOR_REMOTE_REPOS`) go to `<program>` when other heavy runs are queued or every heavy slot is busy. Runs stay local while a heavy slot is free, and so do `bun test` commands that name one or two files, since those may hit the per-file cache or use the fast lane.
+- With `PROCTOR_REMOTE=<program>` set, heavy runs in any repo (or only the repos in comma-separated `PROCTOR_REMOTE_REPOS`) go to `<program>` when other heavy runs are queued or every heavy slot is busy, or for an e2e run, when it would wait for an e2e slot. Runs stay local while a heavy slot is free, and so do `bun test` commands that name one or two files, since those may hit the per-file cache or use the fast lane.
 - proctor calls `<program> <worktree> -- <command...>` with `PROCTOR_REMOTE_CWD` set to the folder inside the worktree and `PROCTOR_REMOTE_CACHE` set to `<home>/remote`, then exits with `<program>`'s exit code.
 - Exit code 75 means the run didn't start remotely (the host didn't answer or the upload timed out). Overflow runs then run locally and log `fallback: "local"` in `runs.jsonl`. Runs sent with `--remote` exit 75.
 - `proctor run --remote` sends that run in any lane. It needs `PROCTOR_REMOTE` (and the repo in `PROCTOR_REMOTE_REPOS`, if that's set), and exits with an error instead of running locally when either is missing.
