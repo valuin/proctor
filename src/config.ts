@@ -17,6 +17,8 @@ export type GateTier = v.InferOutput<typeof GateTier>;
 export const CasMode = v.picklist(["on", "off", "shadow", "force"], "on, off, shadow or force");
 export type CasMode = v.InferOutput<typeof CasMode>;
 
+const QosMode = v.picklist(["inherit", "ac", "normal"], "inherit, ac or normal");
+
 const ClampMode = v.picklist(["on", "off", "hourly"], "on, off or hourly");
 
 const SWITCH = ["on", "off", "1", "0"] as const;
@@ -68,6 +70,8 @@ const Env = v.object({
   PROCTOR_ROLE: v.optional(Role),
   PROCTOR_TIER: v.optional(GateTier),
   PROCTOR_CLAMP: v.optional(ClampMode, "off"),
+  /** Put a job that another program moved to macOS background priority back at normal: never, on mains power, or always. */
+  PROCTOR_QOS: v.optional(QosMode, "inherit"),
 
   // Slots: how many jobs run at once.
   PROCTOR_SLOTS: v.optional(Cap, "off"),

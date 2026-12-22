@@ -40,7 +40,7 @@ import {
   startTee,
 } from "./job.ts";
 import { acquire, type Lease, stillHeld, waitForDirChange } from "./lease.js";
-import { bunParallelFor, pgliteSnapEnabled, sampleMemoryPressure } from "./pressure.ts";
+import { backgroundCount, bunParallelFor, pgliteSnapEnabled, sampleMemoryPressure } from "./pressure.ts";
 import type { RemoteReason } from "./remote.ts";
 import type { FileHasher, FileVerdict, JunitFileResult } from "./rts.ts";
 import type { GitPlace } from "./runs.ts";
@@ -526,6 +526,7 @@ async function runWhole(job: Job) {
     usage = {
       peakRssMb: Math.max(usage.peakRssMb ?? 0, phase2.usage.peakRssMb ?? 0) || undefined,
       avgCores: phase2.usage.avgCores ?? usage.avgCores,
+      throttled: Math.max(usage.throttled ?? 0, phase2.usage.throttled ?? 0) || undefined,
     };
   }
   slot.release();
@@ -1603,6 +1604,7 @@ async function status() {
   const pressure = sampleMemoryPressure({ home }), jobs = activeJobs(), cores = availableParallelism(), load1 = loadavg()[0] ?? 0;
   const fastPolicy = slotPolicyForLane("fast"), heavyPolicy = slotPolicyForLane("heavy");
   const stats = verdictStats(verdictsDir()), rts = rtsStats(verdictsDir());
+  const background = backgroundCount(jobs.map((job) => job.pid));
   const cap = (p: ReturnType<typeof slotPolicyForLane>) => (p ? slotCountFor(p, { cores, load1, pressureTier: pressure.tier }) : "off");
   console.log([
     `proctor status (${home})`,
@@ -1613,6 +1615,9 @@ async function status() {
     `  E2E at once:     ${heavyPolicy ? configOf().PROCTOR_E2E_SLOTS || "no limit" : "off"}`,
     `  CAS verdicts:    ${stats.count} entries (${(stats.totalBytes / 1024 / 1024).toFixed(2)} MiB) in ${stats.dir}`,
     `  RTS per-file:    ${rts.verdictCount} verdicts, ${rts.traceCount} traces (${(rts.totalBytes / 1024 / 1024).toFixed(2)} MiB)`,
+    ...(background > 0
+      ? [`  CPU priority:    ${background} of ${jobs.length} jobs run at macOS background priority, several times slower. Another program lowers them; PROCTOR_QOS=ac puts them back.`]
+      : []),
     `  Active jobs:     ${jobs.length}`,
     ...jobs.map((j) => `    - [${j.lane}/${j.role}] pid=${j.pid} ${j.cmd}`),
   ].join("\n"));

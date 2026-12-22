@@ -7,6 +7,7 @@ import * as v from "valibot";
 
 import { configOf } from "./config.ts";
 import { readJson, writeAtomic } from "./store.ts";
+import { BACKGROUND_PRI } from "./tree.js";
 
 export type PressureTier = "normal" | "elevated" | "warn" | "critical";
 
@@ -200,4 +201,37 @@ export function processSnapshotAsync(home?: string): Promise<{ pri?: number }> {
       resolve({ pri });
     });
   });
+}
+
+const POWER_TTL_MS = 30_000;
+let power: { at: number; battery: boolean } | undefined;
+
+/** Whether this Mac runs on its battery, asked at most every 30 s. An unreadable answer counts as battery. */
+function onBattery(): boolean {
+  if (!power || Date.now() - power.at > POWER_TTL_MS) {
+    let battery = true;
+    try {
+      battery = !execFileSync("pmset", ["-g", "ps"], { encoding: "utf8", timeout: 1_500 }).includes("'AC Power'");
+    } catch { /* unreadable */ }
+    power = { at: Date.now(), battery };
+  }
+  return power.battery;
+}
+
+/** What `spawnTree`'s `lift` asks under `PROCTOR_QOS`, or undefined when jobs keep the priority they are given. */
+export function qosLift(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): (() => boolean) | undefined {
+  const mode = configOf(env).PROCTOR_QOS;
+  if (platform !== "darwin" || mode === "inherit") return undefined;
+  return mode === "normal" ? () => true : () => !onBattery();
+}
+
+/** How many of `pids` macOS runs at background priority. */
+export function backgroundCount(pids: number[], platform: NodeJS.Platform = process.platform): number {
+  if (platform !== "darwin" || pids.length === 0) return 0;
+  try {
+    const out = execFileSync("ps", ["-o", "pri=", "-p", pids.join(",")], { encoding: "utf8", timeout: 1_500 });
+    return out.split("\n").filter((line) => line.trim() === String(BACKGROUND_PRI)).length;
+  } catch {
+    return 0;
+  }
 }

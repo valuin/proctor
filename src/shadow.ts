@@ -212,6 +212,7 @@ export async function shadowCmd(argv: string[], { home, cliFile }: { home: strin
         PROCTOR_CAS_QUIET: "1",
         PROCTOR_TIER: "inner",
         PROCTOR_JOB: "",
+        PROCTOR_QOS: "inherit",
       },
     });
     const forward = (sig: NodeJS.Signals) => { try { child.kill(sig); } catch { /* ignore */ } };

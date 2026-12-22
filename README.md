@@ -151,7 +151,7 @@ Every tenth hit runs for real to catch this. A result that doesn't match deletes
 
 ### `proctor run [--lane fast|heavy] [--tier inner|gate] [--no-cas] [--remote] [--hybrid] [--] <command...>`
 
-Runs a check, tees its output, and adds a line to `runs.jsonl` in `~/Library/Caches/proctor` (`~/.cache/proctor` on Linux and Windows, or `PROCTOR_HOME`). That folder is `<home>` below. Runs that aren't split through the per-file test cache also log `peakRssMb` and `avgCores`: the process group's peak memory and its mean CPU use in cores, sampled every 5 s. On Windows both come from the Job Object when the run ends, and `peakRssMb` there is peak committed memory, not resident memory.
+Runs a check, tees its output, and adds a line to `runs.jsonl` in `~/Library/Caches/proctor` (`~/.cache/proctor` on Linux and Windows, or `PROCTOR_HOME`). That folder is `<home>` below. Runs that aren't split through the per-file test cache also log `peakRssMb` and `avgCores`: the peak memory and mean CPU use in cores of the run's processes, including browsers and others that leave its process group, sampled every 2 s. A process that starts and ends between two samples is missed. On Windows both come from the Job Object when the run ends, and `peakRssMb` there is peak committed memory, not resident memory.
 
 `--tier gate` (or `PROCTOR_TIER=gate`) marks a merge-gate run, the final check before you merge. A run marked this way skips the cache (unless `PROCTOR_CAS=force`) and runs Playwright with no failure cap.
 
@@ -191,6 +191,8 @@ jq -c --arg id 'RUN_ID' 'select(.runId == $id) |
 
 - `PROCTOR_CLAMP` is `off` by default, so runs aren't throttled with macOS `taskpolicy -c utility`.
 - Set `PROCTOR_CLAMP=on|hourly` to clamp background worktrees. Foreground runs are never clamped.
+- Other programs can lower your checks too: a battery saver, or an app that runs builds in the background. On macOS a job lowered to background priority runs several times slower, and tests with a timeout start failing. `proctor status` says how many active jobs are in that state, and `runs.jsonl` logs `throttled`, the share of the run spent there (0 to 1).
+- `PROCTOR_QOS=ac` puts each job proctor starts back at normal priority while the Mac is on mains power, checking once a second. `PROCTOR_QOS=normal` does it on battery as well. The default, `inherit`, changes nothing. Speculative `proctor shadow` runs stay in the background.
 
 #### Memory pressure and workers
 

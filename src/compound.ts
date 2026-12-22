@@ -9,6 +9,7 @@ import { readPackage, tokenizeSimpleCommand } from "./command.ts";
 import type { CasMode, GateTier } from "./config.ts";
 import { runtimeVersionOf, worktreeSnapshot } from "./hash.ts";
 import { inFamily, type Invocation, invocationOf, isLauncher, isPackageManager, plainScript } from "./invocation.ts";
+import { qosLift } from "./pressure.ts";
 import { type Arm, commandFor, type GitPlace } from "./runs.ts";
 import { spawnTree, type Tree } from "./tree.js";
 
@@ -164,7 +165,7 @@ type StepOutcome = { step: CompoundStep; exit: number | null; signal: NodeJS.Sig
 
 async function runCapturedStep(argv: string[], cwd: string, env: NodeJS.ProcessEnv, activeTrees: Set<Tree>) {
   const started = Date.now();
-  const tree = spawnTree(argv, { cwd, env, stdio: "pipe", usage: false });
+  const tree = spawnTree(argv, { cwd, env, stdio: "pipe", usage: false, lift: qosLift() });
   activeTrees.add(tree);
   const out: Buffer[] = [], err: Buffer[] = [];
   let outN = 0, errN = 0;

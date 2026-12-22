@@ -9,6 +9,7 @@ import {
   goMemLimitFor,
   parseVmStat,
   pgliteSnapEnabled,
+  qosLift,
   sampleMemoryPressure,
 } from "../src/pressure.ts";
 import { slotCountFor } from "../src/runs.ts";
@@ -26,6 +27,14 @@ Compressions:                            20226474063.
 Swapins:                                   158444805.
 Swapouts:                                  174807436.
 `;
+
+test("qosLift leaves priorities alone unless PROCTOR_QOS asks, and only on macOS", () => {
+  expect(qosLift({}, "darwin")).toBeUndefined();
+  expect(qosLift({ PROCTOR_QOS: "inherit" }, "darwin")).toBeUndefined();
+  expect(qosLift({ PROCTOR_QOS: "normal" }, "linux")).toBeUndefined();
+  expect(qosLift({ PROCTOR_QOS: "normal" }, "darwin")?.()).toBe(true);
+  expect(qosLift({ PROCTOR_QOS: "ac" }, "darwin")).toBeFunction();
+});
 
 test("parseVmStat parses page size, compressor occupancy, and swap counters", () => {
   const vm = parseVmStat(SAMPLE_VM_STAT);
