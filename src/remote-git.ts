@@ -74,6 +74,8 @@ const QUIET_S = 30;
 
 /** The remote script's exit code when git failed there before the job, on a full disk for one. */
 const SETUP_FAILED = 97;
+/** Below this much free disk, the remote removes worktrees nobody uses before it takes a run: 2 GiB. */
+const LOW_DISK_KB = 2 * 1024 * 1024;
 
 /** What the remote confirmed it holds after the last run. */
 export type Synced = { tree: string; sha: string; refs?: string };
@@ -309,6 +311,17 @@ base=$1 tree=$2 sha=$3 mode=$4 shallow=$5 slots=$6 cwd=$7 fetch=$8 url=$9; shift
 token_host=$1 refs=$2 origin_head=$3 extra=$4 depth=$5 files=$6 files_limit=$7 artifacts=$8; shift 8
 exec 9>.proctor-lock
 until flock -n 9; do echo "${HEADER}held" || exit 98; sleep 1; done
+free_kb() { df -Pk . | awk 'NR == 2 { print $4 }'; }
+# A full disk would fail this run and every one after it. Worktrees no run used for an hour go,
+# oldest first; a later run from one of them sends it again.
+if [ "$(free_kb)" -lt ${LOW_DISK_KB} ]; then
+  ls -tr ../../*/*/.proctor-lock 2>/dev/null | while read -r lock; do
+    [ "$(free_kb)" -lt ${LOW_DISK_KB} ] || break
+    old=\${lock%/.proctor-lock}
+    [ "$(cd "$old" && pwd -P)" != "$(pwd -P)" ] && [ -n "$(find "$lock" -mmin +60)" ] || continue
+    (flock -n 7 && rm -rf "$old" && echo "[proctor remote] low disk: removed \${old#../../}, unused for over an hour" >&2) 7>>"$lock"
+  done
+fi
 [ -d .git ] || { git init -q . && echo ".proctor-*" >>.git/info/exclude; } || exit 97
 if [ "$base" != - ] && ! git cat-file -e "$base^{tree}" 2>/dev/null; then echo "${HEADER}resync"; exit 96; fi
 # Pushed history comes from origin on this machine's own link; stdin stays for the pack.
