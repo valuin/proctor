@@ -80,6 +80,18 @@ When every local heavy slot is busy, proctor can send the next heavy run to any 
    `remote-git` keeps one SSH connection open, sends only the git objects the host lacks, and runs the sync and the check in one round trip. If the repo pulls private git dependencies on the host, see `PROCTOR_REMOTE_TOKEN` in the README.
 4. **Decide what goes remote beyond overflow**: `PROCTOR_REMOTE_E2E=<repo>,<repo>` sends those repos' e2e runs there always; `PROCTOR_REMOTE_FORCE` sends every heavy run. `PROCTOR_REMOTE_IDLE=<command>` is only for hosts billed by the started hour that are already up; leave it unset for per-second billing.
 5. **Sandboxes that sleep when idle** (E2B-compatible providers such as OpenScale): put a pool wrapper in front of `remote-git`, as the README's "Pools of auto-sleeping sandboxes" section describes. [osbox](https://github.com/valuin/osbox) is one that claims and wakes pooled boxes. With per-second billing, shorten `PROCTOR_REMOTE_PERSIST` (for example `60s`): an open SSH connection keeps a box awake.
+6. **Split long suites over several hosts** (needs a pool, so each run gets a host of its own): export `PROCTOR_REMOTE_SPLIT=4`, then name the scripts in the repo's `package.json`:
+
+   ```json
+   "proctor": {
+     "split": {
+       "e2e": { "together": ["^\\[setup\\]"], "reports": "e2e/.blob-report" },
+       "test": {}
+     }
+   }
+   ```
+
+   `together` keeps tests that need each other on one host, and only the person or the specs can tell you which those are. Put the block in the package that has Playwright and run the script from its folder. The README's `PROCTOR_REMOTE_SPLIT` entry has the rules. It works when the run prints `<n> tests on <h> hosts` and `<n>` is the whole suite.
 
 Done when `proctor run --remote -- <one heavy check>` exits with the check's own result and its line in `<home>/runs.jsonl` (`proctor status` prints `<home>`) carries a `remote` field, the reason it went remote. Exit code 75 means the run never started on the host: check SSH, then the host's toolchain.
 
@@ -93,5 +105,6 @@ Done when `proctor run --remote -- <one heavy check>` exits with the check's own
 | Every run is a cache miss | something changes per run in the environment or the tree (a timing tool's env var, a generated file the check writes) |
 | `proctor run --remote` exits 75 | never started on the host: SSH, `PROCTOR_REMOTE_HOST`, or a missing runtime there |
 | A remote run fell back to local | host unreachable or upload over 60 s; `runs.jsonl` shows `fallback: "local"` |
+| A long suite still goes to one host | the output says `<script> is not split over <h> hosts: <why>`; no such line means the `package.json` where it ran doesn't name the script in `proctor.split`, or `PROCTOR_REMOTE_SPLIT` is unset |
 | Shims point at a deleted Node version | rerun the `echo … >> ~/.zshenv` line after switching Node, and remove the old line |
 | proctor's own test suite fails under the shims | clear `PROCTOR_*` variables before running it, or tests read the live config |
