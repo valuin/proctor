@@ -450,6 +450,11 @@ async function runOnHosts(job: WorktreeJob, reason: RemoteReason, scripts: Recor
   const inv = plan?.script && plan.tests ? invocationOf(["bun", "run", plan.script]) : job.inv;
   const asked = split.splitArgs(inv, scripts);
   if (!asked) return;
+  // The repo asked for a split, so say why this run doesn't get one.
+  const goWhole = (why: string) => {
+    if (hosts > 1 && !quiet()) process.stderr.write(`[proctor] ${inv.script!.name} is not split over ${hosts} hosts: ${why}\n`);
+  };
+  if (asked.whole) return goWhole(asked.whole);
   const inputKey = await gateInputKey(job);
 
   const start = (count: string, on: number) =>
@@ -501,8 +506,11 @@ async function runOnHosts(job: WorktreeJob, reason: RemoteReason, scripts: Recor
   }
 
   const tests = plan?.tests ?? split.listTests(cwd, asked.args);
+  if (typeof tests === "string") return goWhole(tests);
+  if (!tests.length) return goWhole("Playwright lists no tests for it");
   // A test that its result line couldn't be matched to would never count as run.
-  if (!tests?.length || !tests.every(split.testKey)) return;
+  const unread = tests.find((test) => !split.testKey(test));
+  if (unread) return goWhole(`its planner named a test proctor can't read: ${unread}`);
   const { together, reports } = asked.config;
   const packs = split.packTests(tests, split.durationsOf(home, place.repo), { hosts, together });
   const argv = [...inv.argv.slice(0, inv.script!.at + 1), ...asked.args, ...(reports ? ["--reporter=list,blob"] : [])];
