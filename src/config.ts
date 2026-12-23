@@ -68,6 +68,8 @@ const Env = v.object({
   PROCTOR_ROLE: v.optional(Role),
   PROCTOR_TIER: v.optional(GateTier),
   PROCTOR_CLAMP: v.optional(ClampMode, "off"),
+  /** Ask a repo's planner (`proctor.plan`) what a run would do before it starts. */
+  PROCTOR_PLAN: v.optional(Switch, "on"),
 
   // Slots: how many jobs run at once.
   PROCTOR_SLOTS: v.optional(Cap, "off"),

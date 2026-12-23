@@ -42,6 +42,7 @@ import {
   startTee,
 } from "./job.ts";
 import { acquire, type Lease, stillHeld, waitForDirChange } from "./lease.js";
+import type { Plan } from "./plan.ts";
 import { bunParallelFor, pgliteSnapEnabled, sampleMemoryPressure } from "./pressure.ts";
 import type { RemoteReason } from "./remote.ts";
 import type { ShardRun } from "./split.ts";
@@ -229,6 +230,17 @@ async function run(raw: string[]) {
     ...(followUpArgv && { followUpArgv }),
   };
 
+  let plan: Plan | undefined;
+  if (repoConfig.plan && configOf().PROCTOR_PLAN) {
+    const { planOf } = await import("./plan.ts");
+    plan = planOf(inv, repoConfig.plan, cwd);
+    if (plan?.run === false) {
+      if (!quiet()) process.stderr.write(`[proctor] nothing to run: ${plan.reason ?? "its planner selected nothing"}\n`);
+      appendLog({ ...headOf(job), cas: "skip", plan: "nothing", waitMs: 0, ms: 0, exit: 0, signal: null });
+      process.exit(0);
+    }
+  }
+
   if (
     place?.worktree &&
     !opts.remote &&
@@ -270,7 +282,7 @@ async function run(raw: string[]) {
       },
       idle: () => remoteIsIdle(configOf().PROCTOR_REMOTE_IDLE),
     });
-    if (reason) await runOnHosts({ ...job, place }, reason, repoConfig.split);
+    if (reason) await runOnHosts({ ...job, place }, reason, repoConfig.split, plan);
     if (reason) await runOnRemote({ ...job, inv: unsplit, place }, reason);
   }
   // An explicit --remote never falls back to running here.
@@ -416,14 +428,16 @@ const browserJobOnHost = (argv: string[], cores: number | undefined) =>
 
 /**
  * Runs a script its repo lets proctor split on up to PROCTOR_REMOTE_SPLIT hosts at once: a
- * Playwright script by its tests and a `bun test` script by its files. Returns when the job has to go whole instead.
+ * Playwright script by its tests, or only those its planner picked, and a `bun test` script by its
+ * files. Returns when the job has to go whole instead.
  */
-async function runOnHosts(job: WorktreeJob, reason: RemoteReason, scripts: Record<string, SplitScript | undefined> | undefined) {
+async function runOnHosts(job: WorktreeJob, reason: RemoteReason, scripts: Record<string, SplitScript | undefined> | undefined, plan: Plan | undefined) {
   const { PROCTOR_REMOTE: program, PROCTOR_REMOTE_SPLIT: hosts, PROCTOR_REMOTE_CORES: cores } = configOf();
   if (!scripts || !program || hosts < 1) return;
   const { runRemote, remoteArgvOf } = await import("./remote.ts");
   const split = await import("./split.ts");
-  const { cwd, place, inv } = job;
+  const { cwd, place } = job;
+  const inv = plan?.script && plan.tests ? invocationOf(["bun", "run", plan.script]) : job.inv;
   const asked = split.splitArgs(inv, scripts);
   if (!asked) return;
 
@@ -446,6 +460,7 @@ async function runOnHosts(job: WorktreeJob, reason: RemoteReason, scripts: Recor
       cas: "bypass",
       remote: reason,
       split: { tests, hosts: shards.length, shards },
+      ...(plan?.tests && { plan: "tests" }),
       ...(logPath && { logPath }),
       waitMs: 0,
       ms,
@@ -471,7 +486,7 @@ async function runOnHosts(job: WorktreeJob, reason: RemoteReason, scripts: Recor
     return finish(result, result.files);
   }
 
-  const tests = split.listTests(cwd, asked.args);
+  const tests = plan?.tests ?? split.listTests(cwd, asked.args);
   // A test that its result line couldn't be matched to would never count as run.
   if (!tests?.length || !tests.every(split.testKey)) return;
   const { together, reports } = asked.config;

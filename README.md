@@ -185,6 +185,10 @@ jq -c --arg id 'RUN_ID' 'select(.runId == $id) |
 - Set `PROCTOR_RECEIPT` to a per-run JSONL path to collect queue and run durations, route and exit status without arguments. A remote duration includes transport. Automatic routing pauses for one minute after an adapter returns 75 or 255. Only a confirmed failure to start allows local fallback. Explicit `--remote` can probe during that minute.
 - E2e runs (`bun run e2e*` except `e2e:serve`, and `playwright test`) run one at a time inside the heavy lane while other heavy runs carry on. Change this with `PROCTOR_E2E_SLOTS=<N>|off`.
 - Pick a lane with `--lane` or `PROCTOR_LANE=fast|heavy`, or per script in `package.json`: `"proctor": { "lanes": { "check": "heavy" } }`.
+- A repo can name a planner for a script, so a run with nothing to do ends without a slot or a host: `"proctor": { "plan": { "e2e:affected": "bun scripts/e2e-affected.ts --plan" } }`. proctor runs it with the script's own arguments and reads the last line it prints:
+  - `{"run": false, "reason": "all 277 tests proven"}` ends the run as a pass.
+  - `{"run": true, "script": "e2e", "tests": ["[desktop] › login.e2e.ts:12:7 › signs in"]}` also lets `PROCTOR_REMOTE_SPLIT` send only those tests.
+  - A planner that fails or prints anything else changes nothing. `PROCTOR_PLAN=off` skips it.
 - Without a declaration, a fast-named command whose recent runs in that repo took over a minute (the median of the newest 20 in `runs.jsonl`) moves to the heavy lane. Diff-scoped `*:affected` scripts stay in `fast`.
 
 #### macOS QoS clamping

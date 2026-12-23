@@ -38,6 +38,8 @@ const PackageJson = v.looseObject({
       lanes: lenient(v.record(v.string(), lenient(Lane))),
       /** Git pathspecs of ignored files a remote run brings back, beside test reports (see remote-files.ts). */
       artifacts: lenient(v.array(v.string())),
+      /** A command per script that says what a run of it would do (see plan.ts). */
+      plan: lenient(v.record(v.string(), lenient(v.string()))),
       /** End-to-end scripts that PROCTOR_REMOTE_SPLIT may spread over several hosts. */
       split: lenient(v.record(v.string(), lenient(SplitScript))),
       /** Services kept running between runs and stopped once idle (see warm.ts). */

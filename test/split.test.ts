@@ -82,8 +82,8 @@ describe("a split run", () => {
     for (const dir of [bin, modules]) mkdirSync(dir, { recursive: true });
     execFileSync("git", ["init", "-q"], { cwd: repo });
     writeFileSync(path.join(repo, "package.json"), JSON.stringify({
-      scripts: { "e2e:isolated": "bun e2e.ts" },
-      proctor: { split: { "e2e:isolated": { reports: "e2e/.blob-report" } } },
+      scripts: { "e2e:isolated": "bun e2e.ts", "e2e:affected": "bun affected.ts" },
+      proctor: { plan: { "e2e:affected": `cat "${home}/plan"` }, split: { "e2e:isolated": { reports: "e2e/.blob-report" } } },
     }));
     const script = (file: string, body: string) => {
       writeFileSync(file, `#!/bin/sh\n${body}`);
@@ -99,6 +99,7 @@ END
 `);
     // Stands in for the host's bun: reports each test of its list, except as the files in home say.
     script(path.join(bin, "bun"), `
+case "$*" in *--test-list*) ;; *) echo whole >>"${home}/ran"; exit 0 ;; esac
 while [ "$1" != --test-list ]; do shift; done
 echo "$PLAYWRIGHT_BLOB_OUTPUT_NAME $PROCTOR_REMOTE_JOB: $(tr '\\n' ' ' <"$2")" >>"${home}/ran"
 code=0
@@ -173,6 +174,25 @@ exit $code
     expect(ran()).toHaveLength(1);
   });
 
+  test("the planner's pick is all that runs, and nothing starts when it picks nothing", () => {
+    writeFileSync(file("plan"), JSON.stringify({ run: true, script: "e2e:isolated", tests: [TESTS[1]] }));
+    expect(run("e2e:affected").status).toBe(0);
+    expect(ran()).toHaveLength(1);
+    expect(ran()[0]).toContain("two.e2e.ts");
+    expect(ran()[0]).not.toContain("one.e2e.ts");
+    writeFileSync(file("plan"), JSON.stringify({ run: false, reason: "all 4 tests proven" }));
+    const nothing = run("e2e:affected");
+    expect(nothing.status).toBe(0);
+    expect(nothing.stderr).toContain("nothing to run: all 4 tests proven");
+    expect(ran()).toHaveLength(1);
+  });
+
+  test("a planner that fails, or that is switched off, leaves the run as it was", () => {
+    expect(run("e2e:affected").status).toBe(0);
+    writeFileSync(file("plan"), JSON.stringify({ run: false }));
+    expect(run("e2e:affected", { PROCTOR_PLAN: "off" }).status).toBe(0);
+    expect(ran()).toEqual(["whole", "whole"]);
+  });
 });
 
 describe("a split bun test script", () => {
