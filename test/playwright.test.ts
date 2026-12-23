@@ -189,7 +189,7 @@ describe("Playwright expansion, fail-first, and --max-failures", () => {
       });
       expect(remote.status).toBe(0);
       const args: string[] = JSON.parse(readFileSync(record, "utf8"));
-      expect(args.slice(args.indexOf("--") + 1)).toEqual([...argv, "--max-failures=2"]);
+      expect(args.slice(args.indexOf("--") + 1)).toEqual(["env", "PROCTOR_REMOTE_JOB=1", ...argv, "--max-failures=2"]);
     }
   });
 });

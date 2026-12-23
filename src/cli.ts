@@ -369,9 +369,7 @@ async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
   const why = WHY_REMOTE[reason];
   process.stderr.write(`[proctor] ${why}: running on ${path.basename(program)}\n`);
   const tee = teeFor(Boolean(casKey) || job.inv.e2e);
-  const onHost = job.inv.e2e && config.PROCTOR_REMOTE_CORES
-    ? ["env", `PROCTOR_WORKERS=${config.PROCTOR_REMOTE_CORES}`, ...argv]
-    : argv;
+  const onHost = job.inv.e2e ? browserJobOnHost(argv, config.PROCTOR_REMOTE_CORES) : argv;
   const { child, done } = runRemote({
     program, worktree: place.worktree, cwd: job.cwd, argv: onHost, cacheDir: path.join(home, "remote"), piped: Boolean(tee),
   });
@@ -407,6 +405,10 @@ async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
   claim?.release();
   process.stderr.write(`[proctor] ${path.basename(program)} could not start it, so it runs here\n`);
 }
+
+/** A browser suite sizes itself, so it is told it has a host to itself and how many workers that host takes. */
+const browserJobOnHost = (argv: string[], cores: number | undefined) =>
+  ["env", "PROCTOR_REMOTE_JOB=1", ...(cores ? [`PROCTOR_WORKERS=${cores}`] : []), ...argv];
 
 /**
  * Splits a Playwright e2e job across local slots and PROCTOR_REMOTE concurrently.
