@@ -1,6 +1,6 @@
 {
   "name": "@valuinn/proctor",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "private": true,
   "description": "One machine-wide budget for test, typecheck, lint and e2e runs across every repository and worktree on a machine: two scheduling lanes, memory-pressure-aware parallelism, orphan Postgres sweeping and a cross-worktree cache of passing results.",
   "license": "MIT",
@@ -55,7 +55,7 @@
     "valibot": "1.6.0"
   },
   "optionalDependencies": {
-    "@valuinn/proctor-win32-arm64": "0.1.5",
-    "@valuinn/proctor-win32-x64": "0.1.5"
+    "@valuinn/proctor-win32-arm64": "0.1.6",
+    "@valuinn/proctor-win32-x64": "0.1.6"
   }
 }

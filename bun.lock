@@ -12,8 +12,8 @@
         "typescript": "7.0.2",
       },
       "optionalDependencies": {
-        "@valuinn/proctor-win32-arm64": "0.1.5",
-        "@valuinn/proctor-win32-x64": "0.1.5",
+        "@valuinn/proctor-win32-arm64": "0.1.6",
+        "@valuinn/proctor-win32-x64": "0.1.6",
       },
     },
   },
