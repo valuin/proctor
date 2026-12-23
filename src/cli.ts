@@ -43,7 +43,7 @@ import {
 } from "./job.ts";
 import { acquire, type Lease, stillHeld, waitForDirChange } from "./lease.js";
 import type { Plan } from "./plan.ts";
-import { bunParallelFor, pgliteSnapEnabled, sampleMemoryPressure } from "./pressure.ts";
+import { backgroundCount, bunParallelFor, pgliteSnapEnabled, sampleMemoryPressure } from "./pressure.ts";
 import type { RemoteReason } from "./remote.ts";
 import type { ShardRun } from "./split.ts";
 import type { FileHasher, FileVerdict, JunitFileResult } from "./rts.ts";
@@ -127,6 +127,13 @@ function namesFewTestFiles({ argv, tool, sub }: Invocation) {
   const named = argv.slice(2).filter((arg) => !arg.startsWith("-"));
   return named.length >= 1 && named.length <= 2 && named.every((arg) => /\.(test|spec)\.[cm]?[jt]sx?$/.test(arg));
 }
+
+/**
+ * The key a merge-gate run's inputs would have, for its log line only: a gate never replays a
+ * pass, and equal keys in `runs.jsonl` say how often one ran again on the same files.
+ */
+const gateInputKey = ({ inv, cwd, place, tier, eligible, casMode }: Job) =>
+  tier === "gate" && !eligible && casMode !== "off" ? computeCasKey({ inv, cwd, place, tier }) : undefined;
 
 /** Rough SRPT priority hint (ms) for non-RTS commands. */
 function estimateCommandPriorityMs({ argv, tool, sub, e2e }: Invocation, lane: Lane) {
@@ -276,6 +283,7 @@ async function run(raw: string[]) {
       brief: namesFewTestFiles(inv),
       e2e: inv.e2e,
       heavyRoot: slotsRoot("heavy"),
+      e2eRoot: slotsRoot("e2e"),
       cap: () => {
         const policy = slotPolicyForLane("heavy");
         return policy ? slotCountNow(policy) : undefined;
@@ -386,6 +394,7 @@ async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
   process.stderr.write(`[proctor] ${why}: running on ${path.basename(program)}\n`);
   const tee = teeFor(Boolean(casKey) || job.inv.e2e);
   const onHost = job.inv.e2e ? browserJobOnHost(argv, config.PROCTOR_REMOTE_CORES) : argv;
+  const inputKey = await gateInputKey(job);
   const { child, done } = runRemote({
     program, worktree: place.worktree, cwd: job.cwd, argv: onHost, cacheDir: path.join(home, "remote"), piped: Boolean(tee),
   });
@@ -411,6 +420,7 @@ async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
     ...head,
     ...cas,
     ...(casKey && { casKey }),
+    ...(inputKey && { inputKey }),
     ...(tee?.logPath && { logPath: tee.logPath }),
     waitMs: 0,
     ...result,
@@ -440,6 +450,7 @@ async function runOnHosts(job: WorktreeJob, reason: RemoteReason, scripts: Recor
   const inv = plan?.script && plan.tests ? invocationOf(["bun", "run", plan.script]) : job.inv;
   const asked = split.splitArgs(inv, scripts);
   if (!asked) return;
+  const inputKey = await gateInputKey(job);
 
   const start = (count: string, on: number) =>
     process.stderr.write(`[proctor] ${WHY_REMOTE[reason]}: ${count} on ${on} ${on === 1 ? "host" : "hosts"} through ${path.basename(program)}\n`);
@@ -461,6 +472,7 @@ async function runOnHosts(job: WorktreeJob, reason: RemoteReason, scripts: Recor
       remote: reason,
       split: { tests, hosts: shards.length, shards },
       ...(plan?.tests && { plan: "tests" }),
+      ...(inputKey && { inputKey }),
       ...(logPath && { logPath }),
       waitMs: 0,
       ms,
@@ -594,6 +606,7 @@ async function runWhole(job: Job) {
   const command = commandFor(effectiveArgv, role, slot.arm);
   const before = slot.before();
   const tee = teeFor(Boolean(casKey) || inv.e2e);
+  const inputKey = await gateInputKey(job);
   const spawnEnv = {
     ...process.env,
     ...jobEnv({ lane, tier, goThreads, goMemLimit, workers: bunParallel }),
@@ -618,6 +631,7 @@ async function runWhole(job: Job) {
     usage = {
       peakRssMb: Math.max(usage.peakRssMb ?? 0, phase2.usage.peakRssMb ?? 0) || undefined,
       avgCores: phase2.usage.avgCores ?? usage.avgCores,
+      throttled: Math.max(usage.throttled ?? 0, phase2.usage.throttled ?? 0) || undefined,
     };
   }
   slot.release();
@@ -638,6 +652,7 @@ async function runWhole(job: Job) {
     ...headOf(job),
     ...cas,
     ...(casKey && { casKey }),
+    ...(inputKey && { inputKey }),
     ...(tee?.logPath && { logPath: tee.logPath }),
     arm: slot.arm,
     clamped: command !== effectiveArgv,
@@ -1694,6 +1709,7 @@ async function status() {
   const pressure = sampleMemoryPressure({ home }), jobs = activeJobs(), cores = availableParallelism(), load1 = loadavg()[0] ?? 0;
   const fastPolicy = slotPolicyForLane("fast"), heavyPolicy = slotPolicyForLane("heavy");
   const stats = verdictStats(verdictsDir()), rts = rtsStats(verdictsDir());
+  const background = backgroundCount(jobs.map((job) => job.pid));
   const cap = (p: ReturnType<typeof slotPolicyForLane>) => (p ? slotCountFor(p, { cores, load1, pressureTier: pressure.tier }) : "off");
   console.log([
     `proctor status (${home})`,
@@ -1704,6 +1720,9 @@ async function status() {
     `  E2E at once:     ${heavyPolicy ? configOf().PROCTOR_E2E_SLOTS || "no limit" : "off"}`,
     `  CAS verdicts:    ${stats.count} entries (${(stats.totalBytes / 1024 / 1024).toFixed(2)} MiB) in ${stats.dir}`,
     `  RTS per-file:    ${rts.verdictCount} verdicts, ${rts.traceCount} traces (${(rts.totalBytes / 1024 / 1024).toFixed(2)} MiB)`,
+    ...(background > 0
+      ? [`  CPU priority:    ${background} of ${jobs.length} jobs run at macOS background priority, several times slower. Another program lowers them; PROCTOR_QOS=ac puts them back.`]
+      : []),
     `  Active jobs:     ${jobs.length}`,
     ...jobs.map((j) => `    - [${j.lane}/${j.role}] pid=${j.pid} ${j.cmd}`),
   ].join("\n"));

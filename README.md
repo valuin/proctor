@@ -151,7 +151,7 @@ Every tenth hit runs for real to catch this. A result that doesn't match deletes
 
 ### `proctor run [--lane fast|heavy] [--tier inner|gate] [--no-cas] [--remote] [--hybrid] [--] <command...>`
 
-Runs a check, tees its output, and adds a line to `runs.jsonl` in `~/Library/Caches/proctor` (`~/.cache/proctor` on Linux and Windows, or `PROCTOR_HOME`). That folder is `<home>` below. Runs that aren't split through the per-file test cache also log `peakRssMb` and `avgCores`: the process group's peak memory and its mean CPU use in cores, sampled every 5 s. On Windows both come from the Job Object when the run ends, and `peakRssMb` there is peak committed memory, not resident memory.
+Runs a check, tees its output, and adds a line to `runs.jsonl` in `~/Library/Caches/proctor` (`~/.cache/proctor` on Linux and Windows, or `PROCTOR_HOME`). That folder is `<home>` below. Runs that aren't split through the per-file test cache also log `peakRssMb` and `avgCores`: the peak memory and mean CPU use in cores of the run's processes, including browsers and others that leave its process group, sampled every 2 s. A process that starts and ends between two samples is missed. On Windows both come from the Job Object when the run ends, and `peakRssMb` there is peak committed memory, not resident memory.
 
 `--tier gate` (or `PROCTOR_TIER=gate`) marks a merge-gate run, the final check before you merge. A run marked this way skips the cache (unless `PROCTOR_CAS=force`) and runs Playwright with no failure cap.
 
@@ -195,6 +195,8 @@ jq -c --arg id 'RUN_ID' 'select(.runId == $id) |
 
 - `PROCTOR_CLAMP` is `off` by default, so runs aren't throttled with macOS `taskpolicy -c utility`.
 - Set `PROCTOR_CLAMP=on|hourly` to clamp background worktrees. Foreground runs are never clamped.
+- Other programs can lower your checks too: a battery saver, or an app that runs builds in the background. On macOS a job lowered to background priority runs several times slower, and tests with a timeout start failing. `proctor status` says how many active jobs are in that state, and `runs.jsonl` logs `throttled`, the share of the run spent there (0 to 1).
+- `PROCTOR_QOS=ac` puts each job proctor starts back at normal priority while the Mac is on mains power, checking once a second. `PROCTOR_QOS=normal` does it on battery as well. The default, `inherit`, changes nothing. Speculative `proctor shadow` runs stay in the background.
 
 #### Memory pressure and workers
 
@@ -218,6 +220,7 @@ jq -c --arg id 'RUN_ID' 'select(.runId == $id) |
 - Environment variables count except session, terminal, token and agent variables (`PATH`, `TERM*`, `SSH_*`, `PROCTOR_*`, anything with `SESSION` or `TOKEN` in its name, and similar).
 - Outside state such as a running database isn't in the key, so a change there can replay a stale pass. See [When a cached pass looks wrong](#when-a-cached-pass-looks-wrong).
 - One hit in every `PROCTOR_CAS_VERIFY` (10 by default, `0` turns it off) runs instead of replaying and logs `cas: "verify"` with `casVerify: "match"` or `"mismatch"`. A mismatch deletes the saved pass and shows up in `proctor report`.
+- A merge-gate run logs `inputKey`, the key its inputs would have, and never replays by it. Rows with the same `inputKey` are gates that ran again on unchanged files.
 - Merge-gate runs skip the cache unless `PROCTOR_CAS=force`: `PROCTOR_TIER=gate`, `playwright`, `e2e*` and `bun run land`.
 - For a diff-scoped script (`test:affected`, `check:affected`), the key also covers the commits of origin's default branch, `main` and any branch its arguments name.
 - Commands that write output files skip it too: `bun run build*`, and `tsc` or `tsgo` without `--noEmit`.
@@ -265,7 +268,7 @@ jq -c --arg id 'RUN_ID' 'select(.runId == $id) |
 
 #### Remote lane
 
-- With `PROCTOR_REMOTE=<program>` set, heavy runs in any repo (or only the repos in comma-separated `PROCTOR_REMOTE_REPOS`) go to `<program>` when other heavy runs are queued or every heavy slot is busy. Runs stay local while a heavy slot is free, and so do `bun test` commands that name one or two files, since those may hit the per-file cache or use the fast lane.
+- With `PROCTOR_REMOTE=<program>` set, heavy runs in any repo (or only the repos in comma-separated `PROCTOR_REMOTE_REPOS`) go to `<program>` when other heavy runs are queued or every heavy slot is busy, or for an e2e run, when it would wait for an e2e slot. Runs stay local while a heavy slot is free, and so do `bun test` commands that name one or two files, since those may hit the per-file cache or use the fast lane.
 - proctor calls `<program> <worktree> -- <command...>` with `PROCTOR_REMOTE_CWD` set to the folder inside the worktree and `PROCTOR_REMOTE_CACHE` set to `<home>/remote`, then exits with `<program>`'s exit code.
 - Exit code 75 means the run didn't start remotely (the host didn't answer or the upload timed out). Overflow runs then run locally and log `fallback: "local"` in `runs.jsonl`. Runs sent with `--remote` exit 75.
 - `proctor run --remote` sends that run in any lane. It needs `PROCTOR_REMOTE` (and the repo in `PROCTOR_REMOTE_REPOS`, if that's set), and exits with an error instead of running locally when either is missing.
@@ -280,6 +283,7 @@ jq -c --arg id 'RUN_ID' 'select(.runId == $id) |
 - `scripts/remote-git` does this over SSH to `PROCTOR_REMOTE_HOST`:
   - It keeps one SSH connection per host open between runs (`PROCTOR_REMOTE_PERSIST`, `10m` by default), snapshots the working tree as git objects, sends only the objects the host lacks, and checks out into `~/proctor/<repo>/<worktree name>`. When HEAD moves, it sends HEAD and its last 30 commits.
   - `bun install` runs only when `bun.lock` or a `package.json` changed. Files left by earlier runs are removed unless `.gitignore` covers them.
+  - When the host has under 2 GiB of disk free, worktrees under `~/proctor` that no run used for an hour are removed, oldest first, before the run starts. The next run from one of them sends it again.
   - Files the run changed or created come back into your worktree, and proctor lists them. For ignored files, only what the run wrote in a test report folder (`playwright-report`, `test-results`, `.report`, `.results` and similar) comes back. Name more in `package.json` as git pathspecs: `"proctor": { "artifacts": ["out/*.json"] }`. A file you edited, created or deleted during the run stays as you left it, and the run's copy goes to a folder proctor names. Nothing is deleted on your machine. Reports over `PROCTOR_REMOTE_FILES_LIMIT` megabytes in total (`100` by default) stay on the host. `PROCTOR_REMOTE_FILES=off` turns all of this off. A file of 32 KB or more is sent only when no run in the last week brought the same content to this machine, so screenshots that look the same in every run cost nothing after the first.
   - The host gets origin's default branch, your branch's upstream, your local copy of the default branch, and any branch the command names, with enough history to find where HEAD left them. So `git diff origin/main...HEAD` gives the same answer there. A branch more than 500 commits from HEAD stays behind, and proctor says so.
   - The sync and the run share one SSH command, so each run costs one round trip on top of the check. One run at a time uses each remote worktree, and `PROCTOR_REMOTE_SLOTS` caps runs on the host (a number, `off`, or a quarter of the cores by default). Extra runs wait on the host.

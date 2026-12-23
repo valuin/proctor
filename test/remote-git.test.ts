@@ -858,6 +858,36 @@ exec "${ssh}" "$@"
     expect(res.stderr).toContain("box could not set the worktree up, so the job did not start there");
     expect(JSON.parse(readFileSync(report, "utf8")).reason).toBe("setup");
   });
+
+  test("a host low on disk drops worktrees unused for an hour, never this one or one in use", () => {
+    const other = (name: string, minutes: number) => {
+      const dir = path.join(remoteHome, "proctor", "other", name);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(path.join(dir, ".proctor-lock"), "");
+      const at = new Date(Date.now() - minutes * 60_000);
+      utimesSync(path.join(dir, ".proctor-lock"), at, at);
+      return dir;
+    };
+    const df = (kb: number) =>
+      writeFileSync(path.join(home, "bin", "df"), `#!/bin/sh\necho head; echo "disk 1 1 ${kb} 1% /"\n`, { mode: 0o755 });
+    const [old, recent, busy] = [other("old", 300), other("recent", 5), other("busy", 300)];
+    const unmanaged = path.join(remoteHome, "proctor", "other", "notes");
+    mkdirSync(unmanaged);
+    const holder = spawn("perl", ["-e", `use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]); flock($f, LOCK_EX); $| = 1; print "held\n"; sleep 60`, path.join(busy, ".proctor-lock")], { stdio: ["ignore", "pipe", "ignore"] });
+    try {
+      execFileSync("sh", ["-c", `for i in $(seq 100); do perl -e 'use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]); exit(flock($f, LOCK_EX | LOCK_NB) ? 1 : 0)' "$1" && exit 0; sleep 0.05; done; exit 1`, "sh", path.join(busy, ".proctor-lock")]);
+      df(50_000_000);
+      expect(run(["true"]).status).toBe(0);
+      expect(existsSync(old)).toBe(true);
+      df(1000);
+      const res = run(["true"]);
+      expect(res.status).toBe(0);
+      expect(res.stderr).toContain("low disk: removed other/old");
+      expect([old, recent, busy, unmanaged, there()].map((dir) => existsSync(dir))).toEqual([false, true, true, true, true]);
+    } finally {
+      holder.kill("SIGKILL");
+    }
+  }, 20_000);
 });
 
 test("withoutFilesLine takes the line out wherever the chunks split it, and passes on what only looks like it", () => {

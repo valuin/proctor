@@ -107,6 +107,20 @@ describe("remoteReasonOf", () => {
     expect(idle({ e2e: true, env: { ...on, PROCTOR_REMOTE_E2E: "api" } })).toBe("e2e");
   });
 
+  test("an e2e run goes remote when it would wait for an e2e slot, though the heavy lane has room", () => {
+    const e2eRoot = path.join(home, "lane-slots", "e2e");
+    const e2e = (env: NodeJS.ProcessEnv = {}, isE2e = true) =>
+      remoteReasonOf({ repo: "api", lane: "heavy", e2e: isE2e, heavyRoot: heavyRoot(), e2eRoot, cap: () => 4, env: { ...on, ...env } });
+    expect(e2e()).toBeUndefined();
+    holdLease(path.join(e2eRoot, "slot-0"));
+    expect(e2e()).toBe("full");
+    expect(e2e({ PROCTOR_E2E_SLOTS: "2" })).toBeUndefined();
+    expect(e2e({ PROCTOR_E2E_SLOTS: "off" })).toBeUndefined();
+    expect(e2e({}, false)).toBeUndefined();
+    holdLease(path.join(e2eRoot, "queue", "w.json"), { id: "w", priority: 60_000, enqueuedAt: Date.now() });
+    expect(e2e({ PROCTOR_E2E_SLOTS: "2" })).toBe("queued");
+  });
+
   test("asks the idle check only when nothing else decided", () => {
     holdSlot();
     let asked = 0;

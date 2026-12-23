@@ -62,6 +62,42 @@ test("a tree reports its peak memory and mean cores, and nothing when it ends be
   expect(short.usage).toEqual({});
 });
 
+test("usage counts a process that left the command's group", async () => {
+  const busy = `const end = Date.now() + 2500; while (Date.now() < end);`;
+  const parent = `require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(busy)}], { detached: true, stdio: "ignore" }).on("exit", () => process.exit(0))`;
+  const { usage } = await spawnTree(["node", "-e", parent], { env, stdio: "ignore", usage: true }).exited;
+  expect(usage.avgCores).toBeGreaterThan(0);
+});
+
+const priOf = (pid: number) => spawnSync("ps", ["-o", "pri=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim();
+/** Starts a tree with a process in its own group, puts both in the background and gives their pids. */
+const demoted = async (lift: (() => boolean) | undefined) => {
+  const script = `const c = require("node:child_process").spawn("sleep", ["30"], { detached: true, stdio: "ignore" }); console.log(c.pid); setTimeout(() => {}, 30000)`;
+  const tree = spawnTree(["node", "-e", script], { env, stdio: "pipe", usage: true, lift });
+  const child = await new Promise<number>((resolve) => tree.stdout?.once("data", (chunk: Buffer) => resolve(Number(chunk.toString()))));
+  const keeper = tree.keeper;
+  if (!keeper || !("group" in keeper)) throw new Error("expected a group keeper");
+  const pids = [keeper.group, child];
+  for (const pid of pids) spawnSync("/usr/sbin/taskpolicy", ["-b", "-p", String(pid)]);
+  return { pids, end: async () => (process.kill(child, "SIGKILL"), tree.stop("SIGKILL"), (await tree.exited).usage) };
+};
+
+test.if(process.platform === "darwin")("lift puts a tree another program moved to the background back at normal priority", async () => {
+  const { pids, end } = await demoted(() => true);
+  for (let i = 0; i < 80 && pids.some((pid) => priOf(pid) === "4"); i++) await Bun.sleep(50);
+  expect(pids.map(priOf)).not.toContain("4");
+  await end();
+});
+
+test.if(process.platform === "darwin")("without lift, or while it says no, the tree stays in the background and usage says so", async () => {
+  for (const lift of [undefined, () => false]) {
+    const { pids, end } = await demoted(lift);
+    await Bun.sleep(1_500);
+    expect(pids.map(priOf)).toEqual(["4", "4"]);
+    expect((await end()).throttled).toBeGreaterThan(0);
+  }
+});
+
 test("a process keeper lives only while a process with its pid runs that started no later than it says", async () => {
   const tree = spawnTree(["sleep", "30"], { env, stdio: "pipe" });
   const keeper = tree.keeper;

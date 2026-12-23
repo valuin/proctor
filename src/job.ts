@@ -12,7 +12,7 @@ import * as v from "valibot";
 import { dropVerdict, pruneLogs, readVerdict, runClaimFile, type VerdictKey, writeVerdict } from "./cas.ts";
 import { type CasMode, configOf, GateTier, Lane, Role } from "./config.ts";
 import { acquire, liveLeases, type Lease, stillHeld, waitForDirChange } from "./lease.js";
-import { goMemLimitFor, processSnapshotAsync, sampleMemoryPressure } from "./pressure.ts";
+import { goMemLimitFor, processSnapshotAsync, qosLift, sampleMemoryPressure } from "./pressure.ts";
 import { proctorBuild, runId, Arm, armOf, type GitPlace, goThreadsFor, proctorHome, recordCmdDuration, slotCountFor, type SlotPolicy, slotPolicyForLane } from "./runs.ts";
 import { countHeldSlots, takeSlot } from "./slots.js";
 import { type Keeper, spawnTree, type TreeExit } from "./tree.js";
@@ -264,7 +264,7 @@ export async function spawnJob(
     slot,
   }: { cwd?: string; env: NodeJS.ProcessEnv; tee?: Pick<Tee, "attach">; usage?: boolean; slot: { adopt(keeper: Keeper): void } },
 ): Promise<TreeExit> {
-  const tree = spawnTree(command, { cwd, env, stdio: tee ? "pipe" : "inherit", usage });
+  const tree = spawnTree(command, { cwd, env, stdio: tee ? "pipe" : "inherit", usage, lift: qosLift() });
   try {
     if (tree.keeper) slot.adopt(tree.keeper);
   } catch (error) {

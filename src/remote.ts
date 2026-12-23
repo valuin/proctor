@@ -73,6 +73,7 @@ export type RemoteReason = "asked" | "e2e" | "forced" | "queued" | "full" | "idl
  * A `brief` job (seconds of work: a `bun test` that names one or two test files) leaves only when
  * asked or forced: here the per-file cache may answer it, and short tests take the fast lane.
  * An `e2e` run of a repo `PROCTOR_REMOTE_E2E` names (or every repo, with `all`) leaves in any lane.
+ * `e2eRoot` holds the slots e2e runs take before a heavy one, so an e2e run that would wait there leaves too.
  * `idle` is asked last, only for a heavy job that would otherwise run here and is not an e2e run.
  */
 export function remoteReasonOf({
@@ -82,6 +83,7 @@ export function remoteReasonOf({
   brief = false,
   e2e = false,
   heavyRoot,
+  e2eRoot,
   cap,
   idle,
   env = process.env,
@@ -92,6 +94,7 @@ export function remoteReasonOf({
   brief?: boolean;
   e2e?: boolean;
   heavyRoot: string;
+  e2eRoot?: string;
   cap: () => number | undefined;
   idle?: () => boolean;
   env?: NodeJS.ProcessEnv;
@@ -109,6 +112,11 @@ export function remoteReasonOf({
   if (hasQueuedWaiters(heavyRoot)) return "queued";
   const n = cap();
   if (n !== undefined && countHeldSlots(heavyRoot) >= n) return "full";
+  // An e2e run first waits for one of its own slots, outside the heavy lane's queue.
+  if (n !== undefined && e2e && e2eRoot && config.PROCTOR_E2E_SLOTS > 0) {
+    if (hasQueuedWaiters(e2eRoot)) return "queued";
+    if (countHeldSlots(e2eRoot) >= config.PROCTOR_E2E_SLOTS) return "full";
+  }
   // A host that is up and idle with paid time left takes heavy work for free. An e2e run the host
   // isn't named for stays here: it may need a browser only this machine has.
   if (e2e) return undefined;

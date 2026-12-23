@@ -80,11 +80,12 @@ function exitOf(child, stdio, usage) {
  * @param {TreeOptions} options
  * @returns {Tree}
  */
-function groupTree(argv, { cwd, env, stdio, usage = false, priority = "normal" }) {
+function groupTree(argv, { cwd, env, stdio, usage = false, lift, priority = "normal" }) {
   const command = priority === "background" && process.platform === "darwin" ? ["taskpolicy", "-c", "utility", ...argv] : argv;
   const child = spawn(command[0] ?? "", command.slice(1), { cwd, env, stdio: stdioOf(stdio), detached: true });
   const group = child.pid;
-  const measure = usage && group ? watchUsage(group) : () => ({});
+  const watched = (usage || lift) && group ? watchTree(group, lift) : () => ({});
+  const measure = () => (usage ? watched() : (watched(), {}));
   return {
     keeper: group ? { group } : undefined,
     stdout: child.stdout,
@@ -296,44 +297,84 @@ export function startOf(pid) {
   return Date.UTC(Number(year), MONTHS.indexOf(month) / 3, Number(day), Number(hour), Number(minute), Number(second));
 }
 
+/** The scheduler priority `ps` shows for a process macOS runs in the background (darwin-background). */
+export const BACKGROUND_PRI = 4;
+
+/** Seconds of CPU time in `ps`'s `[[dd-]hh:]mm:ss[.cc]`. @param {string} text */
+function cpuSeconds(text) {
+  const [clock = "", days = "0"] = text.split("-").reverse();
+  return Number(days) * 86_400 + clock.split(":").reduce((sum, part) => sum * 60 + Number(part), 0);
+}
+
 /**
- * Samples process group `pgid` while it runs (after a second, then every `everyMs`). The
- * returned function stops sampling and gives the group's peak resident memory and its mean
- * CPU use in cores (ps's recent-use average, 1.0 per busy core), or `{}` for a group that
- * ended before the first sample. Processes the job starts outside its group (a Docker
- * container, a daemon) are not counted.
+ * Watches the command that leads process group `pgid` and every process it started, also one
+ * that left the group (Playwright starts each browser in its own). The returned function stops
+ * watching and gives their peak resident memory, their mean CPU use in cores and the share of
+ * looks that found them in the background, or `{}` for a tree that ended before the first look.
+ * CPU time is read while a process runs, so one that starts and ends between two looks is missed.
+ * While `lift` says so, a process found in the background is put back at normal priority.
  * @param {number} pgid
- * @param {number} [everyMs]
+ * @param {(() => boolean) | undefined} lift
  * @returns {() => TreeUsage}
  */
-function watchUsage(pgid, everyMs = 5_000) {
+function watchTree(pgid, lift) {
+  const began = performance.now();
   let peakRssKb = 0;
-  let coresSum = 0;
-  let samples = 0;
-  const sample = () =>
-    execFile("ps", ["-A", "-o", "pgid=,rss=,pcpu="], { timeout: 2_000 }, (error, stdout) => {
+  let endedCpu = 0;
+  let looks = 0;
+  let throttled = 0;
+  let wallMs = 0;
+  /** CPU seconds of each process of the tree seen in the last look. @type {Map<number, number>} */
+  let tree = new Map([[pgid, 0]]);
+  const look = () =>
+    execFile("ps", ["-A", "-o", "pid=,ppid=,pgid=,pri=,rss=,time="], { timeout: 2_000, maxBuffer: 16 * 1024 * 1024 }, (error, stdout) => {
       if (error) return;
-      let rssKb = 0;
-      let cores = 0;
+      /** @type {Map<number, { parent: number, group: number, pri: number, rssKb: number, cpu: number }>} */
+      const all = new Map();
       for (const line of stdout.split("\n")) {
-        const [group, rss, pcpu] = line.trim().split(/\s+/).map(Number);
-        if (group !== pgid) continue;
-        rssKb += rss || 0;
-        cores += (pcpu || 0) / 100;
+        const [pid, parent, group, pri, rss, time] = line.trim().split(/\s+/);
+        if (time) all.set(Number(pid), { parent: Number(parent), group: Number(group), pri: Number(pri), rssKb: Number(rss), cpu: cpuSeconds(time) });
       }
-      if (rssKb === 0) return;
+      /** Whether `pid` or a process above it is in the group, or was in the tree at the last look. @param {number} pid */
+      const belongs = (pid) => {
+        for (let row = all.get(pid); row; pid = row.parent, row = all.get(pid)) {
+          if (row.group === pgid || tree.has(pid)) return true;
+          if (row.parent === pid) return false;
+        }
+        return false;
+      };
+      const members = [...all].filter(([pid]) => belongs(pid));
+      const now = new Map(members.map(([pid, row]) => [pid, row.cpu]));
+      const rssKb = members.reduce((sum, [, row]) => sum + row.rssKb, 0);
+      const inBackground = (/** @type {number} */ pid) => process.platform === "darwin" && all.get(pid)?.pri === BACKGROUND_PRI;
+      const slowed = [...now.keys()].filter(inBackground);
+      // In the background itself, this process would look late and start its next job there too.
+      const toLift = inBackground(process.pid) ? [...slowed, process.pid] : slowed;
+      if (toLift.length > 0 && lift?.()) {
+        // A process that ended since the look fails here, which changes nothing.
+        for (const pid of toLift) execFile("/usr/sbin/taskpolicy", ["-B", "-p", String(pid)], () => {});
+      }
+      if (now.size === 0) return;
+      for (const [pid, cpu] of tree) if (!now.has(pid)) endedCpu += cpu;
+      tree = now;
       peakRssKb = Math.max(peakRssKb, rssKb);
-      coresSum += cores;
-      samples++;
+      wallMs = performance.now() - began;
+      looks++;
+      if (slowed.length > 0) throttled++;
     });
-  // The first look comes early, so a job of a few seconds still gets one.
-  const first = setTimeout(sample, Math.min(1_000, everyMs));
-  const timer = setInterval(sample, everyMs);
+  const first = setTimeout(look, lift ? 100 : 1_000);
+  const timer = setInterval(look, lift ? 1_000 : 2_000);
   first.unref();
   timer.unref();
   return () => {
     clearTimeout(first);
     clearInterval(timer);
-    return samples === 0 ? {} : { peakRssMb: Math.round(peakRssKb / 1024), avgCores: Number((coresSum / samples).toFixed(1)) };
+    if (looks === 0) return {};
+    const cpu = endedCpu + [...tree.values()].reduce((sum, seconds) => sum + seconds, 0);
+    return {
+      peakRssMb: Math.round(peakRssKb / 1024),
+      avgCores: Number((cpu / (wallMs / 1_000)).toFixed(1)),
+      ...(throttled > 0 && { throttled: Number((throttled / looks).toFixed(2)) }),
+    };
   };
 }

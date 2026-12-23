@@ -12,7 +12,8 @@ import type { Readable } from "node:stream";
 /** What keeps a lease alive while a tree runs. Pass it to a lease's `adopt`. */
 export type Keeper = { group: number } | { pid: number; start: number };
 
-export type TreeUsage = { peakRssMb?: number; avgCores?: number };
+/** `throttled` is the share of looks, 0 to 1, that found the tree at macOS background priority; absent when none did. */
+export type TreeUsage = { peakRssMb?: number; avgCores?: number; throttled?: number };
 
 export type TreeExit = { code: number | null; signal: NodeJS.Signals | null; usage: TreeUsage };
 
@@ -38,12 +39,17 @@ export type TreeOptions = {
   stdio: "inherit" | "pipe" | "ignore";
   /** Report peak memory and mean cores in `exited`. */
   usage?: boolean;
+  /** Asked while the tree runs: true puts its processes that macOS runs in the background back at normal priority. */
+  lift?: (() => boolean) | undefined;
   /** "background" runs the tree at lower CPU priority (macOS taskpolicy utility, Windows below normal). */
   priority?: "normal" | "background";
 };
 
 /** Starts `argv` as a tree. Resolves `.cmd`/`.bat` and PATHEXT on Windows; never needs `shell: true`. */
 export function spawnTree(argv: string[], options: TreeOptions): Tree;
+
+/** The scheduler priority `ps` shows for a process macOS runs in the background (darwin-background). */
+export const BACKGROUND_PRI: number;
 
 /** Whether the tree `keeper` names still runs. Synchronous and cheap enough for lease polling. */
 export function keeperAlive(keeper: Keeper): boolean;

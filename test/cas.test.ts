@@ -314,6 +314,9 @@ test("a run marked --tier gate never replays a pass", () => {
   }
   const rows = readFileSync(path.join(home, "runs.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
   expect(rows.map((r) => r.cas)).toEqual(["bypass", "bypass"]);
+  // The log still says both gates ran on the same inputs.
+  expect(rows[0].inputKey).toMatch(/^[a-f0-9]{32}$/);
+  expect(rows[1].inputKey).toBe(rows[0].inputKey);
 }, 30_000);
 
 const runEnv = () => ({ ...process.env, PROCTOR_HOME: home, PROCTOR_SWEEP: "off", PROCTOR_JOB: "1", FLAG: path.join(home, "flag") });

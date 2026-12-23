@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { invocationOf } from "../src/invocation.ts";
+import { acquire } from "../src/lease.js";
 import { packTests, resultsOf, splitArgs, testKey } from "../src/split.ts";
 
 const cli = path.join(import.meta.dir, "..", "src", "proctor.js");
@@ -99,6 +100,7 @@ END
 `);
     // Stands in for the host's bun: reports each test of its list, except as the files in home say.
     script(path.join(bin, "bun"), `
+[ "$*" = --version ] && { echo 1.0.0; exit 0; }
 case "$*" in *--test-list*) ;; *) echo whole >>"${home}/ran"; exit 0 ;; esac
 while [ "$1" != --test-list ]; do shift; done
 echo "$PLAYWRIGHT_BLOB_OUTPUT_NAME $PROCTOR_REMOTE_JOB: $(tr '\\n' ' ' <"$2")" >>"${home}/ran"
@@ -117,8 +119,8 @@ exit $code
   });
   afterEach(() => rmSync(home, { recursive: true, force: true }));
 
-  const run = (script = "e2e:isolated", env: Record<string, string> = {}) =>
-    spawnSync("node", [cli, "run", "--remote", "--", "bun", "run", script], {
+  const run = (script = "e2e:isolated", env: Record<string, string> = {}, flags = ["--remote"]) =>
+    spawnSync("node", [cli, "run", ...flags, "--", "bun", "run", script], {
       cwd: repo,
       encoding: "utf8",
       env: {
@@ -140,7 +142,18 @@ exit $code
     expect(shards.map((line) => line.split(" ").slice(0, 2).join(" ")).sort()).toEqual(["split-1-of-3.zip 1:", "split-2-of-3.zip 1:", "split-3-of-3.zip 1:"]);
     for (const name of TESTS) expect(shards.filter((line) => line.includes(name))).toHaveLength(1);
     expect(readFileSync(file("merged"), "utf8")).toContain("e2e/.blob-report");
-    expect(logged()).toMatchObject({ exit: 0, remote: "asked", split: { tests: 4, hosts: 3 } });
+    expect(logged()).toMatchObject({ exit: 0, remote: "asked", split: { tests: 4, hosts: 3 }, inputKey: expect.stringMatching(/^[a-f0-9]{32}$/) });
+  });
+
+  test("a run that finds the e2e slot taken is split over the hosts", () => {
+    run();
+    const slot = acquire(file("proctor/lane-slots/e2e/slot-0"));
+    try {
+      expect(run("e2e:isolated", { PROCTOR_SLOTS: "4", PROCTOR_E2E_SLOTS: "1" }, []).status).toBe(0);
+    } finally {
+      if (slot.held) slot.release();
+    }
+    expect(logged()).toMatchObject({ exit: 0, remote: "full", split: { tests: 4, hosts: 3 } });
   });
 
   test("a failed test fails the run and is named", () => {
