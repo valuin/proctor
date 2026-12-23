@@ -789,10 +789,10 @@ async function execute(worktreeArg: string, argv: string[], config: Config, host
   const name = path.basename(worktree);
   const stateDir = path.join(config.PROCTOR_REMOTE_CACHE ?? path.join(tmpdir(), "proctor-remote"), repo);
   mkdirSync(stateDir, { recursive: true });
-  const stateFile = path.join(stateDir, `${name}.json`);
+  // One per host: runs of a worktree on a pool's hosts take turns or go at once, each from what its host has.
+  const stateFile = path.join(stateDir, `${name}@${host.replace(/[^\w.-]/g, "_")}.json`);
 
   let last = readJson(stateFile, LastSync);
-  if (last?.host !== host) last = undefined;
   const fetchFile = path.join(stateDir, "fetch-failed.json");
   const failed = readJson(fetchFile, FetchFailed);
   let fetching = config.PROCTOR_REMOTE_FETCH && !(failed?.host === host && Date.now() - failed.at < FETCH_RETRY_MS);

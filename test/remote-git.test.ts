@@ -193,6 +193,16 @@ exec @ARGV;
     expect(readFileSync(path.join(repo, ".git", "index")).equals(before)).toBe(true);
   });
 
+  test("each host of a pool gets only what it lacks, whichever host ran last", () => {
+    const on = (host: string) => run(["true"], { PROCTOR_REMOTE_HOST: host }).stderr;
+    expect(on("box-1")).toContain("sync(pack)");
+    expect(on("box-2")).toContain("sync(pack)");
+    writeFileSync(path.join(repo, "src", "a.txt"), "two\n");
+    expect(on("box-1")).toContain("sync(loose)");
+    expect(on("box-2")).toContain("sync(loose)");
+    expect(on("box-1")).toContain("sync(none)");
+  });
+
   test("the report separates execution, preflight and unreachable hosts without changing results", () => {
     const file = path.join(home, "report");
     const env = { PROCTOR_REMOTE_REPORT: file };
