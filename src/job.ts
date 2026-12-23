@@ -1,7 +1,7 @@
 // The order every run follows, written once: replay a stored pass or claim its key, wait for a
 // slot, spawn with output teed and signals forwarded, settle the verdict, log one line, exit.
 import { randomBytes } from "node:crypto";
-import { appendFileSync, closeSync, mkdirSync, openSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, mkdirSync, openSync, writeFileSync, writeSync } from "node:fs";
 import { availableParallelism, constants, loadavg } from "node:os";
 import path from "node:path";
 import type { Readable } from "node:stream";
@@ -235,6 +235,18 @@ export function startTee({ capture }: { capture: boolean }) {
 }
 
 export type Tee = ReturnType<typeof startTee>;
+
+/** Saves output gathered elsewhere where a tee's log would be; returns its path. */
+export function saveLog(output: string): string | undefined {
+  const logPath = path.join(logsDir, `${Date.now()}-${process.pid}.log`);
+  try {
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(logPath, output);
+    return logPath;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Runs `command` as a process tree, so stopping the run stops everything it started, and

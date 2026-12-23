@@ -12,6 +12,16 @@ import { readJson } from "./store.ts";
 
 /** A field of the wrong shape reads as absent, as package managers treat it. */
 export const lenient = <T extends v.GenericSchema>(schema: T) => v.fallback(v.optional(schema), undefined);
+/** How a test script may be split over hosts (see split.ts). A Playwright one passes its arguments on to Playwright. */
+const SplitScript = v.object({
+  /** Patterns of listed tests (`[project] › spec:1:2 › title`). All tests that match one run on one host. */
+  together: lenient(v.array(v.string())),
+  /** An ignored folder for each host's part of the report, named so that a remote run brings it back. */
+  reports: lenient(v.string()),
+  /** The repo's own command for one part of a `bun test` script, with `{shard}` where `<i>/<N>` goes. */
+  shard: lenient(v.string()),
+});
+export type SplitScript = v.InferOutput<typeof SplitScript>;
 const PackageJson = v.looseObject({
   name: lenient(v.string()),
   scripts: lenient(v.record(v.string(), v.unknown())),
@@ -30,6 +40,10 @@ const PackageJson = v.looseObject({
       lanes: lenient(v.record(v.string(), lenient(Lane))),
       /** Git pathspecs of ignored files a remote run brings back, beside test reports (see remote-files.ts). */
       artifacts: lenient(v.array(v.string())),
+      /** A command per script that says what a run of it would do (see plan.ts). */
+      plan: lenient(v.record(v.string(), lenient(v.string()))),
+      /** Test scripts that PROCTOR_REMOTE_SPLIT may spread over several hosts. */
+      split: lenient(v.record(v.string(), lenient(SplitScript))),
       /** Services kept running between runs and stopped once idle (see warm.ts). */
       warm: lenient(v.record(v.string(), v.unknown())),
     }),

@@ -1,0 +1,287 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { invocationOf } from "../src/invocation.ts";
+import { acquire } from "../src/lease.js";
+import { packTests, resultsOf, splitArgs, testKey } from "../src/split.ts";
+
+const cli = path.join(import.meta.dir, "..", "src", "proctor.js");
+
+test("a listed test and its result line have one key", () => {
+  const listed = testKey("[desktop] › login.e2e.ts:12:3 › login › signs in");
+  expect(listed).toBe("[desktop] login.e2e.ts:12:3 login › signs in");
+  expect(testKey("[desktop] › e2e/login.e2e.ts:12:3 › login › signs in @smoke @slow")).toBe(listed!);
+  expect(testKey("Total: 4 tests in 2 files")).toBeUndefined();
+});
+
+test("results come from the list reporter's lines, through colours, retries and the server's log", () => {
+  const { results, counted } = resultsOf([
+    "  \x1b[32m✓\x1b[39m   1 [api] › e2e/a.e2e.ts:1:1 › fast \x1b[2m(60ms)\x1b[22m",
+    '{"path":"/api"}',
+    "  ✘   2 [api] › e2e/a.e2e.ts:2:1 › slow (1.5m)",
+    "  ✓   3 [api] › e2e/a.e2e.ts:2:1 › slow (retry #1) (2.0s)",
+    "  -   4 [api] › e2e/a.e2e.ts:3:1 › left out",
+    "  1 flaky",
+    "  1 skipped",
+    "  1 passed (2.1m)",
+  ].join("\n"));
+  expect(Object.fromEntries(results)).toEqual({
+    "[api] a.e2e.ts:1:1 fast": { ok: true, ms: 60 },
+    "[api] a.e2e.ts:2:1 slow": { ok: true, ms: 2000 },
+    "[api] a.e2e.ts:3:1 left out": { ok: true, ms: 0 },
+  });
+  expect(counted).toBe(3);
+});
+
+test("tests a job runs again after its closing count don't add to it", () => {
+  expect(resultsOf("  1 failed\n  3 did not run\n  5 passed (1.0m)\n  1 passed (4.6s)\n").counted).toBe(6);
+});
+
+describe("packTests", () => {
+  const tests = ["a", "b", "c", "d", "e"].map((name, i) => `[p${i}] › ${name}.e2e.ts:1:1 › ${name}`);
+  const timed = (...seconds: number[]) => new Map(seconds.map((s, i) => [testKey(tests[i]!)!, s * 1000] as const));
+
+  test("evens out the hosts by past durations, and drops no test", () => {
+    const packs = packTests(tests, timed(200, 90, 80, 60, 10), { hosts: 2 });
+    expect(packs).toEqual([[tests[0]!, tests[4]!], [tests[1]!, tests[2]!, tests[3]!]]);
+  });
+
+  test("tests that depend on each other share a host", () => {
+    const packs = packTests(tests, timed(200, 90, 80, 60, 50), { hosts: 3, together: ["^\\[p[03]\\]", "^\\[p[14]\\]"] });
+    expect(packs).toEqual([[tests[0]!, tests[3]!], [tests[1]!, tests[4]!], [tests[2]!]]);
+  });
+
+  test("takes no more hosts than the work is worth", () => {
+    expect(packTests(tests, timed(10, 10, 10, 10, 10), { hosts: 4 })).toHaveLength(1);
+    expect(packTests(tests, timed(100, 100, 10, 10, 10), { hosts: 4 })).toHaveLength(2);
+  });
+});
+
+test("a run that picks its tests by itself goes whole", () => {
+  const scripts = { "e2e:isolated": {} };
+  const argsOf = (...argv: string[]) => splitArgs(invocationOf(argv), scripts)?.args;
+  expect(argsOf("bun", "run", "e2e:isolated")).toEqual([]);
+  expect(argsOf("bun", "run", "e2e:isolated", "--", "e2e/a.e2e.ts")).toEqual(["e2e/a.e2e.ts"]);
+  expect(argsOf("bun", "run", "e2e:isolated", "--shard=1/2")).toBeUndefined();
+  expect(argsOf("bun", "run", "e2e:isolated", "--last-failed")).toBeUndefined();
+  expect(argsOf("bun", "run", "e2e:smoke")).toBeUndefined();
+});
+
+describe("a split run", () => {
+  let home: string;
+  let repo: string;
+  const TESTS = ["one", "two", "three", "four"].map((name, i) => `[desktop] › ${name}.e2e.ts:${i + 1}:1 › ${name}`);
+
+  beforeEach(() => {
+    home = realpathSync(mkdtempSync(path.join(tmpdir(), "proctor-split-")));
+    repo = path.join(home, "app");
+    const bin = path.join(home, "bin");
+    const modules = path.join(repo, "node_modules", ".bin");
+    for (const dir of [bin, modules]) mkdirSync(dir, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    writeFileSync(path.join(repo, "package.json"), JSON.stringify({
+      scripts: { "e2e:isolated": "bun e2e.ts", "e2e:affected": "bun affected.ts" },
+      proctor: { plan: { "e2e:affected": `cat "${home}/plan"` }, split: { "e2e:isolated": { reports: "e2e/.blob-report" } } },
+    }));
+    const script = (file: string, body: string) => {
+      writeFileSync(file, `#!/bin/sh\n${body}`);
+      chmodSync(file, 0o755);
+    };
+    script(path.join(modules, "playwright"), `
+if [ "$1" = merge-reports ]; then echo "$@" >"${home}/merged"; exit 0; fi
+cat <<'END'
+Listing tests:
+${TESTS.map((line) => `  ${line}`).join("\n")}
+Total: 4 tests in 4 files
+END
+`);
+    // Stands in for the host's bun: reports each test of its list, except as the files in home say.
+    script(path.join(bin, "bun"), `
+[ "$*" = --version ] && { echo 1.0.0; exit 0; }
+case "$*" in *--test-list*) ;; *) echo whole >>"${home}/ran"; exit 0 ;; esac
+while [ "$1" != --test-list ]; do shift; done
+echo "$PLAYWRIGHT_BLOB_OUTPUT_NAME $PROCTOR_REMOTE_JOB: $(tr '\\n' ' ' <"$2")" >>"${home}/ran"
+code=0
+while IFS= read -r line || [ -n "$line" ]; do
+  case $line in
+    *two*) if [ -f "${home}/lose-two" ]; then mv "${home}/lose-two" "${home}/lost"; exit 255; fi ;;
+    *three*) if [ -f "${home}/fail-three" ]; then echo "  ✘  1 $line (9ms)"; code=1; continue; fi ;;
+  esac
+  [ -f "${home}/mute" ] || echo "  ✓  1 $line (2.0m)"
+done <"$2"
+[ -f "${home}/bad-end" ] && exit 3
+exit $code
+`);
+    script(path.join(bin, "remote"), `[ -f "${home}/down" ] && exit 75\nshift 2\nexec "$@"\n`);
+  });
+  afterEach(() => rmSync(home, { recursive: true, force: true }));
+
+  const run = (script = "e2e:isolated", env: Record<string, string> = {}, flags = ["--remote"]) =>
+    spawnSync("node", [cli, "run", ...flags, "--", "bun", "run", script], {
+      cwd: repo,
+      encoding: "utf8",
+      env: {
+        ...process.env, PATH: `${path.join(home, "bin")}:${process.env.PATH}`, PROCTOR_HOME: path.join(home, "proctor"),
+        PROCTOR_REMOTE: path.join(home, "bin", "remote"), PROCTOR_REMOTE_REPOS: "", PROCTOR_REMOTE_SPLIT: "3", PROCTOR_SWEEP: "off", ...env,
+      },
+    });
+  const file = (name: string) => path.join(home, name);
+  const ran = () => (existsSync(file("ran")) ? readFileSync(file("ran"), "utf8").trim().split("\n") : []);
+  const logged = () => JSON.parse(readFileSync(file("proctor/runs.jsonl"), "utf8").trim().split("\n").at(-1)!);
+
+  test("spreads by what the last run took, tells each host, and joins the reports", () => {
+    expect(run().status).toBe(0);
+    expect(ran()).toHaveLength(1);
+    const second = run();
+    expect(second.stderr).toContain("4 tests on 3 hosts");
+    expect(second.status).toBe(0);
+    const [, ...shards] = ran();
+    expect(shards.map((line) => line.split(" ").slice(0, 2).join(" ")).sort()).toEqual(["split-1-of-3.zip 1:", "split-2-of-3.zip 1:", "split-3-of-3.zip 1:"]);
+    for (const name of TESTS) expect(shards.filter((line) => line.includes(name))).toHaveLength(1);
+    expect(readFileSync(file("merged"), "utf8")).toContain("e2e/.blob-report");
+    expect(logged()).toMatchObject({ exit: 0, remote: "asked", split: { tests: 4, hosts: 3 }, inputKey: expect.stringMatching(/^[a-f0-9]{32}$/) });
+  });
+
+  test("a run that finds the e2e slot taken is split over the hosts", () => {
+    run();
+    const slot = acquire(file("proctor/lane-slots/e2e/slot-0"));
+    try {
+      expect(run("e2e:isolated", { PROCTOR_SLOTS: "4", PROCTOR_E2E_SLOTS: "1" }, []).status).toBe(0);
+    } finally {
+      if (slot.held) slot.release();
+    }
+    expect(logged()).toMatchObject({ exit: 0, remote: "full", split: { tests: 4, hosts: 3 } });
+  });
+
+  test("a failed test fails the run and is named", () => {
+    writeFileSync(file("fail-three"), "");
+    const failed = run();
+    expect(failed.status).toBe(1);
+    expect(failed.stderr).toContain("failed: [desktop] three.e2e.ts:3:1 three");
+    expect(readFileSync(logged().logPath, "utf8")).toContain("✘");
+  });
+
+  test("a job that fails after its tests passed fails the run", () => {
+    writeFileSync(file("bad-end"), "");
+    expect(run().status).toBe(3);
+    expect(ran()).toHaveLength(1);
+  });
+
+  test("tests lost with their host go to another one", () => {
+    writeFileSync(file("lose-two"), "");
+    const lost = run();
+    expect(lost.status).toBe(0);
+    expect(ran()).toHaveLength(2);
+    expect(ran()[1]).not.toContain("one.e2e.ts");
+    expect(ran()[1]).toContain("two.e2e.ts");
+  });
+
+  test("a run that never reports its tests doesn't pass, though it exits 0", () => {
+    writeFileSync(file("mute"), "");
+    const muted = run();
+    expect(muted.status).toBe(1);
+    expect(muted.stderr).toContain("never reported: [desktop] › one.e2e.ts:1:1 › one");
+  });
+
+  test("runs here when no host takes it", () => {
+    writeFileSync(file("down"), "");
+    const here = run();
+    expect(here.status).toBe(0);
+    expect(here.stderr).toContain("no host takes 1/1, so its 4 tests run here");
+    expect(ran()).toHaveLength(1);
+  });
+
+  test("the planner's pick is all that runs, and nothing starts when it picks nothing", () => {
+    writeFileSync(file("plan"), JSON.stringify({ run: true, script: "e2e:isolated", tests: [TESTS[1]] }));
+    expect(run("e2e:affected").status).toBe(0);
+    expect(ran()).toHaveLength(1);
+    expect(ran()[0]).toContain("two.e2e.ts");
+    expect(ran()[0]).not.toContain("one.e2e.ts");
+    writeFileSync(file("plan"), JSON.stringify({ run: false, reason: "all 4 tests proven" }));
+    const nothing = run("e2e:affected");
+    expect(nothing.status).toBe(0);
+    expect(nothing.stderr).toContain("nothing to run: all 4 tests proven");
+    expect(ran()).toHaveLength(1);
+  });
+
+  test("a planner that fails, or that is switched off, leaves the run as it was", () => {
+    expect(run("e2e:affected").status).toBe(0);
+    writeFileSync(file("plan"), JSON.stringify({ run: false }));
+    expect(run("e2e:affected", { PROCTOR_PLAN: "off" }).status).toBe(0);
+    expect(ran()).toEqual(["whole", "whole"]);
+  });
+});
+
+describe("a split bun test script", () => {
+  let home: string;
+  let repo: string;
+
+  beforeEach(() => {
+    home = realpathSync(mkdtempSync(path.join(tmpdir(), "proctor-shards-")));
+    repo = path.join(home, "app");
+    mkdirSync(repo);
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    writeFileSync(path.join(repo, "package.json"), JSON.stringify({ scripts: { test: "true && bun test" }, proctor: { split: { test: {} } } }));
+    for (const name of ["a", "b", "c"]) {
+      writeFileSync(path.join(repo, `${name}.test.ts`), `import { expect, test } from "bun:test"; test("${name}", () => expect(process.env.BREAK).not.toBe("${name}"));`);
+    }
+    writeFileSync(path.join(home, "remote"), `#!/bin/sh\n[ "$1" = --runtime ] && exit 1\nfor last; do :; done\necho "$last" >>"${home}/sent"\ncase $last in $DOWN) exit 75 ;; $LOST) exit 0 ;; esac\nshift 2\nPROCTOR_JOB=1 exec "$@"\n`);
+    chmodSync(path.join(home, "remote"), 0o755);
+  });
+  afterEach(() => rmSync(home, { recursive: true, force: true }));
+
+  const run = (env: Record<string, string> = {}, ...args: string[]) =>
+    spawnSync("node", [cli, "run", "--remote", "--", "bun", "run", "test", ...args], {
+      cwd: repo,
+      encoding: "utf8",
+      env: {
+        ...process.env, PROCTOR_HOME: path.join(home, "proctor"), PROCTOR_REMOTE: path.join(home, "remote"), PROCTOR_REMOTE_REPOS: "",
+        PROCTOR_REMOTE_SPLIT: "2", PROCTOR_SWEEP: "off", DOWN: "-", LOST: "-", ...env,
+      },
+    });
+  const sent = () => readFileSync(path.join(home, "sent"), "utf8").trim().split("\n").sort();
+
+  test("sends each host a shard and passes when all files ran", () => {
+    const passed = run();
+    expect(passed.stderr).toContain("3 test files on 2 hosts");
+    expect(passed.status).toBe(0);
+    expect(sent()).toEqual(["--shard=1/2", "--shard=2/2"]);
+  });
+
+  test("fails when a test fails on any host", () => {
+    expect(run({ BREAK: "b" }).status).toBe(1);
+  });
+
+  test("runs a shard here when no host takes it", () => {
+    const passed = run({ DOWN: "--shard=2/2" });
+    expect(passed.stderr).toContain("no host takes 2/2");
+    expect(passed.stderr).toContain("3 test files on 2 hosts");
+    expect(passed.status).toBe(0);
+  });
+
+  test("never passes on a shard that says nothing of its files", () => {
+    const short = run({ LOST: "--shard=1/2" });
+    expect(short.stderr).toContain("test files between them");
+    expect(short.status).toBe(1);
+  });
+
+  test("sends the repo's own command for a shard when it names one", () => {
+    const shard = "sh part.sh {shard}";
+    writeFileSync(path.join(repo, "part.sh"), `case $1 in 1/2) set -- "$@" a.test.ts ;; *) set -- "$@" b.test.ts c.test.ts ;; esac\necho "part $1: running $(($# - 2))/3 test files (est 1s)"\nshift\nexec bun test "$@"\n`);
+    writeFileSync(path.join(repo, "package.json"), JSON.stringify({ scripts: { test: "bun test" }, proctor: { split: { test: { shard } } } }));
+    const passed = run({ PROCTOR_REMOTE_CORES: "4" }, "--bail");
+    expect(passed.stderr).toContain("3 test files on 2 hosts");
+    expect(passed.status).toBe(0);
+    expect(sent()).toEqual(["--bail", "--bail"]);
+    expect(run({ BREAK: "c" }, "--bail").status).toBe(1);
+  });
+
+  test("goes whole with one host, or with its own shard", () => {
+    expect(run({ PROCTOR_REMOTE_SPLIT: "1" }).status).toBe(0);
+    expect(run({}, "--shard=1/3").status).toBe(0);
+    expect(sent()).toEqual(["--shard=1/3", "test"]);
+  });
+});

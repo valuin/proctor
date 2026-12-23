@@ -185,11 +185,13 @@ describe("proctor run with a remote heavy lane", () => {
       },
     });
 
-  test("remote browser jobs receive the remote worker budget", () => {
-    proctor(["--remote", "--", "bun", "scripts/run-e2e.ts"], { PROCTOR_REMOTE_CORES: "4" });
-    expect(JSON.parse(readFileSync(record, "utf8")).args).toEqual([
-      repo, "--", "env", "PROCTOR_WORKERS=4", "bun", "scripts/run-e2e.ts",
-    ]);
+  test("remote browser jobs learn they are remote, and the remote worker budget", () => {
+    const sent = (env: Record<string, string>) => {
+      proctor(["--remote", "--", "bun", "scripts/run-e2e.ts"], env);
+      return JSON.parse(readFileSync(record, "utf8")).args.slice(2);
+    };
+    expect(sent({ PROCTOR_REMOTE_CORES: "4" })).toEqual(["env", "PROCTOR_REMOTE_JOB=1", "PROCTOR_WORKERS=4", "bun", "scripts/run-e2e.ts"]);
+    expect(sent({ PROCTOR_REMOTE_CORES: "" })).toEqual(["env", "PROCTOR_REMOTE_JOB=1", "bun", "scripts/run-e2e.ts"]);
   });
 
   test("hands the job to the program from the same folder, and logs its exit", () => {
