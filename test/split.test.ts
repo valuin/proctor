@@ -110,6 +110,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   esac
   [ -f "${home}/mute" ] || echo "  ✓  1 $line (2.0m)"
 done <"$2"
+[ -f "${home}/bad-end" ] && exit 3
 exit $code
 `);
     script(path.join(bin, "remote"), `[ -f "${home}/down" ] && exit 75\nshift 2\nexec "$@"\n`);
@@ -148,6 +149,12 @@ exit $code
     expect(failed.status).toBe(1);
     expect(failed.stderr).toContain("failed: [desktop] three.e2e.ts:3:1 three");
     expect(readFileSync(logged().logPath, "utf8")).toContain("✘");
+  });
+
+  test("a job that fails after its tests passed fails the run", () => {
+    writeFileSync(file("bad-end"), "");
+    expect(run().status).toBe(3);
+    expect(ran()).toHaveLength(1);
   });
 
   test("tests lost with their host go to another one", () => {
