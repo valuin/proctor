@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -191,6 +191,16 @@ exec @ARGV;
     expect(gitThere("status", "--short")).toBe(" M src/a.txt\n?? new.txt".trim());
     // The worktree's own index is not the one the snapshot was built in.
     expect(readFileSync(path.join(repo, ".git", "index")).equals(before)).toBe(true);
+  });
+
+  test("each host of a pool gets only what it lacks, whichever host ran last", () => {
+    const on = (host: string) => run(["true"], { PROCTOR_REMOTE_HOST: host }).stderr;
+    expect(on("box-1")).toContain("sync(pack)");
+    expect(on("box-2")).toContain("sync(pack)");
+    writeFileSync(path.join(repo, "src", "a.txt"), "two\n");
+    expect(on("box-1")).toContain("sync(loose)");
+    expect(on("box-2")).toContain("sync(loose)");
+    expect(on("box-1")).toContain("sync(none)");
   });
 
   test("the report separates execution, preflight and unreachable hosts without changing results", () => {
@@ -777,6 +787,58 @@ exec @ARGV;
       expect(readdirSync(here("out"))).toEqual(["a.json"]);
     });
 
+    describe("of 32 KB and up", () => {
+      const received = () => path.join(home, "cache", "app", "received");
+      const shots = (...files: [name: string, letter: string][]) =>
+        ["sh", "-c", `mkdir -p test-results; ${files.map(([name, letter]) => `head -c 40000 /dev/zero | tr '\\0' ${letter} >"test-results/${name}"`).join("; ")}`];
+      const letterOf = (name: string) => {
+        const text = read("test-results", name);
+        expect(text).toBe(text.charAt(0).repeat(40_000));
+        return text.charAt(0);
+      };
+      beforeEach(() => writeFileSync(here(".gitignore"), "test-results/\n"));
+
+      test("come back whole, once for each content, and are not sent again", () => {
+        const made = shots(["a one.png", "a"], ["same.png", "a"], ["b.png", "b"])[2];
+        const res = run(["sh", "-c", `${made}; chmod +x test-results/b.png; echo small >test-results/c.txt`]);
+        expect(["a one.png", "same.png", "b.png"].map(letterOf)).toEqual(["a", "a", "b"]);
+        expect(read("test-results", "c.txt")).toBe("small\n");
+        expect(statSync(here("test-results", "b.png")).mode & 0o111).not.toBe(0);
+        expect(statSync(here("test-results", "same.png")).mode & 0o111).toBe(0);
+        expect(res.stderr).toContain("copied 4 files this run made on box");
+        expect(readdirSync(received())).toHaveLength(2);
+
+        // What is kept here is used as it is, so a mark in it shows that nothing was sent.
+        const [kept = ""] = readdirSync(received()).filter((blob) => readFileSync(path.join(received(), blob), "utf8").startsWith("a"));
+        writeFileSync(path.join(received(), kept), "k".repeat(40_000));
+        rmSync(here("test-results"), { recursive: true });
+        run(shots(["again.png", "a"], ["new.png", "n"]));
+        expect(["again.png", "new.png"].map(letterOf)).toEqual(["k", "n"]);
+        expect(readdirSync(received())).toHaveLength(3);
+      });
+
+      test("that arrive as something else are not copied", () => {
+        const damaging = path.join(home, "damaging-ssh");
+        writeFileSync(damaging, `#!/bin/sh
+case "$*" in *".blobs -czf"*) for f in "${remoteHome}"/proctor/*/*/.git/proctor-files/*.blobs/*; do echo bad >"$f"; done ;; esac
+exec "${ssh}" "$@"
+`, { mode: 0o755 });
+        const res = run(["sh", "-c", `${shots(["a.png", "a"])[2]}; echo small >test-results/c.txt`], { PROCTOR_REMOTE_SSH: damaging });
+        expect(res.status).toBe(0);
+        expect(res.stderr).toContain("1 file of 32 KB and up could not be fetched, so they are still on box");
+        expect(readdirSync(here("test-results"))).toEqual(["c.txt"]);
+        expect(readdirSync(received())).toEqual([]);
+      });
+
+      test("are dropped here a week after the last run that made them", () => {
+        run(shots(["a.png", "a"], ["b.png", "b"]));
+        const old = new Date(Date.now() - 8 * 24 * 3600_000);
+        for (const blob of readdirSync(received())) utimesSync(path.join(received(), blob), old, old);
+        run(shots(["a.png", "a"]));
+        expect(readdirSync(received())).toHaveLength(1);
+      });
+    });
+
     test("reports over the limit stay there, and a changed file still comes back", () => {
       writeFileSync(here(".gitignore"), "test-results/\n");
       const res = run(["sh", "-c", "echo new >src/a.txt; mkdir test-results; head -c 3000000 /dev/zero >test-results/trace"], { PROCTOR_REMOTE_FILES_LIMIT: "1" });
@@ -799,13 +861,13 @@ exec @ARGV;
 });
 
 test("withoutFilesLine takes the line out wherever the chunks split it, and passes on what only looks like it", () => {
-  const text = "a\x1eproctor-files other 1 2\nb\x1eproctor-files id 3 4\n";
+  const text = "a\x1eproctor-files other 1 2\nb\x1eproctor-files id 3 4 5\n";
   for (let cut = 0; cut <= text.length; cut++) {
     const out: Buffer[] = [];
     const filter = withoutFilesLine("id", (chunk) => out.push(Buffer.from(chunk)));
     filter.push(Buffer.from(text.slice(0, cut)));
     filter.push(Buffer.from(text.slice(cut)));
-    expect(filter.end()).toEqual({ leftMb: 3, deleted: 4 });
+    expect(filter.end()).toEqual({ leftMb: 3, deleted: 4, offered: 5 });
     expect(Buffer.concat(out).toString()).toBe("a\x1eproctor-files other 1 2\nb");
   }
 });

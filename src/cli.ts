@@ -16,6 +16,7 @@ import * as v from "valibot";
 import type { ExpandedBunTest, WorkspaceTestTarget } from "./bun-test.ts";
 import { casEligible, casKeyFromSnapshot, clearVerdicts, computeCasKey, tierOf, type VerdictKey, verdictsDir, verdictStats } from "./cas.ts";
 import type { CompoundPlan } from "./compound.ts";
+import { readPackage, type SplitScript } from "./command.ts";
 import { type CasMode, configOf, GateTier, Lane, type Role } from "./config.ts";
 import { runtimeVersionOf, worktreeSnapshot } from "./hash.ts";
 import { type Invocation, invocationOf } from "./invocation.ts";
@@ -33,6 +34,7 @@ import {
   replayTail,
   runHead,
   runTail,
+  saveLog,
   settleVerdict,
   slotCountNow,
   slotsRoot,
@@ -40,8 +42,10 @@ import {
   startTee,
 } from "./job.ts";
 import { acquire, type Lease, stillHeld, waitForDirChange } from "./lease.js";
+import type { Plan } from "./plan.ts";
 import { bunParallelFor, pgliteSnapEnabled, sampleMemoryPressure } from "./pressure.ts";
 import type { RemoteReason } from "./remote.ts";
+import type { ShardRun } from "./split.ts";
 import type { FileHasher, FileVerdict, JunitFileResult } from "./rts.ts";
 import type { GitPlace } from "./runs.ts";
 import {
@@ -226,6 +230,17 @@ async function run(raw: string[]) {
     ...(followUpArgv && { followUpArgv }),
   };
 
+  let plan: Plan | undefined;
+  if (repoConfig.plan && configOf().PROCTOR_PLAN) {
+    const { planOf } = await import("./plan.ts");
+    plan = planOf(inv, repoConfig.plan, cwd);
+    if (plan?.run === false) {
+      if (!quiet()) process.stderr.write(`[proctor] nothing to run: ${plan.reason ?? "its planner selected nothing"}\n`);
+      appendLog({ ...headOf(job), cas: "skip", plan: "nothing", waitMs: 0, ms: 0, exit: 0, signal: null });
+      process.exit(0);
+    }
+  }
+
   if (
     place?.worktree &&
     !opts.remote &&
@@ -267,6 +282,7 @@ async function run(raw: string[]) {
       },
       idle: () => remoteIsIdle(configOf().PROCTOR_REMOTE_IDLE),
     });
+    if (reason) await runOnHosts({ ...job, place }, reason, repoConfig.split, plan);
     if (reason) await runOnRemote({ ...job, inv: unsplit, place }, reason);
   }
   // An explicit --remote never falls back to running here.
@@ -369,9 +385,7 @@ async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
   const why = WHY_REMOTE[reason];
   process.stderr.write(`[proctor] ${why}: running on ${path.basename(program)}\n`);
   const tee = teeFor(Boolean(casKey) || job.inv.e2e);
-  const onHost = job.inv.e2e && config.PROCTOR_REMOTE_CORES
-    ? ["env", `PROCTOR_WORKERS=${config.PROCTOR_REMOTE_CORES}`, ...argv]
-    : argv;
+  const onHost = job.inv.e2e ? browserJobOnHost(argv, config.PROCTOR_REMOTE_CORES) : argv;
   const { child, done } = runRemote({
     program, worktree: place.worktree, cwd: job.cwd, argv: onHost, cacheDir: path.join(home, "remote"), piped: Boolean(tee),
   });
@@ -406,6 +420,95 @@ async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
   if (!fallBack) process.exit(exitCodeOf(result.signal ? null : result.exit, result.signal));
   claim?.release();
   process.stderr.write(`[proctor] ${path.basename(program)} could not start it, so it runs here\n`);
+}
+
+/** A browser suite sizes itself, so it is told it has a host to itself and how many workers that host takes. */
+const browserJobOnHost = (argv: string[], cores: number | undefined) =>
+  ["env", "PROCTOR_REMOTE_JOB=1", ...(cores ? [`PROCTOR_WORKERS=${cores}`] : []), ...argv];
+
+/**
+ * Runs a script its repo lets proctor split on up to PROCTOR_REMOTE_SPLIT hosts at once: a
+ * Playwright script by its tests, or only those its planner picked, and a `bun test` script by its
+ * files. Returns when the job has to go whole instead.
+ */
+async function runOnHosts(job: WorktreeJob, reason: RemoteReason, scripts: Record<string, SplitScript | undefined> | undefined, plan: Plan | undefined) {
+  const { PROCTOR_REMOTE: program, PROCTOR_REMOTE_SPLIT: hosts, PROCTOR_REMOTE_CORES: cores } = configOf();
+  if (!scripts || !program || hosts < 1) return;
+  const { runRemote, remoteArgvOf } = await import("./remote.ts");
+  const split = await import("./split.ts");
+  const { cwd, place } = job;
+  const inv = plan?.script && plan.tests ? invocationOf(["bun", "run", plan.script]) : job.inv;
+  const asked = split.splitArgs(inv, scripts);
+  if (!asked) return;
+
+  const start = (count: string, on: number) =>
+    process.stderr.write(`[proctor] ${WHY_REMOTE[reason]}: ${count} on ${on} ${on === 1 ? "host" : "hosts"} through ${path.basename(program)}\n`);
+  const send = (argv: string[]) =>
+    runRemote({ program, worktree: place.worktree, cwd, argv, cacheDir: path.join(home, "remote"), piped: true });
+  const runHere = async (argv: string[]) => {
+    const slot = await enterSlot({ lane: job.lane, priority: estimateCommandPriorityMs(inv, job.lane), e2e: inv.e2e, role: job.role, tier: job.tier, cmd: job.cmd });
+    const output = startTee({ capture: true });
+    const { code } = await spawnJob(argv, { cwd, env: { ...process.env, PROCTOR_JOB: "1" }, tee: output, slot });
+    slot.release();
+    const { stdout, stderr } = output.end();
+    return { exit: code ?? 1, output: `${stdout}\n${stderr}` };
+  };
+  const finish = ({ exit, ms, shards, output }: { exit: number; ms: number; shards: ShardRun[]; output: string }, tests: number): never => {
+    const logPath = exit === 0 ? undefined : saveLog(output);
+    appendLog({
+      ...headOf(job),
+      cas: "bypass",
+      remote: reason,
+      split: { tests, hosts: shards.length, shards },
+      ...(plan?.tests && { plan: "tests" }),
+      ...(logPath && { logPath }),
+      waitMs: 0,
+      ms,
+      exit,
+      signal: null,
+      cores: availableParallelism(),
+    });
+    process.exit(exit);
+  };
+
+  if (!inv.e2e) {
+    if (hosts < 2) return;
+    const own = asked.config.shard?.trim().split(/\s+/);
+    // A script that sets its own number of workers knows best.
+    const sized = !cores || /--parallel\b/.test([...inv.argv, readPackage(cwd)?.scripts?.[inv.script!.name]].join(" "));
+    const argvOf = (shard: string, size: string[] = []) =>
+      own ? [...own.map((word) => word.replace("{shard}", shard)), ...asked.args] : [...inv.argv, ...size, `--shard=${shard}`];
+    start("its test files", hosts);
+    const result = await split.runShards({
+      hosts,
+      send: (shard) => send(remoteArgvOf({ ...inv, argv: argvOf(shard, sized ? [] : [`--parallel=${cores}`]) })),
+      runHere: (shard) => runHere(argvOf(shard)),
+    });
+    process.stderr.write(`[proctor] ${result.files} test files on ${hosts} hosts in ${Math.round(result.ms / 1000)} s: ${result.problem ?? (result.exit === 0 ? "all passed" : "failed")}\n`);
+    return finish(result, result.files);
+  }
+
+  const tests = plan?.tests ?? split.listTests(cwd, asked.args);
+  // A test that its result line couldn't be matched to would never count as run.
+  if (!tests?.length || !tests.every(split.testKey)) return;
+  const { together, reports } = asked.config;
+  const packs = split.packTests(tests, split.durationsOf(home, place.repo), { hosts, together });
+  const argv = [...inv.argv.slice(0, inv.script!.at + 1), ...asked.args, ...(reports ? ["--reporter=list,blob"] : [])];
+  const reportEnv = (shard: string) => (reports ? split.reportEnv(reports, shard) : {});
+  if (reports) split.clearReports(cwd, reports);
+  start(`${tests.length} tests`, packs.length);
+  const result = await split.runSplit({
+    packs,
+    home,
+    repo: place.repo,
+    send: ({ tests: list, name }) => send(split.withTestList(browserJobOnHost(remoteArgvOf({ ...inv, argv }), cores), list, reportEnv(name))),
+    runHere: ({ tests: list, name }) => runHere(split.withTestList(argv, list, reportEnv(name))),
+  });
+  if (reports && !split.mergeReports(cwd, reports)) process.stderr.write(`[proctor] the hosts' reports could not be joined; the parts are in ${reports}\n`);
+  for (const test of result.failed) process.stderr.write(`[proctor] failed: ${test}\n`);
+  for (const test of result.missing) process.stderr.write(`[proctor] never reported: ${test}\n`);
+  process.stderr.write(`[proctor] ${tests.length} tests on ${packs.length} ${packs.length === 1 ? "host" : "hosts"} in ${Math.round(result.ms / 1000)} s: ${result.exit === 0 ? "all passed" : `${result.failed.length} failed, ${result.missing.length} without a result`}\n`);
+  return finish(result, tests.length);
 }
 
 /**

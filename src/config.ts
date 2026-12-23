@@ -68,6 +68,8 @@ const Env = v.object({
   PROCTOR_ROLE: v.optional(Role),
   PROCTOR_TIER: v.optional(GateTier),
   PROCTOR_CLAMP: v.optional(ClampMode, "off"),
+  /** Ask a repo's planner (`proctor.plan`) what a run would do before it starts. */
+  PROCTOR_PLAN: v.optional(Switch, "on"),
 
   // Slots: how many jobs run at once.
   PROCTOR_SLOTS: v.optional(Cap, "off"),
@@ -118,6 +120,8 @@ const Env = v.object({
   PROCTOR_REMOTE_E2E: v.optional(CommaList),
   /** Split Playwright e2e shards across local + PROCTOR_REMOTE concurrently for these repos (or `all`). */
   PROCTOR_REMOTE_HYBRID: v.optional(CommaList),
+  /** Hosts one e2e run may be split over when its repo declares how (`proctor.split`); 0 or 1 keeps it whole. */
+  PROCTOR_REMOTE_SPLIT: v.optional(Limit, "0"),
   PROCTOR_REMOTE_IDLE: v.optional(v.string()),
   PROCTOR_REMOTE_CORES: v.optional(WholeNumber),
   PROCTOR_REMOTE_HOST: v.optional(v.string()),

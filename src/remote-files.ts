@@ -1,7 +1,7 @@
 // Brings back the files a remote run made: the shell that collects them on the host, and the
 // rules for putting them in the worktree here without touching anything edited since.
-import { type ChildProcess, spawn } from "node:child_process";
-import { closeSync, cpSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { closeSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -11,6 +11,10 @@ import { writeAtomic } from "./store.ts";
 const MARK = "\x1eproctor-files ";
 /** How long fetching the files may take before they are left on the host. */
 const FETCH_LIMIT_MS = 180_000;
+/** How long a received file stays here after the last run that made it again. */
+const KEEP_MS = 7 * 24 * 3600_000;
+/** More names than this don't fit in one SSH command. */
+const MOST_NAMES = 2_000;
 
 /** What the host says it collected. */
 export type Collected = {
@@ -18,6 +22,8 @@ export type Collected = {
   leftMb: number;
   /** Files of the snapshot the run deleted there. */
   deleted: number;
+  /** Larger files held there by content, for this end to fetch those it lacks. */
+  offered: number;
 };
 
 /**
@@ -28,6 +34,10 @@ export type Collected = {
  * `test-results`, `.report`...) or under a declared pathspec. The rest of what is ignored is
  * installs, caches and builds, which belong to the host. They go in one archive in `.git`, which
  * the next run can't clean away, and a line on stdout names it.
+ *
+ * Runs often make the same large files again, such as screenshots of pages that didn't change. So
+ * files of 32 KB and up stay out of the archive: `<id>.offer` lists the blob id, mode and path of
+ * each, and `<id>.blobs` holds a copy under its blob id.
  */
 export const COLLECT = `
 # File times move in ticks of a few milliseconds: the job starts on the tick after the marker's.
@@ -37,7 +47,7 @@ files_start() {
 }
 files_collect() {
   dir=.git/proctor-files id=$1 limit=$2 specs=$3
-  mkdir -p "$dir" && find "$dir" -type f -mmin +60 -exec rm -f {} +
+  mkdir -p "$dir" && find "$dir" -mindepth 1 -maxdepth 1 -mmin +60 -exec rm -rf {} +
   GIT_INDEX_FILE=.git/proctor-index; export GIT_INDEX_FILE
   g() { git -c core.quotepath=off "$@"; }
   changed() { g diff --name-only --no-ext-diff --no-renames --ignore-submodules "--diff-filter=$1" >"$dir/$id.seen"
@@ -53,9 +63,19 @@ files_collect() {
     left=$(tr '\\n' '\\0' <"$dir/$id.reports" | xargs -0 du -k 2>/dev/null | awk '{ kb += $1 } END { print int((kb + 1023) / 1024) }')
   fi
   if [ "$left" -le "$limit" ]; then sort -u "$dir/$id.reports" >>"$dir/$id.list"; left=0; fi
+  sed 's|^|./|' "$dir/$id.list" | tr '\\n' '\\0' | xargs -0 sh -c '[ $# = 0 ] || find "$@" -prune -type f -size +31k' sh | sed 's|^\\./||' >"$dir/$id.large"
+  offered=0
+  if [ -s "$dir/$id.large" ] && git hash-object --no-filters --stdin-paths <"$dir/$id.large" >"$dir/$id.ids" && mkdir "$dir/$id.blobs"; then
+    paste -d ' ' "$dir/$id.ids" "$dir/$id.large" | while read -r blob at; do
+      [ -e "$dir/$id.blobs/$blob" ] || cp "$at" "$dir/$id.blobs/$blob"
+      if [ -x "$at" ]; then echo "$blob x $at"; else echo "$blob - $at"; fi
+    done >"$dir/$id.offer"
+    offered=$(wc -l <"$dir/$id.offer" | tr -d ' ')
+    grep -vxF -f "$dir/$id.large" "$dir/$id.list" >"$dir/$id.small"; mv "$dir/$id.small" "$dir/$id.list"
+  fi
   if [ -s "$dir/$id.list" ]; then tr '\\n' '\\0' <"$dir/$id.list" | tar --null -czf "$dir/$id.tgz" -T - 2>/dev/null; fi
-  rm -f "$dir/$id.seen" "$dir/$id.skip" "$dir/$id.list" "$dir/$id.reports"
-  if [ -f "$dir/$id.tgz" ] || [ "$left" -gt 0 ] || [ "$deleted" -gt 0 ]; then printf '\\036proctor-files %s %s %s\\n' "$id" "$left" "$deleted"; fi
+  rm -f "$dir/$id.seen" "$dir/$id.skip" "$dir/$id.list" "$dir/$id.reports" "$dir/$id.large" "$dir/$id.ids"
+  if [ -f "$dir/$id.tgz" ] || [ "$left" -gt 0 ] || [ "$deleted" -gt 0 ] || [ "$offered" -gt 0 ]; then printf '\\036proctor-files %s %s %s %s\\n' "$id" "$left" "$deleted" "$offered"; fi
 }
 `;
 
@@ -75,8 +95,8 @@ export function withoutFilesLine(id: string, write: (chunk: Buffer) => void): { 
       if (at > 0) write(buf.subarray(0, at));
       held = end === -1 ? buf.subarray(at) : Buffer.alloc(0);
       if (end === -1) return;
-      const [leftMb = 0, deleted = 0] = buf.subarray(at + mark.length, end).toString("utf8").split(" ").map(Number);
-      collected = { leftMb, deleted };
+      const [leftMb = 0, deleted = 0, offered = 0] = buf.subarray(at + mark.length, end).toString("utf8").split(" ").map(Number);
+      collected = { leftMb, deleted, offered };
       if (end + 1 < buf.length) push(buf.subarray(end + 1));
       return;
     }
@@ -179,6 +199,59 @@ export async function putBack({
   return { copied, kept };
 }
 
+/**
+ * Puts the files the host offers under `from`, fetching only the contents no earlier run brought
+ * to `received`, where every one fetched is kept. False when they could not be fetched or what
+ * arrived is not what was offered.
+ */
+async function fetchOffered({
+  run, there, worktree, from, temp, received,
+}: {
+  /** Runs a command on the host with its stdout to a file. */
+  run: (command: string, out: string) => Promise<boolean>;
+  /** What the offer and its blobs are named on the host, before their endings. */
+  there: string;
+  worktree: string;
+  from: string;
+  temp: string;
+  received: string;
+}): Promise<boolean> {
+  const list = path.join(temp, "offer");
+  if (!(await run(`cat ${there}.offer`, list))) return false;
+  const offers = readFileSync(list, "utf8").split("\n").flatMap((line) => {
+    const [, blob, mode, rel] = /^([0-9a-f]{40,64}) ([x-]) (.+)$/.exec(line) ?? [];
+    return blob && rel && isInside(from, rel) ? [{ blob, executable: mode === "x", rel }] : [];
+  });
+  mkdirSync(received, { recursive: true });
+  const kept = (blob: string) => path.join(received, blob);
+  const lacking = [...new Set(offers.map(({ blob }) => blob))].filter((blob) => !existsSync(kept(blob)));
+  if (lacking.length > 0) {
+    const archive = path.join(temp, "blobs.tgz");
+    const blobs = path.join(temp, "blobs");
+    mkdirSync(blobs);
+    const names = lacking.length > MOST_NAMES ? "." : lacking.join(" ");
+    if (!(await run(`tar -C ${there}.blobs -czf - ${names} && rm -rf ${there}.blobs`, archive))) return false;
+    if (spawnSync("tar", ["-xzf", archive, "-C", blobs], { stdio: "ignore" }).status !== 0) return false;
+    const files = lacking.map((blob) => path.join(blobs, blob));
+    if (!files.every((file) => stat(file)?.isFile())) return false;
+    // In the worktree, whose object format the host's ids have.
+    const ids = await git(worktree, ["hash-object", "--no-filters", "--stdin-paths"], undefined, `${files.join("\n")}\n`);
+    if (ids.trim() !== lacking.join("\n")) return false;
+    for (const blob of lacking) writeAtomic(kept(blob), readFileSync(path.join(blobs, blob)));
+  }
+  const now = new Date();
+  for (const { blob, executable, rel } of offers) {
+    mkdirSync(path.dirname(path.join(from, rel)), { recursive: true });
+    writeAtomic(path.join(from, rel), readFileSync(kept(blob)), { mode: executable ? 0o755 : 0o644 });
+    utimesSync(kept(blob), now, now);
+  }
+  for (const name of readdirSync(received)) {
+    const age = now.getTime() - (stat(path.join(received, name))?.mtimeMs ?? now.getTime());
+    if (age > KEEP_MS) rmSync(path.join(received, name), { force: true });
+  }
+  return true;
+}
+
 /** The paths one by one while they are few, else how many each folder got. */
 export function listFiles(rels: string[], most = 8): string {
   if (rels.length <= most) return rels.map((rel) => `  ${rel}\n`).join("");
@@ -201,11 +274,11 @@ export function listFiles(rels: string[], most = 8): string {
 }
 
 /**
- * Fetches the archive `files_collect` made and puts its files in the worktree, saying on stderr
+ * Fetches what `files_collect` made ready and puts its files in the worktree, saying on stderr
  * what was copied and what was not. A failure here is reported and never changes the run's result.
  */
 export async function bringBack({
-  ssh, host, dir, id, collected, worktree, tree, since, keptDir, children,
+  ssh, host, dir, id, collected, worktree, tree, since, keptDir, received, children,
 }: {
   /** The ssh command and its options, before the host. */
   ssh: string[];
@@ -218,6 +291,8 @@ export async function bringBack({
   tree: string;
   since: number;
   keptDir: string;
+  /** Where the contents of larger files stay for later runs, by blob id. */
+  received: string;
   children: Set<ChildProcess>;
 }): Promise<void> {
   const count = (n: number) => `${n} ${n === 1 ? "file" : "files"}`;
@@ -227,10 +302,14 @@ export async function bringBack({
     const archive = path.join(temp, "files.tgz");
     const from = path.join(temp, "files");
     mkdirSync(from);
-    const there = `${dir}/.git/proctor-files/${id}.tgz`;
-    if (!(await runToFile([...ssh, host, `[ ! -f ${there} ] || { cat ${there} && rm -f ${there}; }`], archive, children))) {
-      return void say(`the files this run made could not be fetched, so they are still on ${host}\n`);
-    }
+    const there = `${dir}/.git/proctor-files/${id}`;
+    const run = (command: string, out: string) => runToFile([...ssh, host, command], out, children);
+    const [archived, fetched] = await Promise.all([
+      run(`[ ! -f ${there}.tgz ] || { cat ${there}.tgz && rm -f ${there}.tgz; }`, archive),
+      collected.offered === 0 || fetchOffered({ run, there, worktree, from, temp, received }),
+    ]);
+    if (!archived) return void say(`the files this run made could not be fetched, so they are still on ${host}\n`);
+    if (!fetched) say(`${count(collected.offered)} of 32 KB and up could not be fetched, so they are still on ${host}\n`);
     if (lstatSync(archive).size > 0 && !(await runToFile(["tar", "-xzf", archive, "-C", from], path.join(temp, "log"), children))) {
       return void say(`the files this run made arrived damaged from ${host}, so none were copied\n`);
     }

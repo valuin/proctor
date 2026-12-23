@@ -185,6 +185,10 @@ jq -c --arg id 'RUN_ID' 'select(.runId == $id) |
 - Set `PROCTOR_RECEIPT` to a per-run JSONL path to collect queue and run durations, route and exit status without arguments. A remote duration includes transport. Automatic routing pauses for one minute after an adapter returns 75 or 255. Only a confirmed failure to start allows local fallback. Explicit `--remote` can probe during that minute.
 - E2e runs (`bun run e2e*` except `e2e:serve`, and `playwright test`) run one at a time inside the heavy lane while other heavy runs carry on. Change this with `PROCTOR_E2E_SLOTS=<N>|off`.
 - Pick a lane with `--lane` or `PROCTOR_LANE=fast|heavy`, or per script in `package.json`: `"proctor": { "lanes": { "check": "heavy" } }`.
+- A repo can name a planner for a script, so a run with nothing to do ends without a slot or a host: `"proctor": { "plan": { "e2e:affected": "bun scripts/e2e-affected.ts --plan" } }`. proctor runs it with the script's own arguments and reads the last line it prints:
+  - `{"run": false, "reason": "all 277 tests proven"}` ends the run as a pass.
+  - `{"run": true, "script": "e2e", "tests": ["[desktop] › login.e2e.ts:12:7 › signs in"]}` also lets `PROCTOR_REMOTE_SPLIT` send only those tests.
+  - A planner that fails or prints anything else changes nothing. `PROCTOR_PLAN=off` skips it.
 - Without a declaration, a fast-named command whose recent runs in that repo took over a minute (the median of the newest 20 in `runs.jsonl`) moves to the heavy lane. Diff-scoped `*:affected` scripts stay in `fast`.
 
 #### macOS QoS clamping
@@ -268,14 +272,15 @@ jq -c --arg id 'RUN_ID' 'select(.runId == $id) |
 - Remote runs skip local warm services and the per-file cache. Their `runs.jsonl` line records `remote` (`asked`, `queued`, `full` or `forced`) and `waitMs: 0`.
 - Before sending a cacheable run, proctor calls `<program> --runtime <worktree> -- <bin>`, where `<bin>` is the command's first word. `<program>` prints one line naming the host and `<bin>`'s version (for example `build-vm Linux x86_64 1.3.4`), and that line takes the place of the local runtime version in the cache key. Remote passes replay only for remote runs that print the same line. Hits replay without syncing, misses tee output to `<home>/logs` and save passes as usual, and sampled `PROCTOR_CAS_VERIFY` hits rerun remotely.
 - If `--runtime` exits non-zero or prints nothing, the run goes remote without caching. Merge-gate runs (including `--tier gate`) and commands that write output files skip both the cache and `--runtime`.
-- `PROCTOR_REMOTE_CORES=<N>` sets `--parallel=<N>` on `bun test` commands sent remotely, including `bun run test*` when that script is just `bun test …` (no env prefix, runner or pre/post script), which goes as that `bun test`. A `--parallel` already given stays as it is.
+- `PROCTOR_REMOTE_CORES=<N>` sets `--parallel=<N>` on `bun test` commands sent remotely, including `bun run test*` when that script is just `bun test …` (no env prefix, runner or pre/post script), which goes as that `bun test`. A `--parallel` already given stays as it is. An e2e run gets the number as `PROCTOR_WORKERS`.
+- An e2e run sent remotely gets `PROCTOR_REMOTE_JOB=1`, so a suite that holds back on a shared machine can use the whole host.
 - `PROCTOR_REMOTE_FORCE=1` sends every heavy run of a listed repo remotely, including runs started by shims, where you can't add `--remote`.
 - `PROCTOR_REMOTE_E2E=<repos>` (comma-separated, or `all`) sends every e2e run of those repos (`e2e`, `e2e:*` scripts, or `playwright test`) remotely in any lane, while unit tests follow the usual rules. Use it when the remote host runs browser tests more reliably than a busy local machine.
 - `PROCTOR_REMOTE_IDLE=<command>` sends a heavy run that would otherwise stay local (a free lane, not a short `bun test`, not an e2e run outside `PROCTOR_REMOTE_E2E`) to the remote host when `<command>` exits 0 within 3 s. Use it for hosts billed by the started hour that are already up with paid time left.
 - `scripts/remote-git` does this over SSH to `PROCTOR_REMOTE_HOST`:
   - It keeps one SSH connection per host open between runs (`PROCTOR_REMOTE_PERSIST`, `10m` by default), snapshots the working tree as git objects, sends only the objects the host lacks, and checks out into `~/proctor/<repo>/<worktree name>`. When HEAD moves, it sends HEAD and its last 30 commits.
   - `bun install` runs only when `bun.lock` or a `package.json` changed. Files left by earlier runs are removed unless `.gitignore` covers them.
-  - Files the run changed or created come back into your worktree, and proctor lists them. For ignored files, only what the run wrote in a test report folder (`playwright-report`, `test-results`, `.report`, `.results` and similar) comes back. Name more in `package.json` as git pathspecs: `"proctor": { "artifacts": ["out/*.json"] }`. A file you edited, created or deleted during the run stays as you left it, and the run's copy goes to a folder proctor names. Nothing is deleted on your machine. Reports over `PROCTOR_REMOTE_FILES_LIMIT` megabytes in total (`100` by default) stay on the host. `PROCTOR_REMOTE_FILES=off` turns all of this off.
+  - Files the run changed or created come back into your worktree, and proctor lists them. For ignored files, only what the run wrote in a test report folder (`playwright-report`, `test-results`, `.report`, `.results` and similar) comes back. Name more in `package.json` as git pathspecs: `"proctor": { "artifacts": ["out/*.json"] }`. A file you edited, created or deleted during the run stays as you left it, and the run's copy goes to a folder proctor names. Nothing is deleted on your machine. Reports over `PROCTOR_REMOTE_FILES_LIMIT` megabytes in total (`100` by default) stay on the host. `PROCTOR_REMOTE_FILES=off` turns all of this off. A file of 32 KB or more is sent only when no run in the last week brought the same content to this machine, so screenshots that look the same in every run cost nothing after the first.
   - The host gets origin's default branch, your branch's upstream, your local copy of the default branch, and any branch the command names, with enough history to find where HEAD left them. So `git diff origin/main...HEAD` gives the same answer there. A branch more than 500 commits from HEAD stays behind, and proctor says so.
   - The sync and the run share one SSH command, so each run costs one round trip on top of the check. One run at a time uses each remote worktree, and `PROCTOR_REMOTE_SLOTS` caps runs on the host (a number, `off`, or a quarter of the cores by default). Extra runs wait on the host.
   - It sends tracked files, untracked files, and gitignored files such as `.env` and generated sources. Gitignored hidden folders, report folders and `node_modules` stay local.
@@ -292,6 +297,22 @@ jq -c --arg id 'RUN_ID' 'select(.runId == $id) |
 
 - On non-gate Playwright runs (`bun run e2e*`, `playwright test`), proctor saves failure logs, runs the spec files that failed last time first (then the rest of the suite, so none are skipped), and adds `--max-failures=2`. Change this with `PROCTOR_E2E_MAX_FAILURES=<N>|off` and `PROCTOR_E2E_FAIL_FIRST=on|off`. Merge-gate runs (`--tier gate` or `PROCTOR_TIER=gate`) always run with no failure cap.
 - When a repo has a traced spec manifest (`<home>/e2e-rts/<repo>.json` or `.proctor/e2e-rts.json`), non-gate runs use it to pick specs (`PROCTOR_E2E_RTS=on|off`): docs-only edits skip the suite, and route or feature edits run only the specs they reach. A change to an unmapped, shared-core or config file runs the full suite.
+- `PROCTOR_REMOTE_SPLIT=<N>` (off by default) spreads one remote run over up to N hosts at once, for the scripts a repo names in `proctor.split`. `PROCTOR_REMOTE` then has to give each run a host of its own, as a sandbox pool does.
+
+  ```json
+  "proctor": {
+    "split": {
+      "e2e": { "together": ["^\\[setup\\]|@needs-setup"], "reports": "e2e/.blob-report" }
+    }
+  }
+  ```
+
+  - The script has to pass its arguments on to Playwright. proctor lists the tests here, packs them by how long each took before (`<home>/e2e-durations/<repo>.json`) and sends each host its part as a `--test-list`. It uses one host per 2 minutes of test time at most.
+  - `together` lists patterns of Playwright's own test lines (`[project] › spec:line:column › title`). All tests that match one pattern run on one host. Use it for tests that need something another test makes.
+  - `reports` names an ignored folder for each host's part of the report (Playwright's blob format, in a folder a remote run brings back). proctor joins the parts with `playwright merge-reports`.
+  - A test counts once its host reported it. Tests without a result go out once more, and run here when no host takes them. The run passes only when every listed test was reported and none failed.
+  - A script that ends with `bun test …` can be split too: `"split": { "test": {} }`. Each host gets `--shard=<i>/<N>`, and Bun shares the files out by the script's `--timings` file. When some files must not share a host, name the repo's own command instead: `"test": { "shard": "bun scripts/test-shard.ts {shard}" }`. It gets the script's arguments and has to print Bun's line, `<i>/<N>: running <files>/<all> test files`. The run passes only when every shard passed and the files they ran add up to all of them. Such a script goes to the hosts when it would go to one, for example with `--remote` or when the heavy lane is full.
+  - A run with its own `--shard`, `--test-list`, `--last-failed`, `--reporter` or `--repeat-each` goes to one host as usual.
 - `--hybrid` and `PROCTOR_REMOTE_HYBRID=<repos>|all` split Playwright into `--shard=1/N..N/N` and run the shards at once across local slots and `PROCTOR_REMOTE`. A remote shard that exits 75 runs locally.
 
 ### Other commands
