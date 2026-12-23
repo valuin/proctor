@@ -293,6 +293,22 @@ jq -c --arg id 'RUN_ID' 'select(.runId == $id) |
 
 - On non-gate Playwright runs (`bun run e2e*`, `playwright test`), proctor saves failure logs, runs the spec files that failed last time first (then the rest of the suite, so none are skipped), and adds `--max-failures=2`. Change this with `PROCTOR_E2E_MAX_FAILURES=<N>|off` and `PROCTOR_E2E_FAIL_FIRST=on|off`. Merge-gate runs (`--tier gate` or `PROCTOR_TIER=gate`) always run with no failure cap.
 - When a repo has a traced spec manifest (`<home>/e2e-rts/<repo>.json` or `.proctor/e2e-rts.json`), non-gate runs use it to pick specs (`PROCTOR_E2E_RTS=on|off`): docs-only edits skip the suite, and route or feature edits run only the specs they reach. A change to an unmapped, shared-core or config file runs the full suite.
+- `PROCTOR_REMOTE_SPLIT=<N>` (off by default) spreads one remote run over up to N hosts at once, for the scripts a repo names in `proctor.split`. `PROCTOR_REMOTE` then has to give each run a host of its own, as a sandbox pool does.
+
+  ```json
+  "proctor": {
+    "split": {
+      "e2e": { "together": ["^\\[setup\\]|@needs-setup"], "reports": "e2e/.blob-report" }
+    }
+  }
+  ```
+
+  - The script has to pass its arguments on to Playwright. proctor lists the tests here, packs them by how long each took before (`<home>/e2e-durations/<repo>.json`) and sends each host its part as a `--test-list`. It uses one host per 2 minutes of test time at most.
+  - `together` lists patterns of Playwright's own test lines (`[project] › spec:line:column › title`). All tests that match one pattern run on one host. Use it for tests that need something another test makes.
+  - `reports` names an ignored folder for each host's part of the report (Playwright's blob format, in a folder a remote run brings back). proctor joins the parts with `playwright merge-reports`.
+  - A test counts once its host reported it. Tests without a result go out once more, and run here when no host takes them. The run passes only when every listed test was reported and none failed.
+  - A script that ends with `bun test …` can be split too: `"split": { "test": {} }`. Each host gets `--shard=<i>/<N>`, and Bun shares the files out by the script's `--timings` file. The run passes only when every shard passed and the files they ran add up to all of them. Such a script goes to the hosts when it would go to one, for example with `--remote` or when the heavy lane is full.
+  - A run with its own `--shard`, `--test-list`, `--last-failed`, `--reporter` or `--repeat-each` goes to one host as usual.
 - `--hybrid` and `PROCTOR_REMOTE_HYBRID=<repos>|all` split Playwright into `--shard=1/N..N/N` and run the shards at once across local slots and `PROCTOR_REMOTE`. A remote shard that exits 75 runs locally.
 
 ### Other commands

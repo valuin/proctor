@@ -466,18 +466,22 @@ export function hybridEnabled({
   return Boolean(list?.includes("all") || list?.includes(repo));
 }
 
-/** Streams a child's stdout/stderr prefixed with `[label] ` so interleaved shards stay readable. */
-function prefixStream(stream: NodeJS.ReadableStream | null, target: NodeJS.WriteStream, label: string) {
+/** Streams a child's stdout/stderr prefixed with `[label] ` so interleaved shards stay readable; `keep` gets each line without it. */
+export function prefixStream(stream: NodeJS.ReadableStream | null, target: NodeJS.WriteStream, label: string, keep?: (line: string) => void) {
   if (!stream) return;
   let buf = "";
+  const print = (line: string) => {
+    target.write(`[${label}] ${line}\n`);
+    keep?.(line);
+  };
   stream.on("data", (chunk: Buffer) => {
     buf += chunk.toString("utf8");
     const lines = buf.split("\n");
     buf = lines.pop() ?? "";
-    for (const line of lines) target.write(`[${label}] ${line}\n`);
+    lines.forEach(print);
   });
   stream.on("end", () => {
-    if (buf) target.write(`[${label}] ${buf}\n`);
+    if (buf) print(buf);
   });
 }
 
