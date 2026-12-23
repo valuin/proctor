@@ -14,8 +14,8 @@
 // PROCTOR_REMOTE_TOKEN prints, when that is set, or else with its own credentials; a remote that can't fetch gets HEAD and its
 // last 30 commits from here instead. `bun install` runs only when bun.lock or a package.json
 // changed. All of it and the command share one SSH command on a connection kept open between runs,
-// so a run costs one round trip on top of the job, and one more when it made files to copy back
-// (src/remote-files.ts). The remote also gets the refs a job may compare HEAD with (`branchRefs`),
+// so a run costs one round trip on top of the job, and one to three more when it made files to copy
+// back (src/remote-files.ts). The remote also gets the refs a job may compare HEAD with (`branchRefs`),
 // with the history between them. One job at a time runs in each remote worktree,
 // and only so many at once on the host: a job past that waits there for a slot.
 //
@@ -921,7 +921,7 @@ async function execute(worktreeArg: string, argv: string[], config: Config, host
     if (result.signal) return reraise(result.signal), 128;
     if (result.collected) {
       const keptDir = path.join(stateDir, `${name}.kept`, files);
-      await bringBack({ ssh, host, dir: shq(`proctor/${repo}/${name}`), id: files, collected: result.collected, worktree, tree, since, keptDir, children });
+      await bringBack({ ssh, host, dir: shq(`proctor/${repo}/${name}`), id: files, collected: result.collected, worktree, tree, since, keptDir, received: path.join(stateDir, "received"), children });
       if (stopped) return reraise(stopped), 128;
     }
     return result.code;
