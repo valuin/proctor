@@ -473,14 +473,16 @@ async function runOnHosts(job: WorktreeJob, reason: RemoteReason, scripts: Recor
 
   if (!inv.e2e) {
     if (hosts < 2) return;
+    const own = asked.config.shard?.trim().split(/\s+/);
     // A script that sets its own number of workers knows best.
     const sized = !cores || /--parallel\b/.test([...inv.argv, readPackage(cwd)?.scripts?.[inv.script!.name]].join(" "));
-    const argv = [...inv.argv, ...(sized ? [] : [`--parallel=${cores}`])];
+    const argvOf = (shard: string, size: string[] = []) =>
+      own ? [...own.map((word) => word.replace("{shard}", shard)), ...asked.args] : [...inv.argv, ...size, `--shard=${shard}`];
     start("its test files", hosts);
     const result = await split.runShards({
       hosts,
-      send: (shard) => send(remoteArgvOf({ ...inv, argv: [...argv, `--shard=${shard}`] })),
-      runHere: (shard) => runHere([...inv.argv, `--shard=${shard}`]),
+      send: (shard) => send(remoteArgvOf({ ...inv, argv: argvOf(shard, sized ? [] : [`--parallel=${cores}`]) })),
+      runHere: (shard) => runHere(argvOf(shard)),
     });
     process.stderr.write(`[proctor] ${result.files} test files on ${hosts} hosts in ${Math.round(result.ms / 1000)} s: ${result.problem ?? (result.exit === 0 ? "all passed" : "failed")}\n`);
     return finish(result, result.files);

@@ -185,15 +185,15 @@ export async function runSplit({
   return { exit, ms: Math.round(performance.now() - started), shards, failed, missing, output: outputs.join("\n") };
 }
 
-/** The files a `bun test --shard` ran and how many there were to share out, from its own line. */
+/** The files a shard ran and how many there were to share out, from the line `bun test --shard` prints. */
 export function shardFilesOf(output: string): { ran: number; of: number } | undefined {
-  const match = /^--shard=\d+\/\d+: running (\d+)\/(\d+) test files$/m.exec(plain(output));
+  const match = /^.*\b\d+\/\d+: running (\d+)\/(\d+) test files\b/m.exec(plain(output));
   return match ? { ran: Number(match[1]), of: Number(match[2]) } : undefined;
 }
 
 /**
- * Runs a `bun test` script as one `--shard` per host, each here when no host takes it. Bun shares
- * the files out by itself, so the run passes only when every shard did and their files add up.
+ * Runs a `bun test` script as one shard per host, each here when no host takes it. Bun or the repo
+ * shares the files out, so the run passes only when every shard did and their files add up.
  */
 export async function runShards({
   hosts, send, runHere,

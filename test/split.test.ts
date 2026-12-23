@@ -248,6 +248,17 @@ describe("a split bun test script", () => {
     expect(short.status).toBe(1);
   });
 
+  test("sends the repo's own command for a shard when it names one", () => {
+    const shard = "sh part.sh {shard}";
+    writeFileSync(path.join(repo, "part.sh"), `case $1 in 1/2) set -- "$@" a.test.ts ;; *) set -- "$@" b.test.ts c.test.ts ;; esac\necho "part $1: running $(($# - 2))/3 test files (est 1s)"\nshift\nexec bun test "$@"\n`);
+    writeFileSync(path.join(repo, "package.json"), JSON.stringify({ scripts: { test: "bun test" }, proctor: { split: { test: { shard } } } }));
+    const passed = run({ PROCTOR_REMOTE_CORES: "4" }, "--bail");
+    expect(passed.stderr).toContain("3 test files on 2 hosts");
+    expect(passed.status).toBe(0);
+    expect(sent()).toEqual(["--bail", "--bail"]);
+    expect(run({ BREAK: "c" }, "--bail").status).toBe(1);
+  });
+
   test("goes whole with one host, or with its own shard", () => {
     expect(run({ PROCTOR_REMOTE_SPLIT: "1" }).status).toBe(0);
     expect(run({}, "--shard=1/3").status).toBe(0);
