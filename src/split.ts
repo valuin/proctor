@@ -238,18 +238,19 @@ const blobName = (shard: string) => `split-${shard.replace("/", "-of-")}.zip`;
 /** What makes a shard write its part of the report, for `mergeReports` to join. */
 export const reportEnv = (folder: string, shard: string) => ({ PLAYWRIGHT_BLOB_OUTPUT_DIR: folder, PLAYWRIGHT_BLOB_OUTPUT_NAME: blobName(shard) });
 
-/** Drops an earlier split's parts, which the next merge would take for its own. */
+/** Drops a split's parts, which the next merge would take for its own, and what a merge unpacked from them. */
 export function clearReports(cwd: string, folder: string): void {
   const dir = path.join(cwd, folder);
   if (!existsSync(dir)) return;
-  for (const name of readdirSync(dir)) if (/^split-.+\.zip$/.test(name)) rmSync(path.join(dir, name), { force: true });
+  for (const name of readdirSync(dir)) if (/^(split-.+\.zip|report(-\d+)?\.jsonl|resources)$/.test(name)) rmSync(path.join(dir, name), { recursive: true, force: true });
 }
 
-/** Joins the shards' parts into the report the repo's own config describes. */
+/** Joins the shards' parts into the report the repo's own config describes, which holds all they did. */
 export function mergeReports(cwd: string, folder: string): boolean {
   const config = ["ts", "mts", "js", "mjs"].map((end) => `playwright.config.${end}`).find((name) => existsSync(path.join(cwd, name)));
   const merged = spawnSync(path.join(cwd, "node_modules", ".bin", "playwright"), ["merge-reports", ...(config ? ["--config", config] : []), folder], {
     cwd, stdio: "ignore", env: { ...process.env, PROCTOR_JOB: "1" },
   });
+  if (merged.status === 0) clearReports(cwd, folder);
   return merged.status === 0;
 }
