@@ -60,14 +60,16 @@ describe("packTests", () => {
   });
 });
 
-test("a run that picks its tests by itself goes whole", () => {
+test("a run that picks its tests by itself goes whole and says why", () => {
   const scripts = { "e2e:isolated": {} };
-  const argsOf = (...argv: string[]) => splitArgs(invocationOf(argv), scripts)?.args;
+  const askedOf = (...argv: string[]) => splitArgs(invocationOf(argv), scripts);
+  const argsOf = (...argv: string[]) => askedOf(...argv)?.args;
   expect(argsOf("bun", "run", "e2e:isolated")).toEqual([]);
   expect(argsOf("bun", "run", "e2e:isolated", "--", "e2e/a.e2e.ts")).toEqual(["e2e/a.e2e.ts"]);
-  expect(argsOf("bun", "run", "e2e:isolated", "--shard=1/2")).toBeUndefined();
-  expect(argsOf("bun", "run", "e2e:isolated", "--last-failed")).toBeUndefined();
-  expect(argsOf("bun", "run", "e2e:smoke")).toBeUndefined();
+  expect(askedOf("bun", "run", "e2e:isolated")?.whole).toBeUndefined();
+  expect(askedOf("bun", "run", "e2e:isolated", "--shard=1/2")?.whole).toBe("it has its own --shard");
+  expect(askedOf("bun", "run", "e2e:isolated", "--last-failed")?.whole).toBe("it has its own --last-failed");
+  expect(askedOf("bun", "run", "e2e:smoke")).toBeUndefined();
 });
 
 describe("a split run", () => {
@@ -154,6 +156,19 @@ exit $code
       if (slot.held) slot.release();
     }
     expect(logged()).toMatchObject({ exit: 0, remote: "full", split: { tests: 4, hosts: 3 } });
+  });
+
+  test("a run that can't be split goes whole and says why", () => {
+    const playwright = path.join(repo, "node_modules", ".bin", "playwright");
+    writeFileSync(playwright, "#!/bin/sh\nexit 1\n");
+    const unlisted = run();
+    expect(unlisted.status).toBe(0);
+    expect(unlisted.stderr).toContain("e2e:isolated is not split over 3 hosts: Playwright could not list its tests");
+    rmSync(playwright);
+    expect(run().stderr).toContain(`there is no Playwright in ${path.join(repo, "node_modules")}`);
+    expect(run("e2e:isolated", { PROCTOR_REMOTE_SPLIT: "0" }).stderr).not.toContain("not split");
+    expect(run("e2e:isolated", { PROCTOR_CAS_QUIET: "1" }).stderr).not.toContain("not split");
+    expect(ran()).toEqual(["whole", "whole", "whole", "whole"]);
   });
 
   test("a failed test fails the run and is named", () => {

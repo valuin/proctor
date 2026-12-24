@@ -316,7 +316,8 @@ jq -c --arg id 'RUN_ID' 'select(.runId == $id) |
   - `reports` names an ignored folder for each host's part of the report (Playwright's blob format, in a folder a remote run brings back). proctor joins the parts with `playwright merge-reports`.
   - A test counts once its host reported it. Tests without a result go out once more, and run here when no host takes them. The run passes only when every listed test was reported and none failed.
   - A script that ends with `bun test …` can be split too: `"split": { "test": {} }`. Each host gets `--shard=<i>/<N>`, and Bun shares the files out by the script's `--timings` file. When some files must not share a host, name the repo's own command instead: `"test": { "shard": "bun scripts/test-shard.ts {shard}" }`. It gets the script's arguments and has to print Bun's line, `<i>/<N>: running <files>/<all> test files`. The run passes only when every shard passed and the files they ran add up to all of them. Such a script goes to the hosts when it would go to one, for example with `--remote` or when the heavy lane is full.
-  - A run with its own `--shard`, `--test-list`, `--last-failed`, `--reporter` or `--repeat-each` goes to one host as usual.
+  - proctor reads `proctor.split` and lists the tests in the folder the command runs in. In a monorepo, put it in the `package.json` of the package that has Playwright, and run the script there.
+  - A run with its own `--shard`, `--test-list`, `--last-failed`, `--reporter` or `--repeat-each` goes to one host as usual. So does one whose tests can't be listed. proctor prints why.
 - `--hybrid` and `PROCTOR_REMOTE_HYBRID=<repos>|all` split Playwright into `--shard=1/N..N/N` and run the shards at once across local slots and `PROCTOR_REMOTE`. A remote shard that exits 75 runs locally.
 
 ### Other commands

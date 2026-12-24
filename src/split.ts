@@ -42,26 +42,27 @@ export function testKey(line: string): string | undefined {
 /** Playwright's own arguments that pick or show tests in a way a list of tests can't be combined with. */
 const UNSPLIT = /^--(shard|test-list|last-failed|only-changed|list|ui|debug|headed|reporter|repeat-each|help|version)|^-h$/;
 
-/** The arguments of a script a repo lets proctor split, or undefined when this run has to go whole. */
+/** The settings and arguments of a script a repo lets proctor split, with `whole` as the reason when this run can't be; undefined for any other script. */
 export function splitArgs({ argv, script }: Invocation, scripts: Record<string, SplitScript | undefined> | undefined) {
   const config = script && scripts?.[script.name];
   if (!config) return undefined;
   const args = forwardedAfter(argv, script.at + 1);
-  return args.some((arg) => UNSPLIT.test(arg)) ? undefined : { config, args };
+  const own = args.find((arg) => UNSPLIT.test(arg));
+  return { config, args, whole: own && `it has its own ${own.replace(/=.*/s, "")}` };
 }
 
-/** Every test the run would take, as Playwright lists them; undefined when it can't list them all. */
-export function listTests(cwd: string, args: string[]): string[] | undefined {
+/** Every test the run would take, as Playwright lists them, or why it can't list them all. */
+export function listTests(cwd: string, args: string[]): string[] | string {
   const bin = path.join(cwd, "node_modules", ".bin", "playwright");
-  if (!existsSync(bin)) return undefined;
+  if (!existsSync(bin)) return `there is no Playwright in ${path.join(cwd, "node_modules")}`;
   const listed = spawnSync(bin, ["test", "--list", "--reporter=list", ...args], {
     cwd, encoding: "utf8", maxBuffer: 64 << 20, env: { ...process.env, PROCTOR_JOB: "1", FORCE_COLOR: "0" },
   });
-  if (listed.status !== 0) return undefined;
+  if (listed.status !== 0) return "Playwright could not list its tests";
   const lines = plain(listed.stdout).split("\n").map((line) => line.trim());
   const tests = lines.filter((line) => testKey(line));
   const total = Number(/^Total: (\d+) tests?/.exec(lines.find((line) => line.startsWith("Total: ")) ?? "")?.[1]);
-  return tests.length === total ? tests : undefined;
+  return tests.length === total ? tests : "proctor can't read every test in Playwright's list";
 }
 
 /**
