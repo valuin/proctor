@@ -6,7 +6,7 @@
 
 1. `PROCTOR_HELPER`, when set, is the path to the binary.
 2. Otherwise the optional dependency `@valuinn/proctor-<process.platform>-<process.arch>` provides `bin/proctor-helper` (`proctor-helper.exe` on Windows).
-3. Phase 1 needs it on Windows only. macOS and Linux keep the process-group adapter.
+3. Only Windows needs it. macOS and Linux keep the process-group adapter.
 
 ## `proctor-helper run [options] -- <argv...>`
 
@@ -15,7 +15,6 @@ Starts `argv` as a tree and waits for the whole tree, not only the direct child.
 Options:
 
 - `--usage`: report peak memory and CPU time in the exit event.
-- `--background`: run the tree at below-normal priority.
 - `--control <name>`: the helper creates this named pipe (`\\.\pipe\<name>`) or Unix socket and serves the control channel on it. A name another helper already serves exits `125`.
 
 Windows behaviour:
@@ -44,13 +43,3 @@ Proctor to helper:
 ## `proctor-helper start-time <pid>`
 
 Prints when process `pid` started, in epoch milliseconds (`GetProcessTimes` creation time), or `0` when it is gone or can't be opened. Exit code 0 either way.
-
-## `proctor-helper health`
-
-Prints one JSON object of raw machine readings. `src/pressure.ts` turns them into tiers and diffs the CPU ticks between calls.
-
-```json
-{"totalBytes":0,"availBytes":0,"commitTotalBytes":0,"commitLimitBytes":0,"idleTicks":0,"kernelTicks":0,"userTicks":0}
-```
-
-Sources: `GlobalMemoryStatusEx`, `GetPerformanceInfo`, `GetSystemTimes`.

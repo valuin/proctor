@@ -1,13 +1,10 @@
-//! `start-time` and `health`: one-shot readings of a process and of the machine.
+//! `start-time`: a one-shot reading of a process.
 
 use super::{ticks, Handle};
-use std::mem::{size_of, zeroed};
+use std::mem::zeroed;
 use windows_sys::Win32::Foundation::{FILETIME, STILL_ACTIVE};
-use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
-use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, GetProcessTimes, GetSystemTimes, OpenProcess,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 /// FILETIME ticks between 1601-01-01 and 1970-01-01.
@@ -35,60 +32,4 @@ pub fn start_time_ms(pid: u32) -> u64 {
         return 0;
     }
     ticks(&created).saturating_sub(UNIX_EPOCH_TICKS) / 10_000
-}
-
-/// Raw machine readings; `src/pressure.ts` turns them into tiers.
-pub struct Health {
-    pub total_bytes: u64,
-    pub avail_bytes: u64,
-    pub commit_total_bytes: u64,
-    pub commit_limit_bytes: u64,
-    /// `GetSystemTimes` in 100 ns ticks. Kernel time includes idle time.
-    pub idle_ticks: u64,
-    pub kernel_ticks: u64,
-    pub user_ticks: u64,
-}
-
-impl Health {
-    pub fn to_json(&self) -> String {
-        format!(
-            "{{\"totalBytes\":{},\"availBytes\":{},\"commitTotalBytes\":{},\"commitLimitBytes\":{},\"idleTicks\":{},\"kernelTicks\":{},\"userTicks\":{}}}",
-            self.total_bytes,
-            self.avail_bytes,
-            self.commit_total_bytes,
-            self.commit_limit_bytes,
-            self.idle_ticks,
-            self.kernel_ticks,
-            self.user_ticks
-        )
-    }
-}
-
-pub fn health() -> std::io::Result<Health> {
-    let mut memory: MEMORYSTATUSEX = unsafe { zeroed() };
-    memory.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-    if unsafe { GlobalMemoryStatusEx(&mut memory) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let mut perf: PERFORMANCE_INFORMATION = unsafe { zeroed() };
-    perf.cb = size_of::<PERFORMANCE_INFORMATION>() as u32;
-    if unsafe { GetPerformanceInfo(&mut perf, perf.cb) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let mut idle: FILETIME = unsafe { zeroed() };
-    let mut kernel: FILETIME = unsafe { zeroed() };
-    let mut user: FILETIME = unsafe { zeroed() };
-    if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let page = perf.PageSize as u64;
-    Ok(Health {
-        total_bytes: memory.ullTotalPhys,
-        avail_bytes: memory.ullAvailPhys,
-        commit_total_bytes: perf.CommitTotal as u64 * page,
-        commit_limit_bytes: perf.CommitLimit as u64 * page,
-        idle_ticks: ticks(&idle),
-        kernel_ticks: ticks(&kernel),
-        user_ticks: ticks(&user),
-    })
 }

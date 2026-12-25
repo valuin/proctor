@@ -1,7 +1,7 @@
 //! `proctor-helper`: the native side of docs/helper-protocol.md.
 //!
-//! Subcommands: `run`, `start-time`, `health`. Phase 1 implements them on Windows only; on other
-//! platforms each one exits 125 and proctor keeps its process-group adapter.
+//! Subcommands: `run`, `start-time`. Only Windows implements them; on other platforms each one
+//! exits 125 and proctor keeps its process-group adapter.
 
 // Off Windows only the unit tests use the command-line and JSON code.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -20,11 +20,10 @@ pub const EXIT_CANNOT_START: i32 = 126;
 /// Exit code when the helper itself failed.
 pub const EXIT_HELPER_FAILED: i32 = 125;
 
-/// `run [--usage] [--background] [--control <name>] -- <argv...>`
+/// `run [--usage] [--control <name>] -- <argv...>`
 #[derive(Debug, PartialEq, Eq)]
 pub struct RunOptions {
     pub usage: bool,
-    pub background: bool,
     pub control: Option<OsString>,
     pub argv: Vec<OsString>,
 }
@@ -32,7 +31,6 @@ pub struct RunOptions {
 fn parse_run(args: &[OsString]) -> Result<RunOptions, String> {
     let mut opts = RunOptions {
         usage: false,
-        background: false,
         control: None,
         argv: Vec::new(),
     };
@@ -40,7 +38,6 @@ fn parse_run(args: &[OsString]) -> Result<RunOptions, String> {
     while let Some(arg) = rest.next() {
         match arg.to_str() {
             Some("--usage") => opts.usage = true,
-            Some("--background") => opts.background = true,
             Some("--control") => match rest.next() {
                 Some(name) if !name.is_empty() => opts.control = Some(name.clone()),
                 _ => return Err("--control needs a pipe name".into()),
@@ -63,10 +60,8 @@ fn parse_run(args: &[OsString]) -> Result<RunOptions, String> {
     Ok(opts)
 }
 
-const USAGE: &str =
-    "usage: proctor-helper run [--usage] [--background] [--control <name>] -- <argv...>
-       proctor-helper start-time <pid>
-       proctor-helper health";
+const USAGE: &str = "usage: proctor-helper run [--usage] [--control <name>] -- <argv...>
+       proctor-helper start-time <pid>";
 
 fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -79,7 +74,6 @@ fn main() {
             Some(pid) => start_time(pid),
             None => fail("start-time needs a pid"),
         },
-        Some("health") => health(),
         Some("--version") => {
             println!("{}", env!("CARGO_PKG_VERSION"));
             0
@@ -105,17 +99,6 @@ fn start_time(pid: u32) -> i32 {
     0
 }
 
-#[cfg(windows)]
-fn health() -> i32 {
-    match win::probe::health() {
-        Ok(h) => {
-            println!("{}", h.to_json());
-            0
-        }
-        Err(e) => fail(&format!("health: {e}")),
-    }
-}
-
 #[cfg(not(windows))]
 fn run(_: RunOptions) -> i32 {
     fail("run is implemented on Windows only; proctor uses process groups here")
@@ -124,11 +107,6 @@ fn run(_: RunOptions) -> i32 {
 #[cfg(not(windows))]
 fn start_time(_: u32) -> i32 {
     fail("start-time is implemented on Windows only")
-}
-
-#[cfg(not(windows))]
-fn health() -> i32 {
-    fail("health is implemented on Windows only")
 }
 
 #[cfg(test)]
@@ -141,21 +119,11 @@ mod tests {
 
     #[test]
     fn parses_options_before_the_separator() {
-        let opts = parse_run(&os(&[
-            "--usage",
-            "--control",
-            "p1",
-            "--background",
-            "--",
-            "bun",
-            "--usage",
-        ]))
-        .unwrap();
+        let opts = parse_run(&os(&["--usage", "--control", "p1", "--", "bun", "--usage"])).unwrap();
         assert_eq!(
             opts,
             RunOptions {
                 usage: true,
-                background: true,
                 control: Some("p1".into()),
                 argv: os(&["bun", "--usage"]),
             }
@@ -166,6 +134,6 @@ mod tests {
     fn rejects_a_command_without_the_separator() {
         assert!(parse_run(&os(&["bun", "test"])).is_err());
         assert!(parse_run(&os(&["--"])).is_err());
-        assert!(parse_run(&os(&["--control"])).is_err());
+        assert!(parse_run(&os(&["--control", "", "--", "bun"])).is_err());
     }
 }

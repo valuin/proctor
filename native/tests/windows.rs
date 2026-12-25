@@ -19,25 +19,19 @@ const FIXTURE: &str = env!("CARGO_BIN_EXE_proctor-fixture");
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const STOPPED_EXIT_CODE: i32 = 1;
 
-fn scratch(tag: &str) -> PathBuf {
+/// `proctor-helper-<tag>-<pid>-<nanos>`, for a directory or a pipe no other test uses.
+fn unique(tag: &str) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "proctor-helper-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    format!("proctor-helper-{tag}-{}-{nanos}", std::process::id())
 }
 
-fn pipe_name(tag: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("proctor-helper-test-{tag}-{}-{nanos}", std::process::id())
+fn scratch(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(unique(tag));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
 }
 
 fn helper() -> Command {
@@ -194,7 +188,7 @@ fn waits_for_grandchildren_and_reports_the_direct_childs_code() {
 fn stop_terminates_a_tree_that_ignores_ctrl_break() {
     let dir = scratch("stop");
     let pidfile = dir.join("pids");
-    let name = pipe_name("stop");
+    let name = unique("stop");
     let mut cmd = detached(helper());
     cmd.args(["run", "--usage", "--control", &name, "--", FIXTURE, "tree"])
         .arg(&pidfile)
@@ -235,7 +229,7 @@ fn stop_terminates_a_tree_that_ignores_ctrl_break() {
 fn stop_sends_ctrl_break_before_terminating() {
     let dir = scratch("break");
     let marker = dir.join("marker");
-    let name = pipe_name("break");
+    let name = unique("break");
     let mut cmd = detached(helper());
     cmd.args(["run", "--control", &name, "--", FIXTURE, "graceful"])
         .arg(&marker);
@@ -280,7 +274,7 @@ fn killing_the_helper_kills_the_tree() {
 fn control_pipe_eof_leaves_the_tree_running() {
     let dir = scratch("eof");
     let pidfile = dir.join("pids");
-    let name = pipe_name("eof");
+    let name = unique("eof");
     let mut cmd = detached(helper());
     cmd.args(["run", "--control", &name, "--", FIXTURE, "tree"])
         .arg(&pidfile)
@@ -345,7 +339,6 @@ fn start_time_matches_the_process_creation_time() {
     assert_eq!(read(), started, "the start time is stable");
     sleeper.kill().unwrap();
     sleeper.wait().unwrap();
-    drop(sleeper);
     assert_eq!(read(), 0, "an exited process reads as 0");
 }
 
@@ -381,7 +374,6 @@ fn batch_file_arguments_survive_cmd() {
         .args(["run", "--"])
         .arg(&script)
         .args(args)
-        .stdout(Stdio::piped())
         .output()
         .unwrap();
     assert!(
@@ -424,42 +416,9 @@ fn a_batch_file_resolves_through_path_and_pathext() {
 }
 
 #[test]
-fn background_runs_the_tree_below_normal_priority() {
-    let out = helper()
-        .args(["run", "--background", "--", FIXTURE, "priority"])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    // BELOW_NORMAL_PRIORITY_CLASS
-    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "16384");
-}
-
-#[test]
-fn health_prints_machine_readings() {
-    let out = helper().arg("health").output().unwrap();
-    assert!(out.status.success());
-    let text = String::from_utf8(out.stdout).unwrap();
-    for key in [
-        "totalBytes",
-        "availBytes",
-        "commitTotalBytes",
-        "commitLimitBytes",
-        "idleTicks",
-        "kernelTicks",
-        "userTicks",
-    ] {
-        assert!(
-            text.contains(&format!("\"{key}\":")),
-            "{key} missing from {text}"
-        );
-    }
-    assert!(!text.contains("\"totalBytes\":0,"), "{text}");
-}
-
-#[test]
 fn a_taken_pipe_name_fails_with_125() {
     let dir = scratch("taken");
-    let name = pipe_name("taken");
+    let name = unique("taken");
     let mut first = detached(helper())
         .args(["run", "--control", &name, "--", FIXTURE, "tree"])
         .arg(dir.join("pids"))
@@ -484,7 +443,7 @@ fn exits_cleanly_with_a_connect_pending() {
         .args([
             "run",
             "--control",
-            &pipe_name("noclient"),
+            &unique("noclient"),
             "--",
             FIXTURE,
             "exit",
@@ -497,7 +456,7 @@ fn exits_cleanly_with_a_connect_pending() {
         .args([
             "run",
             "--control",
-            &pipe_name("nostart"),
+            &unique("nostart"),
             "--",
             "proctor-no-such-command-anywhere",
         ])
@@ -510,7 +469,7 @@ fn exits_cleanly_with_a_connect_pending() {
 #[test]
 fn exits_cleanly_with_a_read_pending() {
     for _ in 0..5 {
-        let name = pipe_name("silent");
+        let name = unique("silent");
         let mut helper = detached(helper())
             .args(["run", "--control", &name, "--", FIXTURE, "sleep", "1000"])
             .spawn()

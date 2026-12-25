@@ -19,18 +19,17 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, WAIT_OBJECT_0,
 };
-use windows_sys::Win32::Storage::FileSystem::{FlushFileBuffers, ReadFile, WriteFile};
-use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe};
+use windows_sys::Win32::Storage::FileSystem::{
+    FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    PIPE_ACCESS_DUPLEX,
+};
+use windows_sys::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+};
 use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
-const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
-const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
-const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
-const PIPE_TYPE_BYTE: u32 = 0x0;
-const PIPE_READMODE_BYTE: u32 = 0x0;
-const PIPE_WAIT: u32 = 0x0;
-const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x8;
 const BUFFER: usize = 4096;
 /// A line longer than this is dropped rather than buffered without bound.
 const MAX_LINE: usize = 64 * 1024;
@@ -178,7 +177,6 @@ impl Control {
     }
 
     fn on_connected(&mut self) {
-        self.state = State::Reading;
         if let Some(pid) = self.started {
             self.write(&json::started_event(pid));
         }
@@ -233,8 +231,6 @@ impl Control {
             // `overlapped` must outlive the operation, so wait for the cancellation to land.
             unsafe { WaitForSingleObject(self.write_event.0, INFINITE) };
         }
-        let mut written = 0u32;
-        unsafe { GetOverlappedResult(self.pipe.0, &overlapped, &mut written, 0) };
     }
 }
 
@@ -253,12 +249,8 @@ impl Drop for Control {
     }
 }
 
-/// `\\.\pipe\<name>`, unless `name` already is a pipe path.
+/// `\\.\pipe\<name>`.
 fn pipe_path(name: &OsStr) -> OsString {
-    let lossy = name.to_string_lossy();
-    if lossy.starts_with(r"\\.\pipe\") {
-        return name.to_owned();
-    }
     let mut path = OsString::from(r"\\.\pipe\");
     path.push(name);
     path
