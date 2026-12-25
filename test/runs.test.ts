@@ -1,18 +1,20 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { invocationOf } from "../src/invocation.ts";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { configOf } from "../src/config.ts";
 import {
+  admissionLaneOf,
   armOf,
   commandFor,
   gitPlace,
   goThreadsFor,
   injectBunParallel,
   laneOf,
+  recordCmdDuration,
   repoConfigOf,
   roleOf,
   slotCountFor,
@@ -151,6 +153,49 @@ test("typicalMsOf takes the middle of a command's recent real runs in one repo",
   expect(typicalMsOf(log, { repo: "other", cmd: "bun run check" })).toBeUndefined();
   expect(typicalMsOf(path.join(home, "missing.jsonl"), { repo: "peg", cmd: "bun run check" })).toBeUndefined();
 });
+
+test("a replayed pass doesn't cost the index the other commands' durations", () => {
+  const log = path.join(home, "runs.jsonl");
+  const index = path.join(home, "cmd-medians.json");
+  writeFileSync(log, "");
+  for (const ms of [4_000, 5_000, 6_000]) recordCmdDuration(log, { repo: "peg", cmd: "bun run lint", ms });
+  // A hit is logged after the last recorded duration, so the log is newer than the index.
+  writeFileSync(log, `${JSON.stringify({ repo: "peg", cmd: "bun run lint", ms: 0, cas: "hit" })}\n`);
+  utimesSync(index, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
+
+  expect(typicalMsOf(log, { repo: "peg", cmd: "bun run check" })).toBeUndefined();
+  expect(typicalMsOf(log, { repo: "peg", cmd: "bun run lint" })).toBe(5_000);
+});
+
+test("a heavy command that has been short waits in the fast lane, except a browser or diff-scoped run", () => {
+  const lane = (cmd: string[], ms: number | undefined) => admissionLaneOf(invocationOf(cmd), laneOf(invocationOf(cmd), {}), () => ms);
+  expect(lane(["npm", "test"], 2_000)).toBe("fast");
+  expect(lane(["npm", "test"], 16_000)).toBe("heavy");
+  expect(lane(["npm", "test"], undefined)).toBe("heavy");
+  expect(lane(["bun", "run", "test:affected"], 2_000)).toBe("heavy");
+  expect(lane(["bunx", "playwright", "test"], 2_000)).toBe("heavy");
+});
+
+test("a short heavy command runs while a long one holds the only heavy slot", async () => {
+  writeFileSync(path.join(repo, "package.json"), JSON.stringify({ scripts: { "test:unit": "echo tested" } }));
+  const row = JSON.stringify({ repo: path.basename(repo), cmd: "bun run test:unit", ms: 900, cas: "miss" });
+  writeFileSync(path.join(home, "runs.jsonl"), `${row}\n${row}\n${row}\n`);
+  const env = {
+    ...process.env, PROCTOR_HOME: home, PROCTOR_SWEEP: "off", PROCTOR_CAS: "off", PROCTOR_REMOTE: "",
+    PROCTOR_HEAVY_SLOTS: "1", PROCTOR_FAST_SLOTS: "2",
+  };
+  const blocker = spawn("node", [cli, "run", "--lane", "heavy", "--", "sleep", "60"], { cwd: repo, env, stdio: "ignore" });
+  try {
+    const slots = path.join(home, "active");
+    while (!existsSync(slots) || readdirSync(slots).length === 0) await Bun.sleep(20);
+    const res = spawnSync("node", [cli, "run", "--", "bun", "run", "test:unit"], { cwd: repo, encoding: "utf8", env, timeout: 30_000 });
+    expect(res.stdout).toContain("tested");
+    const last = JSON.parse(readFileSync(path.join(home, "runs.jsonl"), "utf8").trim().split("\n").at(-1)!);
+    expect(last).toMatchObject({ cmd: "bun run test:unit", lane: "heavy", admittedLane: "fast", exit: 0 });
+  } finally {
+    blocker.kill();
+  }
+}, 45_000);
 
 test("repoConfigOf reads the package.json proctor field", () => {
   writeFileSync(path.join(repo, "package.json"), JSON.stringify({ proctor: { lanes: { check: "heavy" } } }));

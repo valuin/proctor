@@ -49,6 +49,7 @@ import type { ShardRun } from "./split.ts";
 import type { FileHasher, FileVerdict, JunitFileResult } from "./rts.ts";
 import type { GitPlace } from "./runs.ts";
 import {
+  admissionLaneOf,
   commandFor,
   gitPlace,
   injectBunParallel,
@@ -604,7 +605,9 @@ async function runWhole(job: Job) {
 
   const ceiling = inv.e2e && !inv.argv.includes("--list") ? repoConfigOf(place?.worktree ?? cwd).e2eMaxLoadPerCore : undefined;
   const e2eMaxLoad = ceiling ? Number(process.env.E2E_MAX_LOAD ?? Math.round(availableParallelism() * ceiling)) : undefined;
-  const slot = await enterSlot({ lane, priority: estimateCommandPriorityMs(inv, lane), e2e: inv.e2e, e2eMaxLoad, role, tier, cmd: job.cmd });
+  const admittedLane =
+    place && !job.explicitLane ? admissionLaneOf(inv, lane, () => typicalMsOf(logFile, { repo: place.repo, cmd: job.cmd })) : lane;
+  const slot = await enterSlot({ lane: admittedLane, priority: estimateCommandPriorityMs(inv, admittedLane), e2e: inv.e2e, e2eMaxLoad, role, tier, cmd: job.cmd });
   const { pressure, goThreads, goMemLimit } = slot;
   const bunParallel =
     lane === "heavy"
@@ -658,6 +661,7 @@ async function runWhole(job: Job) {
   claim?.release();
   appendLog({
     ...headOf(job),
+    ...(admittedLane !== lane && { admittedLane }),
     ...cas,
     ...(casKey && { casKey }),
     ...(inputKey && { inputKey }),
@@ -673,7 +677,7 @@ async function runWhole(job: Job) {
     exit: code,
     signal,
     ...usage,
-    ...(await runTail(lane, before)),
+    ...(await runTail(admittedLane, before)),
   });
   process.exit(exitCodeOf(code, signal));
 }
