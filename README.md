@@ -190,6 +190,7 @@ jq -c --arg id 'RUN_ID' 'select(.runId == $id) |
   - `{"run": true, "script": "e2e", "tests": ["[desktop] › login.e2e.ts:12:7 › signs in"]}` also lets `PROCTOR_REMOTE_SPLIT` send only those tests.
   - A planner that fails or prints anything else changes nothing. `PROCTOR_PLAN=off` skips it.
 - Without a declaration, a fast-named command whose recent runs in that repo took over a minute (the median of the newest 20 in `runs.jsonl`) moves to the heavy lane. Diff-scoped `*:affected` scripts stay in `fast`.
+- A heavy command whose recent runs took 15 seconds or less (the same median) waits in the fast lane, so it doesn't queue behind a suite. Its log line keeps `lane: "heavy"` and adds `admittedLane: "fast"`. Browser runs, `*:affected` scripts and a lane you picked are left alone.
 
 #### macOS QoS clamping
 

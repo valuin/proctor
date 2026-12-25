@@ -8,7 +8,7 @@
 //
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -181,6 +181,19 @@ export function laneOf(inv: Invocation, env: NodeJS.ProcessEnv = process.env, hi
   return byName;
 }
 
+/** A heavy command whose recent middle time is at most this waits in the fast lane. */
+const SHORT_RUN_MS = 15_000;
+
+/**
+ * The lane a whole command waits in. A heavy one that has been running for seconds takes a fast slot, so it doesn't
+ * queue behind a suite for longer than it runs. It is still a heavy command in every other way (`laneOf`). A browser
+ * run keeps its lane, as does a diff-scoped `*:affected` script, whose last runs say nothing about the next diff.
+ */
+export function admissionLaneOf(inv: Invocation, lane: Lane, typicalMs: () => number | undefined): Lane {
+  if (lane !== "heavy" || inv.e2e || isDiffScoped(inv)) return lane;
+  return (typicalMs() ?? Infinity) <= SHORT_RUN_MS ? "fast" : lane;
+}
+
 /** The `proctor` field of the package.json in `dir`, or an empty config. */
 export const repoConfigOf = (dir: string): RepoConfig => readPackage(dir)?.proctor ?? {};
 
@@ -223,22 +236,11 @@ export function typicalMsOf(
     const sorted = [...vals].sort((a, b) => a - b);
     return sorted[Math.floor(sorted.length / 2)];
   };
-  let cachedMap: Record<string, number[]> | undefined;
-  let logMtimeMs: number | undefined;
-  if (limit === MEDIAN_WINDOW) {
-    try {
-      logMtimeMs = statSync(logFile).mtimeMs;
-      const medSt = statSync(mFile);
-      if (medSt.mtimeMs >= logMtimeMs - 50) {
-        cachedMap = readJson(mFile, CmdMedians) ?? {};
-        if (Object.prototype.hasOwnProperty.call(cachedMap, key)) {
-          return medianOf(cachedMap[key]!);
-        }
-      }
-    } catch {
-      // Index absent or log missing: fall through to scanning `runs.jsonl`.
-    }
-  }
+  // Every run that adds a duration is recorded here as it is logged. A replayed pass is logged and adds none, so an
+  // index older than the log is still whole: only a command it holds too few runs of needs the log.
+  const index = limit === MEDIAN_WINDOW && existsSync(logFile) ? (readJson(mFile, CmdMedians) ?? {}) : undefined;
+  const known = index && Object.hasOwn(index, key) ? medianOf(index[key]!) : undefined;
+  if (known !== undefined) return known;
   const ms: number[] = [];
   // The newest runs count; a replayed or joined pass ran nothing, so it says nothing about cost.
   for (const row of newestRows(logFile, tailBytes, (line) => line.includes(cmd))) {
@@ -246,13 +248,12 @@ export function typicalMsOf(
     if (row.repo !== repo || row.cmd !== cmd || row.cas === "hit" || row.cas === "joined") continue;
     if (typeof row.ms === "number" && row.ms > 0) ms.push(row.ms);
   }
-  if (limit === MEDIAN_WINDOW && logMtimeMs !== undefined) {
+  if (index && ms.length) {
     try {
-      const next = cachedMap ?? {};
-      next[key] = [...ms].reverse();
-      const keys = Object.keys(next);
-      if (keys.length > MAX_MEDIAN_KEYS) delete next[keys[0]!];
-      writeAtomic(mFile, JSON.stringify(next));
+      index[key] = [...ms].reverse();
+      const keys = Object.keys(index);
+      if (keys.length > MAX_MEDIAN_KEYS) delete index[keys[0]!];
+      writeAtomic(mFile, JSON.stringify(index));
     } catch {
       // Best-effort seed.
     }
