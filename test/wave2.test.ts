@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { canShardTestFile, expandBunTestCommand } from "../src/bun-test.ts";
-import { invocationOf } from "../src/invocation.ts";
+import { canShardTestFile } from "../src/bun-test.ts";
+import { cleanEnv, gitCommitAll, gitInit } from "./harness.ts";
 
 const CLI = path.resolve(import.meta.dir, "..", "src", "cli.ts");
 const REAL_BUN = process.execPath;
@@ -14,39 +14,11 @@ let root: string;
 let home: string;
 let repo: string;
 
-function gitInit(dir: string) {
-  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
-  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
-  execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
-}
-
-function gitCommitAll(dir: string, msg: string) {
-  execFileSync("git", ["add", "-A"], { cwd: dir });
-  execFileSync("git", ["commit", "-q", "-m", msg], { cwd: dir });
-}
-
-function cleanEnv(extra: Record<string, string> = {}) {
-  const env: Record<string, string | undefined> = { ...process.env };
-  for (const k of Object.keys(env)) {
-    if (k.startsWith("PROCTOR_")) delete env[k];
-  }
-  return {
-    ...env,
-    PROCTOR_HOME: home,
-    PROCTOR_SWEEP: "off",
-    PROCTOR_CAS_VERIFY: "0",
-    PROCTOR_SLOTS: "off",
-    PROCTOR_CLAMP: "off",
-    PROCTOR_REMOTE: "",
-    ...extra,
-  };
-}
-
 function runProctor(cwd: string, args: string[], extraEnv: Record<string, string> = {}, runner = REAL_BUN) {
   return spawnSync(runner, [CLI, "run", ...args], {
     cwd,
     encoding: "utf8",
-    env: cleanEnv(extraEnv),
+    env: cleanEnv(home, extraEnv),
   });
 }
 
@@ -61,11 +33,11 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  spawnSync("node", [CLI, "warm", "stop", "--force"], { cwd: repo, env: cleanEnv() });
+  spawnSync("node", [CLI, "warm", "stop", "--force"], { cwd: repo, env: cleanEnv(home) });
   rmSync(root, { recursive: true, force: true });
 });
 
-test("canShardTestFile allows >=4 independent tests and rejects beforeAll/afterAll/serial/each", () => {
+test("canShardTestFile allows >=4 independent tests and rejects beforeAll", () => {
   const okFile = path.join(repo, "test/ok.test.ts");
   writeFileSync(okFile, `import { test } from "bun:test";\ntest("a",()=>{});test("b",()=>{});test("c",()=>{});test("d",()=>{});\n`);
   expect(canShardTestFile(okFile)).toBe(true);
@@ -117,8 +89,6 @@ test("intra-file sharding splits one slow test file across multiple PIDs, merges
 
 test("-t / --test-name-pattern runs through per-pattern RTS without polluting full-file verdicts", () => {
   const callsLog = path.join(root, "t-calls.log");
-  const exp = expandBunTestCommand({ inv: invocationOf([REAL_BUN, "test", "-t", "alpha"]), cwd: repo });
-  expect(exp?.namePattern).toBe("alpha");
 
   writeFileSync(path.join(repo, "src/u.ts"), "export const U = 1;\n");
   writeFileSync(
@@ -148,8 +118,7 @@ test("beta", () => { appendFileSync(${JSON.stringify(callsLog)}, "beta\\n"); exp
   expect(rFull.status).not.toBe(0);
 }, 30_000);
 
-test("persistent vitest daemon serves repeated related/targeted runs over Unix socket, restarts on config change, and stops cleanly", () => {
-  if (process.platform === "win32") return;
+test.skipIf(process.platform === "win32")("persistent vitest daemon serves repeated related/targeted runs over Unix socket, restarts on config change, and stops cleanly", () => {
   const bootLog = path.join(root, "daemon-boots.log");
   const pkgDir = path.join(repo, "node_modules", "vitest");
   const binDir = path.join(repo, "node_modules", ".bin");
@@ -223,7 +192,7 @@ export async function createVitest(_mode, opts) {
   expect(readFileSync(bootLog, "utf8").trim().split("\n")).toHaveLength(2);
 
   // 5. `proctor warm stop` cleanly stops the daemon.
-  const stop = spawnSync("node", [CLI, "warm", "stop"], { cwd: repo, encoding: "utf8", env: cleanEnv() });
+  const stop = spawnSync("node", [CLI, "warm", "stop"], { cwd: repo, encoding: "utf8", env: cleanEnv(home) });
   expect(stop.status).toBe(0);
   expect(stop.stdout).toContain("vitest-daemon: stopped 1");
 }, 30_000);

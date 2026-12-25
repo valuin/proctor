@@ -4,37 +4,33 @@
 //    worktree's last failed E2E run, runs those specs first (ahead of the rest of
 //    the suite so soundness is never lost), and caps failures on inner-loop runs.
 //    Merge-gate runs (`--tier gate`) always run the full suite uncapped.
-// 2. Bundle-graph / V8-coverage E2E-RTS: uses traced per-spec source/chunk
-//    manifests (`<home>/e2e-rts/<repo>.json` or `.proctor/e2e-rts.json`) to run
+// 2. E2E-RTS: uses a per-spec source file manifest the repo supplies
+//    (`<home>/e2e-rts/<repo>.json` or `.proctor/e2e-rts.json`) to run
 //    only affected E2E specs on inner-loop runs, falling back to the full suite
 //    whenever any unmapped, shared-core, or config file changed.
-// 3. Hybrid Local + Remote LPT Sharding: splits Playwright across local workers
+// 3. Hybrid Local + Remote Sharding: splits Playwright across local workers
 //    and `PROCTOR_REMOTE` concurrently (`--shard=1/N` locally, remaining shards
 //    remotely) with automatic local fallback when the remote exits `NOT_STARTED`.
-import { execFileSync, type ChildProcess } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 import * as v from "valibot";
 
-import { forwardedAfter, globToRegExp, readPackage, tokenizeSimpleCommand, toPosix, workspacePackages } from "./command.ts";
+import { forwardedAfter, globToRegExp, plain, readPackage, tokenizeSimpleCommand, toPosix, workspacePackages } from "./command.ts";
 import { configOf } from "./config.ts";
-import { LOCKFILES, SKIP_DIRS } from "./hash.ts";
+import { LOCKFILES, porcelainEntries, SKIP_DIRS } from "./hash.ts";
 import { spawnJob } from "./job.ts";
 import { type RemoteResult, NOT_STARTED, remoteArgvOf, runRemote } from "./remote.ts";
 import { type Invocation, invocationOf, toolName } from "./invocation.ts";
 import { type GitPlace, lastFailOf } from "./runs.ts";
-import { readJson, writeAtomic } from "./store.ts";
+import { readJson } from "./store.ts";
 import type { Keeper } from "./tree.js";
 
-/** One spec's traced runtime dependencies and typical duration. */
+/** One spec's traced runtime dependencies. */
 export const E2eSpecTrace = v.object({
   files: v.array(v.string()),
-  chunks: v.optional(v.array(v.string()), []),
-  durationMs: v.optional(v.number()),
-  at: v.optional(v.string()),
 });
-export type E2eSpecTrace = v.InferOutput<typeof E2eSpecTrace>;
 
 /** Per-repo manifest mapping each Playwright spec path (relative to package cwd) to its traced dependencies. */
 export const E2eTraceManifest = v.object({
@@ -48,11 +44,9 @@ export const E2eTraceManifest = v.object({
 export type E2eTraceManifest = v.InferOutput<typeof E2eTraceManifest>;
 
 /** Parsed Playwright invocation, whether invoked directly or via `bun run e2e`. */
-export interface ExpandedPlaywright {
+interface ExpandedPlaywright {
   /** Directory where Playwright runs (the package dir for `--filter` scripts). */
   cwd: string;
-  /** Original command prefix before forwarded Playwright flags/positionals. */
-  prefix: string[];
   /** Playwright flags and positional spec arguments. */
   args: string[];
   /** Explicit spec file paths passed by the caller (non-flag positionals). */
@@ -65,7 +59,7 @@ export interface ExpandedPlaywright {
 }
 
 const DEFAULT_IGNORE_GLOBS = ["**/*.md", "docs/**", "decks/**", ".github/ISSUE_TEMPLATE/**", "LICENSE"];
-const DEFAULT_CORE_GLOBS = ["package.json", "**/package.json", ...LOCKFILES, "**/playwright.config.*", "**/vite.config.*", "**/tsconfig*.json"];
+const DEFAULT_CORE_GLOBS = ["**/package.json", ...LOCKFILES, "**/playwright.config.*", "**/vite.config.*", "**/tsconfig*.json"];
 const PW_VALUE_FLAGS = new Set([
   "-c", "--config", "-g", "--grep", "--grep-invert", "-j", "--workers", "--project", "--reporter",
   "--retries", "--timeout", "--global-timeout", "--max-failures", "--shard", "--output",
@@ -86,7 +80,7 @@ export function expandPlaywrightCommand({ inv, cwd }: { inv: Invocation; cwd: st
   if (!script) {
     // `playwright test` run directly or through `bunx`, `npx` or `bun x`.
     if (!launches) return undefined;
-    return parsePlaywrightArgs({ cwd, prefix: argv.slice(0, launches.at + 2), args: argv.slice(launches.at + 2) });
+    return parsePlaywrightArgs({ cwd, args: argv.slice(launches.at + 2) });
   }
   const { name, at } = script;
   let targetCwd = cwd;
@@ -111,7 +105,6 @@ export function expandPlaywrightCommand({ inv, cwd }: { inv: Invocation; cwd: st
       if (nested) {
         return parsePlaywrightArgs({
           cwd: nested.cwd,
-          prefix: argv.slice(0, at + 1),
           args: [...nested.args, ...forwardedAfter(argv, at + 1)],
         });
       }
@@ -126,12 +119,11 @@ export function expandPlaywrightCommand({ inv, cwd }: { inv: Invocation; cwd: st
   if (pwAt < 0 || tokens[pwAt + 1] !== "test") return undefined;
   return parsePlaywrightArgs({
     cwd: targetCwd,
-    prefix: argv.slice(0, at + 1),
     args: [...tokens.slice(pwAt + 2), ...forwardedAfter(argv, at + 1)],
   });
 }
 
-function parsePlaywrightArgs({ cwd, prefix, args }: { cwd: string; prefix: string[]; args: string[] }): ExpandedPlaywright {
+function parsePlaywrightArgs({ cwd, args }: { cwd: string; args: string[] }): ExpandedPlaywright {
   const explicitSpecs: string[] = [];
   let hasMaxFailures = false;
   let hasShard = false;
@@ -161,7 +153,6 @@ function parsePlaywrightArgs({ cwd, prefix, args }: { cwd: string; prefix: strin
 
   return {
     cwd,
-    prefix,
     args,
     explicitSpecs,
     hasMaxFailures,
@@ -201,7 +192,7 @@ export function discoverPlaywrightSpecs(cwd: string): string[] {
 
 /** Extracts failing Playwright spec file paths from a saved failure log (handles both cwd-relative and testDir-relative paths). */
 export function failedSpecsFromLog(logText: string, cwd: string, knownSpecs?: string[]): string[] {
-  const clean = logText.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+  const clean = plain(logText);
   const failed = new Set<string>();
   let discovered: string[] | undefined = knownSpecs;
   const resolveCandidate = (candidate: string): string | undefined => {
@@ -243,10 +234,10 @@ export function applyE2eFailFast({
   logFile: string;
   worktree: string;
   env?: NodeJS.ProcessEnv;
-}): { extraArgs: string[]; orderedSpecs: string[]; remainingSpecs: string[]; injectedMaxFailures?: number; prioritized: string[] } {
+}): { extraArgs: string[]; remainingSpecs: string[]; injectedMaxFailures?: number; prioritized: string[] } {
   const config = configOf(env);
   if (expanded.isInteractiveOrList || expanded.hasShard || expanded.hasLastFailed) {
-    return { extraArgs: [], orderedSpecs: [], remainingSpecs: [], prioritized: [] };
+    return { extraArgs: [], remainingSpecs: [], prioritized: [] };
   }
 
   const extraArgs: string[] = [];
@@ -258,7 +249,6 @@ export function applyE2eFailFast({
   }
 
   const prioritized: string[] = [];
-  let orderedSpecs: string[] = [];
   let remainingSpecs: string[] = [];
   if (config.PROCTOR_E2E_FAIL_FIRST && expanded.explicitSpecs.length === 0 && !expanded.hasGrep) {
     const last = lastFailOf(logFile, { worktree });
@@ -272,13 +262,12 @@ export function applyE2eFailFast({
         if (all.length > 1 && rest.length > 0) {
           prioritized.push(...failed);
           remainingSpecs = rest;
-          orderedSpecs = [...failed, ...rest];
         }
       }
     }
   }
 
-  return { extraArgs, orderedSpecs, remainingSpecs, injectedMaxFailures, prioritized };
+  return { extraArgs, remainingSpecs, injectedMaxFailures, prioritized };
 }
 
 function e2eManifestPath(home: string, repo: string): string {
@@ -293,39 +282,19 @@ export function loadE2eManifest(home: string, worktree: string, repo: string): E
   );
 }
 
-/** Persists an E2E-RTS trace manifest atomically. */
-export function saveE2eManifest(home: string, repo: string, manifest: E2eTraceManifest): void {
-  writeAtomic(e2eManifestPath(home, repo), `${JSON.stringify(manifest, null, 2)}\n`);
-}
-
-/** Files modified in `worktree` relative to `baseRef` (default `HEAD` + untracked). */
-export function changedFilesInWorktree(worktree: string, baseRef = "HEAD"): string[] {
-  const out = new Set<string>();
-  const runGit = (args: string[]) => {
-    try {
-      return execFileSync("git", args, { cwd: worktree, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
-        .split("\0")
-        .filter(Boolean);
-    } catch {
-      return [];
-    }
-  };
-  if (baseRef === "HEAD") {
-    const tokens = runGit(["status", "--porcelain=v1", "-z", "-uall"]);
-    for (let i = 0; i < tokens.length; i++) {
-      const entry = tokens[i]!;
-      if (entry.length < 4) continue;
-      out.add(toPosix(entry.slice(3)));
-      if ((entry.slice(0, 2).includes("R") || entry.slice(0, 2).includes("C")) && tokens[i + 1]) out.add(toPosix(tokens[++i]!));
-    }
-    return [...out].sort();
+/** Files modified in `worktree` relative to `HEAD`, plus untracked ones. */
+export function changedFilesInWorktree(worktree: string): string[] {
+  let status: string;
+  try {
+    status = execFileSync("git", ["status", "--porcelain=v1", "-z", "-uall"], { cwd: worktree, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  } catch {
+    return [];
   }
-  for (const f of runGit(["diff", "--name-only", "-z", baseRef])) out.add(toPosix(f));
-  for (const f of runGit(["ls-files", "-z", "--others", "--exclude-standard"])) out.add(toPosix(f));
-  return [...out].sort();
+  const paths = porcelainEntries(status).flatMap(({ path: file, from }) => (from ? [file, from] : [file]));
+  return [...new Set(paths.map(toPosix))].sort();
 }
 
-export type E2eRtsDecision =
+type E2eRtsDecision =
   | { kind: "skip"; reason: string; changed: string[] }
   | { kind: "subset"; specs: string[]; totalSpecs: number; skipped: number; changed: string[] }
   | { kind: "full"; reason: string; changed: string[] };
@@ -338,24 +307,20 @@ export type E2eRtsDecision =
 export function selectE2eSpecs({
   changed,
   manifest,
-  explicitGate,
 }: {
   changed: string[];
-  manifest: E2eTraceManifest | undefined;
-  explicitGate: boolean;
+  manifest: E2eTraceManifest;
 }): E2eRtsDecision {
-  if (explicitGate) return { kind: "full", reason: "merge-gate tier", changed };
   if (changed.length === 0) return { kind: "full", reason: "no diff baseline", changed };
 
-  const ignoreRes = (manifest?.ignoreGlobs ?? DEFAULT_IGNORE_GLOBS).map(globToRegExp);
-  const coreRes = (manifest?.coreGlobs ?? DEFAULT_CORE_GLOBS).map(globToRegExp);
+  const ignoreRes = (manifest.ignoreGlobs ?? DEFAULT_IGNORE_GLOBS).map(globToRegExp);
+  const coreRes = (manifest.coreGlobs ?? DEFAULT_CORE_GLOBS).map(globToRegExp);
 
   const runtimeChanged = changed.filter((file) => !ignoreRes.some((re) => re.test(file)));
   if (runtimeChanged.length === 0) {
     return { kind: "skip", reason: "only docs/non-runtime files changed", changed };
   }
 
-  if (!manifest) return { kind: "full", reason: "no e2e-rts trace manifest", changed: runtimeChanged };
   const allSpecs = Object.keys(manifest.specs).sort();
   if (allSpecs.length === 0) return { kind: "full", reason: "empty e2e-rts manifest", changed: runtimeChanged };
 
@@ -365,7 +330,6 @@ export function selectE2eSpecs({
     }
   }
 
-  // Match each runtime changed file against traced spec file patterns.
   const selected = new Set<string>();
   const compiled = allSpecs.map((spec) => ({
     spec,
@@ -403,32 +367,29 @@ export function selectE2eSpecs({
  * minimizing tail latency when per-spec durations are known from trace history.
  */
 export function packLptShards(
-  specs: Array<{ spec: string; durationMs?: number }>,
+  specs: Array<{ spec: string; durationMs: number }>,
   shardCount: number,
 ): string[][] {
   const k = Math.max(1, Math.min(shardCount, specs.length));
-  const sorted = [...specs].sort((a, b) => (b.durationMs ?? 10_000) - (a.durationMs ?? 10_000));
+  const sorted = [...specs].sort((a, b) => b.durationMs - a.durationMs);
   const bins: string[][] = Array.from({ length: k }, () => []);
   const loads = Array.from({ length: k }, () => 0);
   for (const item of sorted) {
     let minIdx = 0;
     for (let i = 1; i < k; i++) if (loads[i]! < loads[minIdx]!) minIdx = i;
     bins[minIdx]!.push(item.spec);
-    loads[minIdx]! += item.durationMs ?? 10_000;
+    loads[minIdx]! += item.durationMs;
   }
   return bins;
 }
 
-export interface HybridShardPlan {
+interface HybridShardPlan {
   totalShards: number;
   localShards: number[];
   remoteShards: number[];
 }
 
-/**
- * Splits a Playwright suite across local and remote shards proportional to core budgets.
- * Always keeps at least 1 local shard and 1 remote shard so both machines finish together.
- */
+/** Splits a Playwright suite into local and remote shards. */
 export function planHybridShards({
   localCores,
   remoteCores,
@@ -440,25 +401,19 @@ export function planHybridShards({
   const remoteWeight = Math.max(1, Math.round(remoteCores));
   // Keep 1 local shard so the local machine never pays sequential double Playwright/webServer startup,
   // and scale remote shards to 2 only when the remote host has at least 2x local cores.
-  const localCount = 1;
-  const remoteCount = remoteWeight / localWeight >= 2 ? 2 : 1;
-  const totalShards = localCount + remoteCount;
-  const localShards = Array.from({ length: localCount }, (_, i) => i + 1);
-  const remoteShards = Array.from({ length: remoteCount }, (_, i) => localCount + i + 1);
-  return { totalShards, localShards, remoteShards };
+  const remoteShards = remoteWeight / localWeight >= 2 ? [2, 3] : [2];
+  return { totalShards: 1 + remoteShards.length, localShards: [1], remoteShards };
 }
 
 /** Whether hybrid local+remote Playwright sharding is enabled for this run. */
 export function hybridEnabled({
   asked,
   repo,
-  env = process.env,
 }: {
   asked: boolean;
   repo: string;
-  env?: NodeJS.ProcessEnv;
 }): boolean {
-  const config = configOf(env);
+  const config = configOf();
   if (!config.PROCTOR_REMOTE) return false;
   if (config.PROCTOR_REMOTE_REPOS && !config.PROCTOR_REMOTE_REPOS.includes(repo)) return false;
   if (asked) return true;
@@ -491,7 +446,7 @@ async function spawnLocalShard(
   cwd: string,
   label: string,
   slot: { adopt(keeper: Keeper): void },
-): Promise<{ exit: number; signal: NodeJS.Signals | null; ms: number }> {
+): Promise<{ exit: number; ms: number }> {
   const started = Date.now();
   const prefixed = {
     attach({ stdout, stderr }: { stdout: NodeJS.ReadableStream | null; stderr: NodeJS.ReadableStream | null }) {
@@ -499,8 +454,8 @@ async function spawnLocalShard(
       prefixStream(stderr, process.stderr, label);
     },
   };
-  const { code, signal } = await spawnJob(argv, { cwd, env: { ...process.env, PROCTOR_JOB: "1" }, tee: prefixed, slot });
-  return { exit: code ?? 1, signal, ms: Date.now() - started };
+  const { code } = await spawnJob(argv, { cwd, env: { ...process.env, PROCTOR_JOB: "1" }, tee: prefixed, slot });
+  return { exit: code ?? 1, ms: Date.now() - started };
 }
 
 /**
@@ -539,7 +494,6 @@ export async function runHybridPlaywright({
 
   const shardResults: Array<{ shard: string; where: "local" | "remote" | "fallback-local"; exit: number; ms: number }> = [];
   const attempts: (RemoteResult & { shard: number })[] = [];
-  let fallbacks = 0;
 
   // Run local shards sequentially on the laptop (preserving local slot budget) while remote shards run concurrently.
   const localTask = (async () => {
@@ -571,7 +525,6 @@ export async function runHybridPlaywright({
         const res = await done;
         attempts.push({ shard: idx, ...res });
         if (res.exit === NOT_STARTED && !res.signal) {
-          fallbacks++;
           fallbackQueue.push(idx);
           return;
         }
@@ -590,7 +543,7 @@ export async function runHybridPlaywright({
   }
 
   const exit = shardResults.find((r) => r.exit !== 0)?.exit ?? 0;
-  return { exit, ms: Date.now() - started, localMs, remoteMs: remote.ms, fallbacks, attempts, shards: shardResults };
+  return { exit, ms: Date.now() - started, localMs, remoteMs: remote.ms, fallbacks: remote.fallbackQueue.length, attempts, shards: shardResults };
 }
 
 /**
@@ -602,6 +555,3 @@ export function appendPlaywrightArgs({ argv, tool, sub }: Invocation, extra: str
   const needsDashDash = tool === "npm" && (sub === "run" || sub === "exec" || sub === "x") && !argv.includes("--");
   return needsDashDash ? [...argv, "--", ...extra] : [...argv, ...extra];
 }
-
-/** Keeps a child reference typed cleanly for callers inspecting processes. */
-export type { ChildProcess };

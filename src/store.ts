@@ -9,7 +9,7 @@ import * as v from "valibot";
 
 import { acquireWithin, whileBusy } from "./lease.js";
 
-export type Schema = v.GenericSchema;
+type Schema = v.GenericSchema;
 
 /** Writes `file` whole: a reader sees the old contents or the new, never part of either. */
 export function writeAtomic(file: string, data: string | Uint8Array, { mode }: { mode?: number } = {}): void {

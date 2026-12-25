@@ -1,5 +1,8 @@
 // Every PROCTOR_* setting proctor reads, its default and the values it takes, in one
-// schema. Readers call `configOf(env)` and get typed values; none of them parses env.
+// schema. The CLI reads them through `configOf(env)`; the preload and plain JS read `process.env`.
+import { homedir } from "node:os";
+import path from "node:path";
+
 import * as v from "valibot";
 
 /** Which scheduling pool a job runs in. */
@@ -24,7 +27,6 @@ const ClampMode = v.picklist(["on", "off", "hourly"], "on, off or hourly");
 const SWITCH = ["on", "off", "1", "0"] as const;
 const toSwitch = (s: (typeof SWITCH)[number]): boolean => s === "on" || s === "1";
 
-/** on or 1, off or 0. */
 const Switch = v.pipe(v.picklist(SWITCH, "on, off, 1 or 0"), v.transform(toSwitch));
 
 /** on, off or auto; auto leaves the choice to proctor. */
@@ -62,8 +64,6 @@ const Env = v.object({
   /** Optional per-gate JSONL timing record. Never includes the command or environment. */
   PROCTOR_RECEIPT: v.optional(v.string()),
   PROCTOR_CAS_DIR: v.optional(v.string()),
-  PROCTOR_TRACE_DIR: v.optional(v.string()),
-  PROCTOR_WORKTREE: v.optional(v.string()),
 
   // How a job is classified.
   PROCTOR_LANE: v.optional(Lane),
@@ -102,7 +102,7 @@ const Env = v.object({
   PROCTOR_COMPOUND: v.optional(Switch, "on"),
   /** Playwright inner-loop fail-fast cap (0/off disables); never applied to `--tier gate`. */
   PROCTOR_E2E_MAX_FAILURES: v.optional(Limit, "2"),
-  /** Order previously failing Playwright specs first on inner-loop runs. */
+  /** Order previously failing Playwright specs first, `--tier gate` runs included. */
   PROCTOR_E2E_FAIL_FIRST: v.optional(Switch, "on"),
   /** Skip/narrow Playwright specs via traced bundle/source manifests on inner-loop runs. */
   PROCTOR_E2E_RTS: v.optional(Switch, "on"),
@@ -124,7 +124,7 @@ const Env = v.object({
   PROCTOR_REMOTE_E2E: v.optional(CommaList),
   /** Split Playwright e2e shards across local + PROCTOR_REMOTE concurrently for these repos (or `all`). */
   PROCTOR_REMOTE_HYBRID: v.optional(CommaList),
-  /** Hosts one e2e run may be split over when its repo declares how (`proctor.split`); 0 or 1 keeps it whole. */
+  /** Hosts a run may be split over when its repo declares how (`proctor.split`); 0 is off. 1 keeps a bun test script whole, not an e2e run. */
   PROCTOR_REMOTE_SPLIT: v.optional(Limit, "0"),
   PROCTOR_REMOTE_IDLE: v.optional(v.string()),
   PROCTOR_REMOTE_CORES: v.optional(WholeNumber),
@@ -196,4 +196,14 @@ export function configOf(env: NodeJS.ProcessEnv = process.env): Config {
       })
       .join("\n"),
   );
+}
+
+/** Where the run log and the registry of running jobs live: `PROCTOR_HOME`, else a fixed per-user cache folder. */
+export function proctorHome(env: NodeJS.ProcessEnv = process.env): string {
+  const set = configOf(env).PROCTOR_HOME;
+  if (set) return set;
+  // A fixed per-user path, never os.tmpdir(): agent sessions can set their own
+  // TMPDIR, which would split them into separate logs and registries.
+  if (process.platform === "darwin") return path.join(homedir(), "Library", "Caches", "proctor");
+  return path.join(env.XDG_CACHE_HOME || path.join(homedir(), ".cache"), "proctor");
 }

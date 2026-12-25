@@ -2,10 +2,6 @@
   "layout": "flow",
   "title": "Checks from every agent\nshare one scheduler",
   "highlight": "one scheduler",
-  "labels": {
-    "before": "Without proctor",
-    "after": "With proctor"
-  },
   "body": "flow.html",
-  "footer": "The stages follow proctor run in src/cli.ts. The numbers come from the charts below."
+  "footer": "The stages follow proctor run in src/cli.ts. 22 s and the memory peaks come from the Excalidraw chart above and 0.94 s from the remote-git chart below; 0.09 s is a replay of a 5 s bun test."
 }

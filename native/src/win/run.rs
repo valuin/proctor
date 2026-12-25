@@ -26,7 +26,7 @@ enum Phase {
 pub fn run(opts: RunOptions) -> i32 {
     console::ignore_ctrl_events();
     let started_at = Instant::now();
-    let job = match Job::new(opts.background) {
+    let job = match Job::new() {
         Ok(job) => job,
         Err(e) => return failed(&format!("job object: {e}")),
     };

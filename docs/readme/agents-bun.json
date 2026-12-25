@@ -13,8 +13,6 @@
       "before": 59,
       "after": 14,
       "unit": "s",
-      "before_text": "59 s",
-      "after_text": "14 s",
       "verb": "faster"
     },
     {
@@ -23,8 +21,6 @@
       "before": 220,
       "after": 50,
       "unit": "s",
-      "before_text": "220 s",
-      "after_text": "50 s",
       "verb": "less"
     },
     {
@@ -33,11 +29,8 @@
       "before": 5.4,
       "after": 2.6,
       "unit": "GB",
-      "before_text": "5.4 GB",
-      "after_text": "2.6 GB",
       "verb": "less"
     }
   ],
-  "no_cost_reason": "Time, CPU and memory all went down.",
   "footer": "bun 1.4.4 on 379 files, same six edits. Medians of 3 rounds, alternating with and without proctor (57 to 132 s without, 13 to 26 s with), cache warmed on an unedited HEAD. Plain bun test runs files one at a time, so part of the gain is just parallelism. 9 files already fail at HEAD and rerun both ways. Dec 2026."
 }

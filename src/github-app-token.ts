@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// A PROCTOR_REMOTE_TOKEN command: prints a read-only GitHub token for one repo, so a remote can
-// fetch it without a long-lived credential stored there.
+// A PROCTOR_REMOTE_TOKEN command: prints a read-only GitHub token for the app installation that
+// holds the repo (so it reads every repo there), for a remote to fetch with and store no credential.
 //
 //   github-app-token <repo url>
 //
@@ -40,7 +40,7 @@ export function repoOf(url: string, host = "github.com"): { owner: string; repo:
  * A JSON Web Token that signs in as the app for 9 minutes. `now` is in seconds; it is backdated a
  * minute, since GitHub refuses one issued in its future.
  */
-export function appJwt(appId: string, key: string, now: number): string {
+function appJwt(appId: string, key: string, now: number): string {
   const part = (o: object) => Buffer.from(JSON.stringify(o)).toString("base64url");
   const body = `${part({ alg: "RS256", typ: "JWT" })}.${part({ iat: now - 60, exp: now + 540, iss: appId })}`;
   return `${body}.${createSign("RSA-SHA256").update(body).sign(key, "base64url")}`;

@@ -24,7 +24,6 @@ import path from "node:path";
 
 import * as v from "valibot";
 
-import { configOf } from "./config.ts";
 import * as leases from "./lease.js";
 import { readJson, writeAtomic } from "./store.ts";
 import { type Keeper, spawnTree } from "./tree.js";
@@ -47,11 +46,11 @@ const WarmLease = v.object({
   idleMs: v.number(),
   lastUsed: v.pipe(v.number(), v.finite()),
 });
-export type WarmLease = v.InferOutput<typeof WarmLease>;
+type WarmLease = v.InferOutput<typeof WarmLease>;
 
-export type WarmStatus = WarmLease & { dir: string; users: number[]; idleForMs: number };
+type WarmStatus = WarmLease & { dir: string; users: number[]; idleForMs: number };
 
-export type StopResult = { name: string; repo: string; outcome: "stopped" | "failed" | "in-use"; detail?: string };
+type StopResult = { name: string; repo: string; outcome: "stopped" | "failed" | "in-use"; detail?: string };
 
 type StopOutcome = Pick<StopResult, "outcome" | "detail">;
 
@@ -75,7 +74,7 @@ export function useWarm({
   env?: NodeJS.ProcessEnv;
 }): { env: Record<string, string>; release: () => void } {
   const services = Object.entries(config ?? {}).flatMap(([name, s]) => (v.is(WarmService, s) ? [[name, s] as const] : []));
-  if (services.length === 0 || !configOf(env).PROCTOR_WARM) return { env: {}, release: () => {} };
+  if (services.length === 0) return { env: {}, release: () => {} };
 
   const serviceEnv: Record<string, string> = {};
   const dirs: string[] = [];
@@ -117,12 +116,12 @@ export function useWarm({
   return { env: serviceEnv, release };
 }
 
-export function listWarm(home: string, now = Date.now()): WarmStatus[] {
+export function listWarm(home: string): WarmStatus[] {
   return leaseDirs(home).flatMap((dir) => {
     const lease = readLease(dir);
     if (!lease) return [];
     const users = liveUsers(dir);
-    return [{ ...lease, dir, users, idleForMs: users.length > 0 ? 0 : Math.max(0, now - lease.lastUsed) }];
+    return [{ ...lease, dir, users, idleForMs: users.length > 0 ? 0 : Math.max(0, Date.now() - lease.lastUsed) }];
   });
 }
 
@@ -144,7 +143,7 @@ export async function stopWarm(home: string, { name, force = false }: { name?: s
  * The reaper's loop: stops each idle service and returns once no lease is left.
  * Only one reaper runs per home, so stops never race each other.
  */
-export async function reapWarm(home: string, { log = () => {} }: { log?: (line: string) => void } = {}): Promise<void> {
+export async function reapWarm(home: string): Promise<void> {
   const reaperFile = reaperLease(home);
   // A run that saw this reaper alive just before it let go starts none of its own, so
   // after letting go, look again and carry on if a lease arrived in the meantime.
@@ -152,14 +151,14 @@ export async function reapWarm(home: string, { log = () => {} }: { log?: (line: 
     const reaper = leases.acquire(reaperFile);
     if (!reaper.held) return;
     try {
-      await reapUntilEmpty(home, log);
+      await reapUntilEmpty(home);
     } finally {
       reaper.release();
     }
   }
 }
 
-async function reapUntilEmpty(home: string, log: (line: string) => void): Promise<void> {
+async function reapUntilEmpty(home: string): Promise<void> {
   for (;;) {
     let nextMs = 30_000;
     let kept = 0;
@@ -171,7 +170,6 @@ async function reapUntilEmpty(home: string, log: (line: string) => void): Promis
         kept++;
         continue;
       }
-      log(`${lease.repo}/${lease.name}: ${stopped.outcome}${stopped.detail ? ` (${stopped.detail})` : ""}`);
     }
     if (kept === 0) return;
     await new Promise((resolve) => setTimeout(resolve, Math.max(200, nextMs)));
@@ -247,7 +245,7 @@ function leaseDirs(home: string): string[] {
 }
 
 function liveUsers(dir: string): number[] {
-  return leases.liveLeases(path.join(dir, "users")).map(({ lease }) => lease.pid);
+  return leases.liveLeases(path.join(dir, "users")).map((lease) => lease.pid);
 }
 
 const reaperLease = (home: string) => path.join(home, "warm", "reaper.lease");

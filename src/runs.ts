@@ -1,15 +1,7 @@
 // What a `proctor run` decides before starting a job, and where it records it.
-//
-// - 2-lane scheduling: fast checks (`check`, `lint`, `typecheck`, `oxlint`,
-//   `tsrs`, `tsgo`) get their own slot pool so they never queue behind heavy
-//   `test` / `e2e` suites.
-// - No `taskpolicy -c utility` slowdown by default (opt-in via `PROCTOR_CLAMP=on`).
-// - Real XNU memory pressure (`pressureTier`) drives dynamic slot scaling.
-//
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
-import { homedir } from "node:os";
 import path from "node:path";
 
 import * as v from "valibot";
@@ -63,10 +55,10 @@ export interface GitPlace {
   commonDir?: string;
 }
 
-export type RepoConfig = NonNullable<PackageJson["proctor"]>;
+type RepoConfig = NonNullable<PackageJson["proctor"]>;
 
 /** What the lane decision knows beyond the command: the repository's declarations and how long the command usually runs. */
-export interface LaneHints {
+interface LaneHints {
   lanes?: RepoConfig["lanes"];
   /** The middle run time of the command's recent runs in this repository, in ms (or a lazy getter). */
   typicalMs?: number | (() => number | undefined) | undefined;
@@ -112,16 +104,6 @@ export interface SlotPolicy {
   max: number;
 }
 
-/** Where the run log and the registry of running jobs live: `PROCTOR_HOME`, else a fixed per-user cache folder. */
-export function proctorHome(env: NodeJS.ProcessEnv = process.env): string {
-  const set = configOf(env).PROCTOR_HOME;
-  if (set) return set;
-  // A fixed per-user path, never os.tmpdir(): agent sessions can set their own
-  // TMPDIR, which would split them into separate logs and registries.
-  if (process.platform === "darwin") return path.join(homedir(), "Library", "Caches", "proctor");
-  return path.join(env.XDG_CACHE_HOME || path.join(homedir(), ".cache"), "proctor");
-}
-
 /** The git checkout `cwd` is in, or undefined outside git. Resolves `.git` directly in ~0.05 ms without spawning `git`. */
 export function gitPlace(cwd: string): GitPlace | undefined {
   if (!process.env.GIT_DIR && !process.env.GIT_WORK_TREE) {
@@ -158,8 +140,7 @@ export function roleOf(place: GitPlace | undefined, env: NodeJS.ProcessEnv = pro
 const HEAVY_AFTER_MS = 60_000;
 
 /**
- * Classifies a verification command into `"fast"` (`check`, `lint`, `typecheck`,
- * `oxlint`, `tsrs`, `tsgo`) or `"heavy"` (`test`, `e2e`, `playwright`).
+ * Classifies a verification command as `"fast"` or `"heavy"` (names: invocation.ts).
  * `PROCTOR_LANE=fast|heavy` overrides it, then a lane the repository declares for
  * the script. A fast-named command whose recent runs took over a minute is heavy,
  * except a diff-scoped `*:affected` script.
@@ -207,7 +188,6 @@ const mediansFileOf = (logFile: string) => path.join(path.dirname(logFile), "cmd
  * scan 4 MiB of JSONL on every fast-lane run.
  */
 export function recordCmdDuration(logFile: string, { repo, cmd, ms }: { repo: string; cmd: string; ms: number }): void {
-  if (!repo || !cmd || !Number.isFinite(ms) || ms <= 0) return;
   const file = mediansFileOf(logFile);
   try {
     const cur = readJson(file, CmdMedians) ?? {};
@@ -224,10 +204,10 @@ export function recordCmdDuration(logFile: string, { repo, cmd, ms }: { repo: st
   }
 }
 
-/** The middle `ms` of the newest `limit` runs of `cmd` in `repo` that ran (not replayed), from the run log's tail; undefined under 3 runs. */
+/** The middle `ms` of the newest `MEDIAN_WINDOW` runs of `cmd` in `repo` that ran (not replayed), from the run log's tail; undefined under 3 runs. */
 export function typicalMsOf(
   logFile: string,
-  { repo, cmd, limit = 20, tailBytes = 4 * 1024 * 1024 }: { repo: string; cmd: string; limit?: number; tailBytes?: number },
+  { repo, cmd }: { repo: string; cmd: string },
 ): number | undefined {
   const mFile = mediansFileOf(logFile);
   const key = `${repo}\0${cmd}`;
@@ -238,13 +218,13 @@ export function typicalMsOf(
   };
   // Every run that adds a duration is recorded here as it is logged. A replayed pass is logged and adds none, so an
   // index older than the log is still whole: only a command it holds too few runs of needs the log.
-  const index = limit === MEDIAN_WINDOW && existsSync(logFile) ? (readJson(mFile, CmdMedians) ?? {}) : undefined;
+  const index = existsSync(logFile) ? (readJson(mFile, CmdMedians) ?? {}) : undefined;
   const known = index && Object.hasOwn(index, key) ? medianOf(index[key]!) : undefined;
   if (known !== undefined) return known;
   const ms: number[] = [];
   // The newest runs count; a replayed or joined pass ran nothing, so it says nothing about cost.
-  for (const row of newestRows(logFile, tailBytes, (line) => line.includes(cmd))) {
-    if (ms.length >= limit) break;
+  for (const row of newestRows(logFile, 4 * 1024 * 1024, (line) => line.includes(cmd))) {
+    if (ms.length >= MEDIAN_WINDOW) break;
     if (row.repo !== repo || row.cmd !== cmd || row.cas === "hit" || row.cas === "joined") continue;
     if (typeof row.ms === "number" && row.ms > 0) ms.push(row.ms);
   }
@@ -267,10 +247,10 @@ export function typicalMsOf(
  */
 export function lastFailOf(
   logFile: string,
-  { worktree, tailBytes = 8 * 1024 * 1024 }: { worktree: string; tailBytes?: number },
+  { worktree }: { worktree: string },
 ): { row: RunRow; passedSince: boolean } | undefined {
   const passedSince = new Set<string>();
-  for (const row of newestRows(logFile, tailBytes, (line) => line.includes(worktree))) {
+  for (const row of newestRows(logFile, 8 * 1024 * 1024, (line) => line.includes(worktree))) {
     if (row.worktree !== worktree) continue;
     const at = `${row.cwd}\0${row.cmd}`;
     if (row.exit === 0) passedSince.add(at);
@@ -330,8 +310,6 @@ export function goThreadsFor(role: Role, cores: number, env: NodeJS.ProcessEnv =
 
 /** The command to spawn: only an explicitly clamped background job on macOS runs under `taskpolicy -c utility`. */
 export function commandFor(argv: string[], role: Role, arm: Arm, platform: NodeJS.Platform = process.platform): string[] {
-  // Foreground jobs are never clamped. Background jobs only clamp when explicitly
-  // opted into `arm === "clamp"` on macOS.
   if (role === "bg" && arm === "clamp" && platform === "darwin") {
     return ["taskpolicy", "-c", "utility", ...argv];
   }
@@ -357,23 +335,18 @@ export function slotPolicyForLane(lane: Lane, env: NodeJS.ProcessEnv = process.e
 /** The cap right now, driven by real XNU `pressureTier` and load average. */
 export function slotCountFor(
   policy: SlotPolicy,
-  machine: { cores: number; load1: number; memFree?: number | undefined; pressureTier?: PressureTier },
+  machine: { cores: number; load1: number; pressureTier: PressureTier },
 ): number {
   if (policy.min === policy.max) return policy.min;
   const tier = machine.pressureTier;
-  if (tier) {
-    if (tier === "critical") return 1;
-    if (tier === "warn") return policy.min;
-    if (tier === "elevated") {
-      return machine.load1 < machine.cores * 0.65
-        ? Math.max(policy.min, Math.min(policy.max, Math.ceil((policy.min + policy.max) / 2)))
-        : policy.min;
-    }
-    return machine.load1 < machine.cores * 0.65 ? policy.max : policy.min;
+  if (tier === "critical") return 1;
+  if (tier === "warn") return policy.min;
+  if (tier === "elevated") {
+    return machine.load1 < machine.cores * 0.65
+      ? Math.max(policy.min, Math.min(policy.max, Math.ceil((policy.min + policy.max) / 2)))
+      : policy.min;
   }
-  // Legacy fallback when no XNU pressureTier is provided.
-  const room = machine.load1 < machine.cores / 2 && (machine.memFree ?? 100) >= 30;
-  return room ? policy.max : policy.min;
+  return machine.load1 < machine.cores * 0.65 ? policy.max : policy.min;
 }
 
 /** Injects `--parallel=<N>` into a `bun test` invocation unless already specified or `--help` is passed. */

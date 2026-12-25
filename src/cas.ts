@@ -1,7 +1,7 @@
 // proctor-cas: cross-worktree cache of passing verdicts, keyed on the whole working tree,
 // with sampled reruns of hits to measure replay soundness.
 import { createHash, type Hash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -17,12 +17,12 @@ export const VerdictKey = v.pipe(v.string(), v.regex(/^[0-9a-f]{32}$/), v.brand(
 export type VerdictKey = v.InferOutput<typeof VerdictKey>;
 export const verdictKeyOf = (hash: Hash): VerdictKey => v.parse(VerdictKey, hash.digest("hex").slice(0, 32));
 
-const MAX_VERDICT_STREAM_BYTES = 8 * 1024 * 1024;
+export const MAX_VERDICT_STREAM_BYTES = 8 * 1024 * 1024;
 const CAS_ELIGIBLE_BINS = new Set([
   "bun", "bunx", "npm", "npx", "pnpm", "yarn", "vitest", "oxlint", "oxfmt",
   "tsrs", "tsgo", "tsc", "eslint", "biome", "prettier", "knip",
 ]);
-const CAS_ELIGIBLE_SCRIPTS = new Set(["check", "lint", "typecheck", "format", "test", "test:affected", "oxlint", "tsrs", "tsgo", "tsc", "knip"]);
+const CAS_ELIGIBLE_SCRIPTS = new Set(["check", "lint", "typecheck", "format", "test", "oxlint", "tsrs", "tsgo", "tsc", "knip"]);
 
 export function verdictsDir(env: NodeJS.ProcessEnv = process.env): string {
   const { PROCTOR_CAS_DIR, PROCTOR_HOME } = configOf(env);
@@ -115,7 +115,7 @@ export function envForKey(env: NodeJS.ProcessEnv = process.env): string {
 function comparedCommits(inv: Invocation, worktree: string): string {
   const dirs = findGitDirs(worktree);
   if (!dirs) return "";
-  const named = inv.argv.flatMap((word) => word.split(/\.{2,3}|=/)).filter((word) => /^[\w][\w./-]*$/.test(word) && !word.includes(".."));
+  const named = inv.argv.flatMap((word) => word.split(/\.{2,3}|=/)).filter((word) => /^[\w][\w./-]*$/.test(word));
   const refs = ["refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/heads/main", ...named.flatMap((word) => [`refs/remotes/${word}`, `refs/heads/${word}`])];
   return refs.map((ref) => readRef(ref, dirs) ?? "").join(",");
 }
@@ -123,9 +123,9 @@ function comparedCommits(inv: Invocation, worktree: string): string {
 export type WorktreeSnap = Awaited<ReturnType<typeof worktreeSnapshot>>;
 
 export function casKeyFromSnapshot({
-  inv, cwd, place, tier = "inner", env = process.env, runtime, snapshot,
+  inv, cwd, place, tier, env = process.env, runtime, snapshot,
 }: {
-  inv: Invocation; cwd: string; place: GitPlace; tier?: GateTier; env?: NodeJS.ProcessEnv; runtime: string; snapshot: WorktreeSnap;
+  inv: Invocation; cwd: string; place: GitPlace; tier: GateTier; env?: NodeJS.ProcessEnv; runtime: string; snapshot: WorktreeSnap;
 }): VerdictKey | undefined {
   if (!snapshot.treeHash) return undefined;
   const worktree = realpathSync(place.worktree);
@@ -139,9 +139,9 @@ export function casKeyFromSnapshot({
 }
 
 export async function computeCasKey({
-  inv, cwd, place, tier = "inner", env = process.env, remote, snapshot,
+  inv, cwd, place, tier, env = process.env, remote, snapshot,
 }: {
-  inv: Invocation; cwd: string; place: GitPlace | undefined; tier?: GateTier;
+  inv: Invocation; cwd: string; place: GitPlace | undefined; tier: GateTier;
   env?: NodeJS.ProcessEnv; remote?: string; snapshot?: WorktreeSnap;
 }): Promise<VerdictKey | undefined> {
   if (!place?.worktree) return undefined;
@@ -189,12 +189,12 @@ export function readVerdict(dir: string, key: VerdictKey): CasVerdict | undefine
 export function writeVerdict(
   dir: string,
   key: VerdictKey,
-  verdict: Pick<CasVerdict, "cmd" | "repo" | "tier" | "ms" | "stdout" | "stderr"> & { exit: number; at?: string },
+  verdict: Pick<CasVerdict, "cmd" | "repo" | "tier" | "ms" | "stdout" | "stderr"> & { exit: number },
 ): boolean {
   if (verdict.exit !== 0 || verdict.stdout.length > MAX_VERDICT_STREAM_BYTES || verdict.stderr.length > MAX_VERDICT_STREAM_BYTES) return false;
   const header: VerdictHeader = {
     v: 2, key, cmd: verdict.cmd, repo: verdict.repo, tier: verdict.tier, exit: 0,
-    ms: verdict.ms, at: verdict.at ?? new Date().toISOString(),
+    ms: verdict.ms, at: new Date().toISOString(),
     stdoutBytes: verdict.stdout.length, stderrBytes: verdict.stderr.length,
   };
   try {
@@ -208,7 +208,6 @@ export function writeVerdict(
 const namesIn = (dir: string): string[] => { try { return readdirSync(dir); } catch { return []; } };
 
 export function verdictStats(dir: string): { count: number; totalBytes: number; dir: string } {
-  if (!existsSync(dir)) return { count: 0, totalBytes: 0, dir };
   let count = 0, totalBytes = 0;
   for (const name of namesIn(dir)) {
     try {

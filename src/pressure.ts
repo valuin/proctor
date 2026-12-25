@@ -18,45 +18,27 @@ const PressureCache = v.object({
   level: v.number(),
   tier: v.picklist(["normal", "elevated", "warn", "critical"]),
   totalMemBytes: v.number(),
-  compressedBytes: v.number(),
   compressedRatio: v.number(),
-  availRatio: v.number(),
   swapoutsPerSec: v.number(),
   compressionsPerSec: v.number(),
   memFree: v.optional(v.number()),
-  pri: v.optional(v.number()),
 });
 const PRESSURE_TTL_MS = 1_500;
 let lastPressure: { home: string; at: number; value: MemoryPressure } | undefined;
 
-interface MemoryPressure {
-  level: number;
-  tier: PressureTier;
-  totalMemBytes: number;
-  compressedBytes: number;
-  compressedRatio: number;
-  availRatio: number;
-  swapoutsPerSec: number;
-  compressionsPerSec: number;
-  memFree: number | undefined;
-}
+type MemoryPressure = Omit<v.InferOutput<typeof PressureCache>, "at" | "swapouts" | "compressions">;
 
 export function parseVmStat(text: string) {
   const pageMatch = text.match(/page size of (\d+) bytes/i);
   const read = (label: string) => {
-    const m = text.match(new RegExp(`^${label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:\\s+(\\d+)\\.?`, "m"));
+    const m = text.match(new RegExp(`^${label}:\\s+(\\d+)\\.?`, "m"));
     return m ? Number(m[1]) : 0;
   };
   return {
     pageSize: pageMatch ? Number(pageMatch[1]) : 16384,
     pagesFree: read("Pages free"),
-    pagesInactive: read("Pages inactive"),
-    pagesPurgeable: read("Pages purgeable"),
-    pagesWired: read("Pages wired down"),
     pagesCompressed: read("Pages occupied by compressor"),
     compressions: read("Compressions"),
-    decompressions: read("Decompressions"),
-    swapins: read("Swapins"),
     swapouts: read("Swapouts"),
   };
 }
@@ -70,35 +52,27 @@ export function classifyPressure({ level = 1, compressedRatio = 0, swapoutsPerSe
   return "normal";
 }
 
-export function sampleMemoryPressure({
-  home,
-  platform = process.platform,
-  nowMs = Date.now(),
-}: { home?: string; platform?: NodeJS.Platform; nowMs?: number } = {}): MemoryPressure {
+export function sampleMemoryPressure({ home }: { home: string }): MemoryPressure {
   const totalMemBytes = totalmem();
-  if (platform !== "darwin") {
-    return { level: 1, tier: "normal", totalMemBytes, compressedBytes: 0, compressedRatio: 0, availRatio: 1, swapoutsPerSec: 0, compressionsPerSec: 0, memFree: undefined };
+  if (process.platform !== "darwin") {
+    return { level: 1, tier: "normal", totalMemBytes, compressedRatio: 0, swapoutsPerSec: 0, compressionsPerSec: 0 };
   }
 
-  const cacheKey = home ?? "";
-  if (lastPressure && lastPressure.home === cacheKey && nowMs >= lastPressure.at && nowMs - lastPressure.at < PRESSURE_TTL_MS) {
+  const nowMs = Date.now();
+  if (lastPressure && lastPressure.home === home && nowMs >= lastPressure.at && nowMs - lastPressure.at < PRESSURE_TTL_MS) {
     return lastPressure.value;
   }
 
-  const cachePath = home ? path.join(home, "pressure-cache.json") : undefined;
+  const cachePath = path.join(home, "pressure-cache.json");
   let prev: v.InferOutput<typeof PressureCache> | undefined;
-  if (cachePath) {
-    try {
-      prev = readJson(cachePath, PressureCache);
-      if (prev && nowMs >= prev.at && nowMs - prev.at < PRESSURE_TTL_MS) {
-        const { at: _, swapouts: __, compressions: ___, pri: ____, ...value } = prev;
-        lastPressure = { home: cacheKey, at: prev.at, value: { ...value, memFree: prev.memFree } };
-        return lastPressure.value;
-      }
-    } catch {
-      prev = undefined;
+  try {
+    prev = readJson(cachePath, PressureCache);
+    if (prev && nowMs >= prev.at && nowMs - prev.at < PRESSURE_TTL_MS) {
+      const { at: _, swapouts: __, compressions: ___, ...value } = prev;
+      lastPressure = { home, at: prev.at, value };
+      return value;
     }
-  }
+  } catch { /* no previous sample */ }
 
   let level = 1, memFree: number | undefined, sysTotal = totalMemBytes;
   try {
@@ -108,14 +82,12 @@ export function sampleMemoryPressure({
     if (Number.isFinite(m) && m! > 0) sysTotal = m!;
   } catch { /* defaults */ }
 
-  let compressedBytes = 0, compressedRatio = 0, availRatio = 1, swapoutsPerSec = 0, compressionsPerSec = 0, swapouts = 0, compressions = 0;
+  let compressedRatio = 0, swapoutsPerSec = 0, compressionsPerSec = 0, swapouts = 0, compressions = 0;
   try {
     const vm = parseVmStat(execFileSync("vm_stat", [], { encoding: "utf8", timeout: 1_500 }));
     swapouts = vm.swapouts;
     compressions = vm.compressions;
-    compressedBytes = vm.pagesCompressed * vm.pageSize;
-    compressedRatio = sysTotal > 0 ? compressedBytes / sysTotal : 0;
-    availRatio = sysTotal > 0 ? Math.min(1, ((vm.pagesFree + vm.pagesInactive + vm.pagesPurgeable) * vm.pageSize) / sysTotal) : 1;
+    compressedRatio = sysTotal > 0 ? (vm.pagesCompressed * vm.pageSize) / sysTotal : 0;
     if (prev) {
       const dtSec = (nowMs - prev.at) / 1000;
       if (dtSec > 0.2 && dtSec <= 300) {
@@ -129,17 +101,13 @@ export function sampleMemoryPressure({
     level,
     tier: classifyPressure({ level, compressedRatio, swapoutsPerSec, compressionsPerSec }),
     totalMemBytes: sysTotal,
-    compressedBytes,
     compressedRatio: Number(compressedRatio.toFixed(4)),
-    availRatio: Number(availRatio.toFixed(4)),
     swapoutsPerSec: Number(swapoutsPerSec.toFixed(1)),
     compressionsPerSec: Number(compressionsPerSec.toFixed(1)),
     memFree,
   };
-  lastPressure = { home: cacheKey, at: nowMs, value };
-  if (cachePath) {
-    try { writeAtomic(cachePath, JSON.stringify({ at: nowMs, swapouts, compressions, ...value })); } catch { /* best effort */ }
-  }
+  lastPressure = { home, at: nowMs, value };
+  try { writeAtomic(cachePath, JSON.stringify({ at: nowMs, swapouts, compressions, ...value })); } catch { /* best effort */ }
   return value;
 }
 
@@ -160,9 +128,7 @@ export function bunParallelFor({ cores, activeHeavy = 0, tier = "normal", totalM
   const fixed = configOf(env).PROCTOR_PARALLEL;
   if (fixed === 0) return undefined;
   if (fixed !== "auto") return fixed;
-  const memBudget = typeof totalMemBytes === "number" && Number.isFinite(totalMemBytes) && totalMemBytes > 0
-    ? Math.max(2, Math.floor(totalMemBytes / (5 * 1024 ** 3)))
-    : 8;
+  const memBudget = totalMemBytes ? Math.max(2, Math.floor(totalMemBytes / (5 * 1024 ** 3))) : 8;
   const baseBudget = Math.max(2, Math.min(8, Math.floor(cores / 2), memBudget));
   const [totalBudget, maxPerJob] =
     tier === "critical" ? [2, 1]
@@ -179,26 +145,12 @@ export function pgliteSnapEnabled({ totalMemBytes = totalmem(), tier = "normal",
   return mode !== "auto" ? mode : totalMemBytes >= 32 * 1024 ** 3 && tier !== "critical";
 }
 
-/** Non-blocking `ps -o pri= -p <pid>` (~1.5 ms) running concurrently with the child, reusing the 1.5 s cache. */
-export function processSnapshotAsync(home?: string): Promise<{ pri?: number }> {
-  if (home) {
-    try {
-      const cached = readJson(path.join(home, "pressure-cache.json"), PressureCache);
-      if (cached?.pri !== undefined && Date.now() - cached.at < PRESSURE_TTL_MS) return Promise.resolve({ pri: cached.pri });
-    } catch { /* live ps */ }
-  }
+/** Non-blocking `ps -o pri= -p <pid>` (~1.5 ms) running concurrently with the child. */
+export function processSnapshotAsync(): Promise<{ pri?: number }> {
   return new Promise((resolve) => {
     execFile("ps", ["-o", "pri=", "-p", String(process.pid)], { encoding: "utf8", timeout: 1_500 }, (error, stdout) => {
       const pri = error ? Number.NaN : Number(stdout.trim());
-      if (!Number.isFinite(pri)) return resolve({});
-      if (home) {
-        try {
-          const cachePath = path.join(home, "pressure-cache.json");
-          const cur = readJson(cachePath, PressureCache);
-          if (cur) writeAtomic(cachePath, JSON.stringify({ ...cur, pri }));
-        } catch { /* best effort */ }
-      }
-      resolve({ pri });
+      resolve(Number.isFinite(pri) ? { pri } : {});
     });
   });
 }
@@ -226,8 +178,8 @@ export function qosLift(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.P
 }
 
 /** How many of `pids` macOS runs at background priority. */
-export function backgroundCount(pids: number[], platform: NodeJS.Platform = process.platform): number {
-  if (platform !== "darwin" || pids.length === 0) return 0;
+export function backgroundCount(pids: number[]): number {
+  if (process.platform !== "darwin" || pids.length === 0) return 0;
   try {
     const out = execFileSync("ps", ["-o", "pri=", "-p", pids.join(",")], { encoding: "utf8", timeout: 1_500 });
     return out.split("\n").filter((line) => line.trim() === String(BACKGROUND_PRI)).length;

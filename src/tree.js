@@ -80,9 +80,8 @@ function exitOf(child, stdio, usage) {
  * @param {TreeOptions} options
  * @returns {Tree}
  */
-function groupTree(argv, { cwd, env, stdio, usage = false, lift, priority = "normal" }) {
-  const command = priority === "background" && process.platform === "darwin" ? ["taskpolicy", "-c", "utility", ...argv] : argv;
-  const child = spawn(command[0] ?? "", command.slice(1), { cwd, env, stdio: stdioOf(stdio), detached: true });
+function groupTree(argv, { cwd, env, stdio, usage = false, lift }) {
+  const child = spawn(argv[0] ?? "", argv.slice(1), { cwd, env, stdio: stdioOf(stdio), detached: true });
   const group = child.pid;
   const watched = (usage || lift) && group ? watchTree(group, lift) : () => ({});
   const measure = () => (usage ? watched() : (watched(), {}));
@@ -110,19 +109,20 @@ function groupTree(argv, { cwd, env, stdio, usage = false, lift, priority = "nor
  * @param {TreeOptions} options
  * @returns {Tree}
  */
-function helperTree(argv, { cwd, env, stdio, usage = false, priority = "normal" }) {
+function helperTree(argv, { cwd, env, stdio, usage = false }) {
   const helper = helperPath();
   if (!helper) {
     console.error(`proctor: no proctor-helper for ${process.platform}-${process.arch}: install @valuinn/proctor-${process.platform}-${process.arch} or set PROCTOR_HELPER`);
     return { keeper: undefined, stdout: null, stderr: null, exited: Promise.resolve({ code: 127, signal: null, usage: {} }), stop() {} };
   }
   const name = `proctor-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
-  const options = [...(usage ? ["--usage"] : []), ...(priority === "background" ? ["--background"] : [])];
+  const options = usage ? ["--usage"] : [];
   const child = spawn(helper, ["run", ...options, "--control", name, "--", ...argv], {
     cwd,
     env,
     stdio: stdioOf(stdio),
-    // Outside this console's control events: the tree stops only when asked or when the helper dies.
+    // Outside this console's control events and libuv's job: the tree stops only when asked or when
+    // the helper dies.
     detached: true,
     windowsHide: true,
   });

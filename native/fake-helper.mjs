@@ -7,8 +7,8 @@
 // - "the whole tree" is the command's process group, so a descendant that calls setsid escapes;
 // - stop sends SIGTERM to the group (the stand-in for CTRL_BREAK_EVENT), then SIGKILL after graceMs;
 // - killing this process does NOT kill the tree (no kill-on-close);
-// - --usage reports peakMemMb and cpuMs as 0; --background is accepted and ignored;
-// - health fills commit fields with 0 and derives ticks from os.cpus().
+// - a command stopped by a signal exits 128+signal, not 1;
+// - --usage reports peakMemMb and cpuMs as 0.
 import { execFileSync, spawn } from "node:child_process";
 import { rmSync } from "node:fs";
 import net from "node:net";
@@ -36,28 +36,10 @@ if (subcommand === "start-time") {
     ms = Date.parse(lstart) || 0;
   } catch {}
   process.stdout.write(`${ms}\n`);
-} else if (subcommand === "health") {
-  const ticks = { idle: 0, kernel: 0, user: 0 };
-  for (const { times } of os.cpus()) {
-    ticks.idle += times.idle * 10_000;
-    ticks.kernel += (times.sys + times.idle) * 10_000;
-    ticks.user += (times.user + times.nice) * 10_000;
-  }
-  process.stdout.write(
-    `${JSON.stringify({
-      totalBytes: os.totalmem(),
-      availBytes: os.freemem(),
-      commitTotalBytes: 0,
-      commitLimitBytes: 0,
-      idleTicks: ticks.idle,
-      kernelTicks: ticks.kernel,
-      userTicks: ticks.user,
-    })}\n`,
-  );
 } else if (subcommand === "run") {
   run(args);
 } else {
-  fail("usage: run [--usage] [--background] [--control <name>] -- <argv...> | start-time <pid> | health");
+  fail("usage: run [--usage] [--control <name>] -- <argv...> | start-time <pid>");
 }
 
 function run(args) {
@@ -65,7 +47,6 @@ function run(args) {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === "--usage") opts.usage = true;
-    else if (arg === "--background") continue;
     else if (arg === "--control") {
       opts.control = args[++i];
       if (!opts.control) fail("--control needs a pipe name");

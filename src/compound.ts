@@ -4,8 +4,8 @@ import { existsSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import path from "node:path";
 
-import { casKeyFromSnapshot, readVerdict, type VerdictKey, type WorktreeSnap, writeVerdict } from "./cas.ts";
-import { readPackage, tokenizeSimpleCommand } from "./command.ts";
+import { casKeyFromSnapshot, MAX_VERDICT_STREAM_BYTES, readVerdict, type VerdictKey, type WorktreeSnap, writeVerdict } from "./cas.ts";
+import { readPackage, tokenizeSimpleCommand, splitEnvWords } from "./command.ts";
 import type { CasMode, GateTier } from "./config.ts";
 import { runtimeVersionOf, worktreeSnapshot } from "./hash.ts";
 import { inFamily, type Invocation, invocationOf, isLauncher, isPackageManager, plainScript } from "./invocation.ts";
@@ -13,8 +13,8 @@ import { qosLift } from "./pressure.ts";
 import { type Arm, commandFor, type GitPlace } from "./runs.ts";
 import { spawnTree, type Tree } from "./tree.js";
 
-export type CompoundStep = { argv: string[]; env: Record<string, string>; pure: boolean; label: string };
-export type CompoundStage = { kind: "parallel"; steps: CompoundStep[] } | { kind: "barrier"; step: CompoundStep };
+export type CompoundStep = { argv: string[]; env: Record<string, string>; pure: boolean };
+type CompoundStage = { kind: "parallel"; steps: CompoundStep[] } | { kind: "barrier"; step: CompoundStep };
 export type CompoundPlan = { script: string; stages: CompoundStage[]; totalSteps: number };
 
 /** Splits a shell `&&` chain outside quotes; returns undefined on pipes, `||`, `;`, redirections, subshells, or newlines. */
@@ -72,13 +72,7 @@ export function isPureReadOnlyCheck({ argv, launches }: Invocation): boolean {
 function parseStepTokens(raw: string): { env: Record<string, string>; argv: string[] } | undefined {
   const tokens = tokenizeSimpleCommand(raw);
   if (!tokens?.length) return undefined;
-  const env: Record<string, string> = {};
-  let idx = 0;
-  for (; /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx] ?? ""); idx++) {
-    const eq = tokens[idx]!.indexOf("=");
-    env[tokens[idx]!.slice(0, eq)] = tokens[idx]!.slice(eq + 1);
-  }
-  const argv = tokens.slice(idx);
+  const { env, argv } = splitEnvWords(tokens);
   return argv.length > 0 ? { env, argv } : undefined;
 }
 
@@ -91,14 +85,14 @@ export function expandCompoundCheck({ inv, cwd }: { inv: Invocation; cwd: string
   if (!pkg?.scripts || typeof pkg.scripts[scriptName] !== "string" || !splitAndChain(pkg.scripts[scriptName])) return undefined;
 
   const flatten = (name: string, inheritedEnv: Record<string, string>, seen: Set<string>): CompoundStep[] | undefined => {
-    if (seen.has(name) || seen.size > 4 || pkg.scripts?.[`pre${name}`] !== undefined || pkg.scripts?.[`post${name}`] !== undefined) return undefined;
+    if (seen.size > 4 || pkg.scripts?.[`pre${name}`] !== undefined || pkg.scripts?.[`post${name}`] !== undefined) return undefined;
     const body = pkg.scripts?.[name];
     if (typeof body !== "string") return undefined;
     const segments = splitAndChain(body);
     if (!segments) {
       const single = parseStepTokens(body);
       if (!single) return undefined;
-      return [{ argv: single.argv, env: { ...inheritedEnv, ...single.env }, pure: isPureReadOnlyCheck(invocationOf(single.argv)), label: name }];
+      return [{ argv: single.argv, env: { ...inheritedEnv, ...single.env }, pure: isPureReadOnlyCheck(invocationOf(single.argv)) }];
     }
     const nextSeen = new Set([...seen, name]);
     const out: CompoundStep[] = [];
@@ -112,13 +106,13 @@ export function expandCompoundCheck({ inv, cwd }: { inv: Invocation; cwd: string
         const nested = flatten(sub, mergedEnv, nextSeen);
         if (nested) { out.push(...nested); continue; }
       }
-      out.push({ argv: parsed.argv, env: mergedEnv, pure: isPureReadOnlyCheck(segInv), label: segInv.launches?.tool ?? segInv.script?.name ?? segInv.tool });
+      out.push({ argv: parsed.argv, env: mergedEnv, pure: isPureReadOnlyCheck(segInv) });
     }
     return out;
   };
 
   const steps = flatten(scriptName, {}, new Set());
-  if (!steps || steps.length < 2) return undefined;
+  if (!steps) return undefined;
   const stages: CompoundStage[] = [];
   let pureRun: CompoundStep[] = [];
   const flush = () => {
@@ -169,9 +163,8 @@ async function runCapturedStep(argv: string[], cwd: string, env: NodeJS.ProcessE
   activeTrees.add(tree);
   const out: Buffer[] = [], err: Buffer[] = [];
   let outN = 0, errN = 0;
-  const CAP = 8 * 1024 * 1024;
-  tree.stdout?.on("data", (c: Buffer) => { if (outN + c.length <= CAP) { out.push(c); outN += c.length; } });
-  tree.stderr?.on("data", (c: Buffer) => { if (errN + c.length <= CAP) { err.push(c); errN += c.length; } });
+  tree.stdout?.on("data", (c: Buffer) => { if (outN + c.length <= MAX_VERDICT_STREAM_BYTES) { out.push(c); outN += c.length; } });
+  tree.stderr?.on("data", (c: Buffer) => { if (errN + c.length <= MAX_VERDICT_STREAM_BYTES) { err.push(c); errN += c.length; } });
   try {
     const { code, signal } = await tree.exited;
     return { code, signal, stdout: Buffer.concat(out), stderr: Buffer.concat(err), ms: Date.now() - started };

@@ -130,7 +130,7 @@ pub fn program_command_line(program: &[u16], args: &[Vec<u16>]) -> Vec<u16> {
 /// - `%` becomes `%%cd:~,%`: `%cd:~,%` expands to nothing, so cmd can't expand `%VAR%`.
 ///
 /// Fails on a line break or NUL in an argument (cmd would cut the line there) and on a script path
-/// holding `"`.
+/// holding `"` or ending with a backslash.
 pub fn batch_command_line(script: &[u16], args: &[Vec<u16>]) -> Result<Vec<u16>, &'static str> {
     if script.contains(&QUOTE) || script.last() == Some(&BACKSLASH) {
         return Err("the batch file path holds a quote or ends with a backslash");

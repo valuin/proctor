@@ -15,7 +15,7 @@ measured. `src/tree.js` starts it detached and talks to it over a named pipe.
 | `src/win/control.rs` | The named pipe's lifecycle (listen, read, reconnect, write) |
 | `src/win/console.rs` | Ignoring console events, and delivering `CTRL_BREAK_EVENT` to the tree |
 | `src/win/run.rs` | The `run` lifecycle: running, stopping, terminated, exit |
-| `src/win/probe.rs` | `start-time` and `health` readings |
+| `src/win/probe.rs` | `start-time` readings |
 | `src/bin/proctor-fixture.rs` | Test-only stand-in command (not shipped) |
 | `fake-helper.mjs` | A Node stand-in for macOS/Linux tests of the JS side (see below) |
 
@@ -28,34 +28,13 @@ How they are met on Windows:
   sends `CTRL_BREAK_EVENT` to that group; a detached helper (no console) starts the command with a
   hidden console of its own (`CREATE_NO_WINDOW`), and `stop` briefly attaches to it to send the
   break.
-- **Background**: `--background` is a job limit (`JOB_OBJECT_LIMIT_PRIORITY_CLASS`, below normal),
-  so it binds every descendant.
 - **Pipe access**: the pipe keeps the default DACL, which lets other local users open it for
   reading. With one instance, such a client could hold the only connection (proctor then can't
   connect) but can't send `stop`. Restricting the DACL to the current user's SID is a possible
   hardening; it needs a Windows run to prove the connect path still works.
 - **POSIX**: every subcommand exits 125. proctor keeps its process-group adapter there.
 
-## Using it from JS (Lane B)
-
-```js
-import { controlPath, helperPath } from "./helper.js";
-
-const exe = helperPath(); // PROCTOR_HELPER, else @valuinn/proctor-<platform>-<arch>/bin/proctor-helper(.exe), else undefined
-const name = `proctor-${process.pid}-${nonce}`;
-const helper = spawn(exe, ["run", "--usage", "--control", name, "--", ...argv], {
-  detached: true, // no console and no libuv job: the tree outlives proctor
-  stdio,
-  env,
-  cwd,
-  windowsHide: true,
-});
-// connect to controlPath(name) with a short retry; read {"event":"started","pid"} for the keeper,
-// send {"op":"stop","graceMs":N}\n to stop, read {"event":"exit",...} for usage.
-// The helper's own exit code is the command's code (127/126/125 for its own failures).
-```
-
-`keeperAlive({ pid, start })` and `startOf(pid)` on Windows: `proctor-helper start-time <pid>`.
+## Testing the JS side
 
 For tests on macOS/Linux, `PROCTOR_HELPER=native/fake-helper.mjs` speaks the same protocol over a
 Unix socket at `controlPath(name)`, holding the tree as a process group. Its header lists what it

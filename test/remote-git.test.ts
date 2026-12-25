@@ -87,7 +87,7 @@ describe("remote-git", () => {
     for (const dir of [repo, remoteHome, bin]) mkdirSync(dir, { recursive: true });
     // Stands in for the remote: runs the command here, with its own HOME, a flock
     // (macOS has none) and a bun that records each install. Files in `home` switch on how a
-    // real link can behave: `sent` counts the bytes sent, `stall` never reads them, and
+    // real link can behave: `stall` never reads them, and
     // `like-ssh` exits 255 on a signal, as ssh does. With `count-sent`, what was sent lands in sent.bin.
     // `cut` drops the link a second into the run and exits 255, leaving the remote side running.
     ssh = path.join(bin, "ssh");
@@ -253,7 +253,7 @@ exec @ARGV;
 
   test("a new commit moves the remote HEAD, with history cut at 30 commits", { timeout: 30_000 }, () => {
     expect(run(["true"]).status).toBe(0);
-    for (let i = 0; i < 31; i++) git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", `c${i}`);
+    for (let i = 0; i < 31; i++) commit(`c${i}`);
     const res = run(["git", "rev-list", "--count", "HEAD"]);
     expect(res.stderr).toContain("sync(pack)");
     expect(res.stdout).toBe("30\n");
@@ -494,6 +494,8 @@ exec @ARGV;
     expect(sentBytes()).toBeGreaterThan(1_000_000);
 
     commit("next");
+    // The host lacks the pushed commit, so it would fetch again if nothing held it back.
+    git("update-ref", "refs/remotes/origin/main", "HEAD");
     const next = run(["true"]);
     expect(next.status).toBe(0);
     expect(next.stderr).not.toContain("could not fetch");
@@ -631,14 +633,14 @@ exec @ARGV;
   test("a signal ends the run and is not mistaken for a dropped connection", { timeout: 30_000 }, async () => {
     writeFileSync(path.join(home, "like-ssh"), "");
     const log = path.join(home, "log");
-    const child = spawn(program, [repo, "--", "sh", "-c", `echo start >>${log}; sleep 20`], {
+    const child = spawn(program, [repo, "--", "sh", "-c", `echo start >>${log}; sleep 3; echo end >>${log}`], {
       env: { ...process.env, PROCTOR_REMOTE_HOST: "box", PROCTOR_REMOTE_SSH: ssh, PROCTOR_REMOTE_CACHE: path.join(home, "cache") },
     });
     const exited = new Promise<NodeJS.Signals | null>((resolve) => child.on("exit", (_code, signal) => resolve(signal)));
     for (let i = 0; i < 200 && !existsSync(log); i++) await Bun.sleep(25);
     child.kill("SIGTERM");
     expect(await exited).toBe("SIGTERM");
-    await Bun.sleep(1000);
+    await Bun.sleep(3500);
     expect(readFileSync(log, "utf8")).toBe("start\n");
   });
 
@@ -772,7 +774,8 @@ exec @ARGV;
       mkdirSync(outside);
       writeFileSync(here(".gitignore"), "test-results\n");
       symlinkSync(outside, here("test-results"));
-      run(["sh", "-c", "rm -rf test-results; mkdir test-results; echo x >test-results/a; ln -s /etc/passwd link"]);
+      run(["sh", "-c", "rm -rf test-results; mkdir test-results; echo x >test-results/a; ln -s /etc/passwd link; echo ok >made.txt"]);
+      expect(read("made.txt")).toBe("ok\n");
       expect(readdirSync(outside)).toEqual([]);
       expect(existsSync(here("link"))).toBe(false);
     });

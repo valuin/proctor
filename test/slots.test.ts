@@ -47,7 +47,6 @@ const writeLease = (file: string, lease: { pid: number; start: number }) => {
 };
 
 test("takes over a slot whose holder died", async () => {
-  // No process has pid 2^22 + 1 on macOS or Linux by default.
   writeLease(path.join(root, "slot-0"), { pid: 4_194_305, start: 0 });
   const release = takeSlot({ root, count: 1 });
   expect(await settled(release, 2_000)).toBe(true);
@@ -67,7 +66,7 @@ test("a reused pid does not keep a dead holder's slot", async () => {
   (await release)();
 });
 
-test("clears a slot an older proctor left as a directory with a pid file", async () => {
+test("clears a slot directory that holds no lease once it is old", async () => {
   const slot = path.join(root, "slot-0");
   mkdirSync(slot);
   writeFileSync(path.join(slot, "pid"), String(process.pid));
@@ -78,21 +77,10 @@ test("clears a slot an older proctor left as a directory with a pid file", async
   (await release)();
 });
 
-test("clears a slot left without a pid for more than 10 s", async () => {
-  const slot = path.join(root, "slot-0");
-  mkdirSync(slot);
-  const old = (Date.now() - 20_000) / 1000;
-  utimesSync(slot, old, old);
-  const release = takeSlot({ root, count: 1 });
-  expect(await settled(release, 2_000)).toBe(true);
-  (await release)();
-  expect(existsSync(slot)).toBe(false);
-});
-
 test("a count of 0 turns the budget off", async () => {
   const releases = await Promise.all([1, 2, 3].map(() => takeSlot({ root, count: 0 })));
-  for (const release of releases) release();
   expect(existsSync(path.join(root, "slot-0"))).toBe(false);
+  for (const release of releases) release();
 });
 
 test("a count function is read again while waiting, so a raised cap admits a waiter", async () => {

@@ -17,7 +17,8 @@ use std::mem::{size_of, zeroed};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, SetHandleInformation, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
+    INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
@@ -25,18 +26,11 @@ use windows_sys::Win32::System::Console::{
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, UpdateProcThreadAttribute, PROCESS_INFORMATION,
-    STARTUPINFOEXW,
+    InitializeProcThreadAttributeList, UpdateProcThreadAttribute, CREATE_NEW_PROCESS_GROUP,
+    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
+    PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
-
-const HANDLE_FLAG_INHERIT: u32 = 0x1;
-const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
-const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x0002_000D;
-const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
-const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
 
 pub enum SpawnError {
     /// Nothing on PATH/PATHEXT matched: exit 127.
@@ -84,7 +78,7 @@ pub fn spawn(job: &Job, argv: &[OsString]) -> Result<Child, SpawnError> {
         .map_err(|e| SpawnError::CannotStart(format!("attribute list: {e}")))?;
     attributes
         .set(
-            PROC_THREAD_ATTRIBUTE_JOB_LIST,
+            PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
             jobs.as_ptr() as *const c_void,
             size_of::<HANDLE>(),
         )
@@ -92,7 +86,7 @@ pub fn spawn(job: &Job, argv: &[OsString]) -> Result<Child, SpawnError> {
     if !inherited.is_empty() {
         attributes
             .set(
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
                 inherited.as_ptr() as *const c_void,
                 inherited.len() * size_of::<HANDLE>(),
             )

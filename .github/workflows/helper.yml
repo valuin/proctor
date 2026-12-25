@@ -54,7 +54,6 @@ jobs:
         run: |
           exe=../npm/win32-${{ matrix.arch }}/bin/proctor-helper.exe
           "$exe" --version
-          "$exe" health
           set +e; "$exe" run -- cmd.exe /d /c exit 9; code=$?; set -e
           test "$code" = 9
       - uses: actions/upload-artifact@v4

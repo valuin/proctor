@@ -10,6 +10,9 @@ import { Lane } from "./config.ts";
 import { inFamily, type Invocation, invocationOf, isFilter, plainScript } from "./invocation.ts";
 import { readJson } from "./store.ts";
 
+/** `text` without its ANSI colour and cursor codes. */
+export const plain = (text: string) => text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+
 /** A field of the wrong shape reads as absent, as package managers treat it. */
 export const lenient = <T extends v.GenericSchema>(schema: T) => v.fallback(v.optional(schema), undefined);
 /** How a test script may be split over hosts (see split.ts). A Playwright one passes its arguments on to Playwright. */
@@ -54,7 +57,7 @@ export type PackageJson = v.InferOutput<typeof PackageJson>;
 /** The `package.json` in `dir`, or undefined when it is missing or not a package file. */
 export const readPackage = (dir: string): PackageJson | undefined => readJson(path.join(dir, "package.json"), PackageJson);
 
-export const isTestScript = (name: string) => inFamily(name, "test");
+const isTestScript = (name: string) => inFamily(name, "test");
 
 /** The arguments given after a script name, with one leading `--` dropped. */
 export const forwardedAfter = (argv: string[], at: number) => (argv[at] === "--" ? argv.slice(at + 1) : argv.slice(at));
@@ -95,13 +98,8 @@ export function tokenizeSimpleCommand(script: string): string[] | undefined {
   return tokens.length > 0 ? tokens : undefined;
 }
 
-/** A test script of the package in `dir`: its leading `NAME=value` words and the command after them. */
-export function testScriptOf(dir: string, name: string): { pkg: PackageJson; env: Record<string, string>; inv: Invocation } | undefined {
-  if (!isTestScript(name)) return undefined;
-  const pkg = readPackage(dir);
-  const script = pkg?.scripts?.[name];
-  const tokens = typeof script === "string" ? tokenizeSimpleCommand(script) : undefined;
-  if (!pkg || !tokens) return undefined;
+/** A command's words split into the leading `NAME=value` assignments and the rest. */
+export function splitEnvWords(tokens: string[]): { env: Record<string, string>; argv: string[] } {
   const env: Record<string, string> = {};
   let idx = 0;
   for (; /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx] ?? ""); idx++) {
@@ -109,7 +107,18 @@ export function testScriptOf(dir: string, name: string): { pkg: PackageJson; env
     const eq = tok.indexOf("=");
     env[tok.slice(0, eq)] = tok.slice(eq + 1);
   }
-  return { pkg, env, inv: invocationOf(tokens.slice(idx)) };
+  return { env, argv: tokens.slice(idx) };
+}
+
+/** A test script of the package in `dir`: its leading `NAME=value` words and the command after them. */
+export function testScriptOf(dir: string, name: string): { pkg: PackageJson; env: Record<string, string>; inv: Invocation } | undefined {
+  if (!isTestScript(name)) return undefined;
+  const pkg = readPackage(dir);
+  const script = pkg?.scripts?.[name];
+  const tokens = typeof script === "string" ? tokenizeSimpleCommand(script) : undefined;
+  if (!pkg || !tokens) return undefined;
+  const { env, argv } = splitEnvWords(tokens);
+  return { pkg, env, inv: invocationOf(argv) };
 }
 
 /**
@@ -211,7 +220,7 @@ function filterMatches(pat: string, pkg: WorkspacePackageInfo): boolean {
   return new RegExp(re).test(pkg.name);
 }
 
-export type WorkspaceScript = {
+type WorkspaceScript = {
   /** The package manager that runs each package's script (`bun` or `pnpm`, as written). */
   runnerBin: string;
   script: string;

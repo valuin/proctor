@@ -10,7 +10,7 @@ import * as realCp from "node:child_process";
 import { createHash } from "node:crypto";
 import * as realFs from "node:fs";
 import * as realFsPromises from "node:fs/promises";
-import { homedir, tmpdir, totalmem } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -97,7 +97,7 @@ if (traceDir && worktreeEnv) {
       }
     }
   } catch {
-    // Primary checkout or unreadable .git.
+    // Unreadable .git or commondir: git metadata reads stay external.
   }
   const realTmp = safeRealpath(tmpdir());
   const home = homedir();
@@ -115,15 +115,11 @@ if (traceDir && worktreeEnv) {
     try {
       return origRealpathSync(p);
     } catch {
-      const parent = path.dirname(p);
-      if (parent && parent !== p) {
-        try {
-          return path.join(origRealpathSync(parent), path.basename(p));
-        } catch {
-          return path.resolve(p);
-        }
+      try {
+        return path.join(origRealpathSync(path.dirname(p)), path.basename(p));
+      } catch {
+        return path.resolve(p);
       }
-      return path.resolve(p);
     }
   }
 
@@ -291,7 +287,6 @@ if (traceDir && worktreeEnv) {
    * properties, such as `realpathSync.native`, and hooks `.native` the same way.
    */
   const wrap = <F extends Function>(fn: F, hooks: Hook[]): F => {
-    if (typeof fn !== "function") return fn;
     const wrapped = Object.assign(function (this: unknown, ...args: unknown[]) {
       for (let i = 0; i < hooks.length; i++) hooks[i]!(args[i]);
       return fn.apply(this, args);
@@ -339,7 +334,6 @@ if (traceDir && worktreeEnv) {
       return fn.apply(this, args);
     };
   const wrapCp = <F extends Function>(fn: F, name: string): F => {
-    if (typeof fn !== "function") return fn;
     const wrapped = untraced(fn, name);
     // exec and execFile carry their own promise form, which `promisify` uses to resolve
     // { stdout, stderr }; without it a test's `promisify(execFile)` resolves to stdout alone.
@@ -359,61 +353,55 @@ if (traceDir && worktreeEnv) {
   mock.module("child_process", () => wrappedCp);
 
   // Wrap Bun.file, Bun.write, Bun.spawn, Bun.spawnSync, Bun.Glob, and globalThis.fetch.
-  const origBunSpawn = typeof Bun !== "undefined" ? Bun.spawn : undefined;
-  if (typeof Bun !== "undefined") {
-    const origBunFile = Bun.file;
-    Bun.file = function (this: unknown, p: unknown, opts?: unknown) { recordRead(p); return Reflect.apply(origBunFile, this, [p, opts]); };
-    const origBunWrite = Bun.write;
-    Bun.write = function (this: unknown, dest: unknown, ...rest: unknown[]) {
-      recordWrite(dest && typeof dest === "object" && "name" in dest && typeof dest.name === "string" ? dest.name : dest);
-      return Reflect.apply(origBunWrite, this, [dest, ...rest]);
-    };
-    Bun.spawn = untraced(origBunSpawn!, "Bun.spawn") as typeof Bun.spawn;
-    Bun.spawnSync = untraced(Bun.spawnSync, "Bun.spawnSync") as typeof Bun.spawnSync;
-    if (Bun.Glob?.prototype) {
-      const globPatterns = new WeakMap<object, string>();
-      const OrigGlob = Bun.Glob;
-      Bun.Glob = new Proxy(OrigGlob, {
-        construct(target, args, newTarget) {
-          const inst = Reflect.construct(target, args, newTarget === Bun.Glob ? target : newTarget);
-          if (typeof args[0] === "string") globPatterns.set(inst, args[0]);
-          return inst;
-        },
-      });
-      const wrapScan = <F extends Function>(fn: F): F =>
-        function (this: object, opts?: string | { cwd?: string }) {
-          const rawCwd = typeof opts === "string" ? opts : opts?.cwd ?? process.cwd();
-          const abs = pathLikeToAbs(rawCwd);
-          if (abs) {
-            const c = classify(abs);
-            if (c.kind === "nm") {
-              // Inside node_modules or git metadata (covered by lockfile hash).
-            } else if (c.kind === "out") {
-              recordOutside(c.abs, "glob");
-            } else {
-              const pat = globPatterns.get(this);
-              if (pat !== undefined && !pat.includes("**") && !pat.includes("/")) recordDir(abs);
-              else markUntraceable(`glob:${c.rel}`);
-            }
-          }
-          return Reflect.apply(fn, this, [opts]);
-        } as unknown as F;
-      OrigGlob.prototype.scan = wrapScan(OrigGlob.prototype.scan);
-      OrigGlob.prototype.scanSync = wrapScan(OrigGlob.prototype.scanSync);
-    }
-  }
-  if (typeof globalThis.fetch === "function") {
-    const origFetch = globalThis.fetch;
-    globalThis.fetch = function (this: unknown, ...args: unknown[]) {
-      markUntraceable("network:fetch");
-      return Reflect.apply(origFetch, this, args);
-    } as typeof fetch;
-  }
+  const origBunSpawn = Bun.spawn;
+  const origBunFile = Bun.file;
+  Bun.file = function (this: unknown, p: unknown, opts?: unknown) { recordRead(p); return Reflect.apply(origBunFile, this, [p, opts]); };
+  const origBunWrite = Bun.write;
+  Bun.write = function (this: unknown, dest: unknown, ...rest: unknown[]) {
+    recordWrite(dest && typeof dest === "object" && "name" in dest && typeof dest.name === "string" ? dest.name : dest);
+    return Reflect.apply(origBunWrite, this, [dest, ...rest]);
+  };
+  Bun.spawn = untraced(origBunSpawn, "Bun.spawn") as typeof Bun.spawn;
+  Bun.spawnSync = untraced(Bun.spawnSync, "Bun.spawnSync") as typeof Bun.spawnSync;
+  const globPatterns = new WeakMap<object, string>();
+  const OrigGlob = Bun.Glob;
+  Bun.Glob = new Proxy(OrigGlob, {
+    construct(target, args, newTarget) {
+      const inst = Reflect.construct(target, args, newTarget === Bun.Glob ? target : newTarget);
+      if (typeof args[0] === "string") globPatterns.set(inst, args[0]);
+      return inst;
+    },
+  });
+  const wrapScan = <F extends Function>(fn: F): F =>
+    function (this: object, opts?: string | { cwd?: string }) {
+      const rawCwd = typeof opts === "string" ? opts : opts?.cwd ?? process.cwd();
+      const abs = pathLikeToAbs(rawCwd);
+      if (abs) {
+        const c = classify(abs);
+        if (c.kind === "nm") {
+          // Inside node_modules or git metadata (covered by lockfile hash).
+        } else if (c.kind === "out") {
+          recordOutside(c.abs, "glob");
+        } else {
+          const pat = globPatterns.get(this);
+          if (pat !== undefined && !pat.includes("**") && !pat.includes("/")) recordDir(abs);
+          else markUntraceable(`glob:${c.rel}`);
+        }
+      }
+      return Reflect.apply(fn, this, [opts]);
+    } as unknown as F;
+  OrigGlob.prototype.scan = wrapScan(OrigGlob.prototype.scan);
+  OrigGlob.prototype.scanSync = wrapScan(OrigGlob.prototype.scanSync);
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = function (this: unknown, ...args: unknown[]) {
+    markUntraceable("network:fetch");
+    return Reflect.apply(origFetch, this, args);
+  } as typeof fetch;
 
   let pgliteCleanup: { afterTest: () => Promise<void> | undefined; afterFile: () => Promise<void> } | null = null;
 
   afterAll(() => {
-    const main = typeof Bun !== "undefined" ? Bun.main : process.argv[1];
+    const main = Bun.main;
     if (!main) return pgliteCleanup?.afterFile();
     const mainClass = classify(main);
     if (mainClass.kind !== "in" || mainClass.rel === ".") return pgliteCleanup?.afterFile();
@@ -421,7 +409,7 @@ if (traceDir && worktreeEnv) {
 
     // Bun isolates require.cache per test file even under --parallel=N, and records
     // every static ESM/CJS/TS/JSON and dynamic await import() module loaded.
-    for (const modPath of Object.keys(require.cache ?? {})) {
+    for (const modPath of Object.keys(require.cache)) {
       if (modPath.includes(BUN_NM_SEG)) continue;
       const c = classify(modPath);
       if (c.kind === "in" && c.rel !== "." && !files.has(c.rel)) {
@@ -476,14 +464,10 @@ if (traceDir && worktreeEnv) {
   // 1. Weak-handle FinalizationRegistry auto-close breaks Emscripten's self-root leak so
   //    unreachable unclosed ~200 MB PGlite WASM heaps are closed and returned to the OS
   //    between tests and at file exit without ever closing reachable instances.
-  // 2. Empty-initdb snapshot cache (`PROCTOR_PGLITE_SNAP=auto|on|off`).
-  const pgliteSnapMode = process.env.PROCTOR_PGLITE_SNAP ?? "auto";
-  const pgliteSnapActive =
-    pgliteSnapMode === "on" ||
-    pgliteSnapMode === "1" ||
-    (pgliteSnapMode === "auto" && totalmem() >= 32 * 1024 ** 3);
+  // 2. Empty-initdb snapshot cache (`PROCTOR_PGLITE_SNAP`, which cli.ts resolves to on or off).
+  const pgliteSnapActive = process.env.PROCTOR_PGLITE_SNAP === "on";
   const pgliteGcActive = process.env.PROCTOR_PGLITE_GC !== "off" && process.env.PROCTOR_PGLITE_GC !== "0";
-  if ((pgliteSnapActive || pgliteGcActive) && typeof Bun !== "undefined") {
+  if (pgliteSnapActive || pgliteGcActive) {
     const snapRoot = path.join(proctorHome || path.join(home, ".cache", "proctor"), "pglite-snapshots");
     const origRmSync = fsSnap.rmSync;
 
@@ -524,7 +508,7 @@ try {
 } finally { rmSync(${JSON.stringify(lockPath)}, { force: true }); }`;
       try {
         // Call saved unwrapped Bun.spawn directly so warming the snapshot never marks this test untraceable.
-        origBunSpawn!([process.execPath, "-e", script], {
+        origBunSpawn([process.execPath, "-e", script], {
           stdin: "ignore", stdout: "ignore", stderr: "ignore",
           env: { ...process.env, PROCTOR_JOB: "1", PROCTOR_TRACE_DIR: "", PROCTOR_PGLITE_SNAP: "off" },
         }).unref();
@@ -676,9 +660,6 @@ try {
         return [{ ...a, loadDataDir: blob }];
       };
 
-      const withEmptySnap = (a: PgliteArg, b: PgliteOptions | undefined): unknown[] =>
-        canInject(a, b) ? injectBlob(a, b, getEmptySnap()) : b !== undefined ? [a, b] : a !== undefined ? [a] : [];
-
       type DdlState =
         | { mode: "none" }
         | { mode: "fresh"; a: PgliteArg; b: PgliteOptions | undefined }
@@ -687,7 +668,7 @@ try {
 
       const prepareArgs = (a: PgliteArg, b: PgliteOptions | undefined): { args: unknown[]; ddlState: DdlState } => {
         if (!pgliteSnapActive || !canInject(a, b)) {
-          return { args: b !== undefined ? [a, b] : a !== undefined ? [a] : [], ddlState: { mode: "none" } };
+          return { args: injectBlob(a, b, undefined), ddlState: { mode: "none" } };
         }
         const hint = loadFileHint();
         const entry = hint ? getDdlEntry(hint.ddlKey) : undefined;
@@ -744,7 +725,7 @@ try {
       ]);
 
       const wrapInstance = (inner: PgliteInner, ddlState: DdlState = { mode: "none" }): PgliteInner => {
-        if ((!pgliteGcActive && ddlState.mode === "none") || !inner || typeof inner !== "object") return inner;
+        if (!pgliteGcActive && ddlState.mode === "none") return inner;
         // Plain object (no closure over `handle`) so FinalizationRegistry does not retain `handle`.
         const holder = { current: inner };
         let state: DdlState = ddlState;
@@ -763,7 +744,7 @@ try {
             await Promise.resolve(old.waitReady);
             if (!old.closed) await old.close();
           } catch { /* ignore */ }
-          const fresh = Reflect.construct(RealPGlite, withEmptySnap(a, b)) as PgliteInner;
+          const fresh = Reflect.construct(RealPGlite, injectBlob(a, b, getEmptySnap())) as PgliteInner;
           if (pgliteGcActive) openInners.add(fresh);
           holder.current = fresh;
           await Promise.resolve(fresh.waitReady);

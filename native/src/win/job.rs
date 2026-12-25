@@ -22,14 +22,12 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
     TerminateJobObject, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::IO::{
     CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED,
 };
 
-const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
-const JOB_OBJECT_LIMIT_PRIORITY_CLASS: u32 = 0x20;
-const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
 const JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO: u32 = 4;
 
 /// Completion key of the job's own messages.
@@ -55,16 +53,11 @@ pub struct Job {
 }
 
 impl Job {
-    /// Creates the job and its port. `background` caps every process in the job at below-normal
-    /// priority (a job limit, so it also binds processes that raise their own class).
-    pub fn new(background: bool) -> io::Result<Job> {
+    /// Creates the job and its port.
+    pub fn new() -> io::Result<Job> {
         let job = Handle::checked(unsafe { CreateJobObjectW(null(), null()) })?;
         let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if background {
-            limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PRIORITY_CLASS;
-            limits.BasicLimitInformation.PriorityClass = BELOW_NORMAL_PRIORITY_CLASS;
-        }
         set_info(
             &job,
             JobObjectExtendedLimitInformation,

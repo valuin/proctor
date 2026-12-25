@@ -113,7 +113,7 @@ function unlessAbsent(read) {
   try {
     return read();
   } catch (error) {
-    if (ABSENT.has(/** @type {NodeJS.ErrnoException} */ (error).code ?? "")) return undefined;
+    if (ABSENT.has(codeOf(error))) return undefined;
     throw error;
   }
 }
@@ -287,7 +287,7 @@ function adoptOf(file, lease) {
       whileBusy(() => renameSync(tmp, own));
     } catch (error) {
       unlinkQuiet(tmp);
-      if (!ABSENT.has(/** @type {NodeJS.ErrnoException} */ (error).code ?? "")) throw error;
+      if (!ABSENT.has(codeOf(error))) throw error;
     }
   };
 }
@@ -340,7 +340,7 @@ function unlinkQuiet(file) {
   try {
     unlinkSync(file);
   } catch (error) {
-    const code = /** @type {NodeJS.ErrnoException} */ (error).code ?? "";
+    const code = codeOf(error);
     if (code === "ENOENT" || code === "ENOTDIR") return;
     // Unlink refuses a directory with EISDIR, or EPERM on macOS, where EPERM can also be real.
     if ((code === "EISDIR" || code === "EPERM") && statSync(file, { throwIfNoEntry: false })?.isDirectory()) return;
@@ -356,7 +356,7 @@ function rmdirQuiet(dir) {
   try {
     rmdirSync(dir);
   } catch (error) {
-    if (!KEPT.has(/** @type {NodeJS.ErrnoException} */ (error).code ?? "")) throw error;
+    if (!KEPT.has(codeOf(error))) throw error;
   }
 }
 
@@ -373,10 +373,10 @@ export function stillHeld(file, holder) {
  * The live leases in `dir` whose names pass `keep`, clearing dead holders' leases as it goes.
  * @param {string} dir
  * @param {(name: string) => boolean} [keep]
- * @returns {{ file: string, lease: Lease }[]}
+ * @returns {Lease[]}
  */
 export function liveLeases(dir, keep = () => true) {
-  /** @type {{ file: string, lease: Lease }[]} */
+  /** @type {Lease[]} */
   const live = [];
   for (const name of namesIn(dir) ?? []) {
     const file = path.join(dir, name);
@@ -388,7 +388,7 @@ export function liveLeases(dir, keep = () => true) {
     }
     if (!keep(name)) continue;
     const lease = readLease(file);
-    if (lease && ownerAlive(lease)) live.push({ file, lease });
+    if (lease && ownerAlive(lease)) live.push(lease);
     else clearIfStale(file, lease);
   }
   return live;
@@ -410,11 +410,7 @@ export function waitForDirChange(dir, fallbackMs) {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      try {
-        watcher?.close();
-      } catch {
-        // Ignore close errors.
-      }
+      watcher?.close();
       resolve();
     };
     const timer = setTimeout(finish, fallbackMs);

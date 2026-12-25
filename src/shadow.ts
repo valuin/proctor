@@ -5,7 +5,7 @@
 // instantly or join the in-flight shadow run via single-flight with zero duplicate work.
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 
 import * as v from "valibot";
@@ -58,7 +58,7 @@ export function parseHookPayload(raw: string): { dir?: string; filePath?: string
   return cwd ? { dir: path.resolve(cwd) } : {};
 }
 
-async function readStdinFast(timeoutMs = 50): Promise<string> {
+async function readStdinFast(): Promise<string> {
   if (process.stdin.isTTY) return "";
   return new Promise((resolve) => {
     const chunks: Buffer[] = [];
@@ -70,7 +70,7 @@ async function readStdinFast(timeoutMs = 50): Promise<string> {
       process.stdin.pause();
       resolve(Buffer.concat(chunks).toString("utf8"));
     };
-    const timer = setTimeout(finish, timeoutMs);
+    const timer = setTimeout(finish, 50);
     process.stdin.on("data", (c: Buffer) => chunks.push(c));
     process.stdin.once("end", finish);
     process.stdin.once("error", finish);
@@ -137,12 +137,7 @@ export function stopShadowRuns(home: string): number {
   return stopped;
 }
 
-/**
- * Handles `proctor shadow`:
- * - `proctor shadow [dir] [--debounce <ms>] [-- <command...>]`  launch/replace background shadow pre-run
- * - `proctor shadow stop`                                       stop all active shadow pre-runs
- * - `proctor shadow --worker ...`                               internal detached worker
- */
+/** Handles `proctor shadow`: launches or replaces a background pre-run, or stops them all. */
 export async function shadowCmd(argv: string[], { home, cliFile }: { home: string; cliFile: string }): Promise<void> {
   if (argv.includes("--help") || argv.includes("-h")) {
     console.log("usage: proctor shadow [dir] [--debounce <ms>] [--hook] [-- <command...>] | proctor shadow stop");
@@ -192,7 +187,6 @@ export async function shadowCmd(argv: string[], { home, cliFile }: { home: strin
     const latest = readJson(recFile, ShadowRecord);
     if (!latest || latest.token !== token) process.exit(0);
 
-    // Run proctor in low-QoS background mode (`PROCTOR_ROLE=bg`, `PROCTOR_CAS_QUIET=1`).
     const runner = process.execPath;
     const runArgs = [cliFile, "run", "--tier", "inner", "--", ...cmdArgv];
     const [execBin, execArgs] =
@@ -215,7 +209,7 @@ export async function shadowCmd(argv: string[], { home, cliFile }: { home: strin
         PROCTOR_QOS: "inherit",
       },
     });
-    const forward = (sig: NodeJS.Signals) => { try { child.kill(sig); } catch { /* ignore */ } };
+    const forward = (sig: NodeJS.Signals) => void child.kill(sig);
     process.on("SIGTERM", () => forward("SIGTERM"));
     process.on("SIGINT", () => forward("SIGINT"));
     await new Promise<void>((resolve) => {
@@ -254,7 +248,6 @@ export async function shadowCmd(argv: string[], { home, cliFile }: { home: strin
   const prev = readJson(recFile, ShadowRecord);
   if (prev && prev.pid > 0) killGroup(prev.pid);
 
-  mkdirSync(shadowDir(home), { recursive: true });
   const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   // Write the token BEFORE spawning so a 0 ms debounce worker never races the record file.
   writeAtomic(recFile, JSON.stringify({ pid: 0, token, worktree: place.worktree, cmd: cmdArgv, at: Date.now() } satisfies ShadowRecord));

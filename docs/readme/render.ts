@@ -15,17 +15,14 @@ type Metric = {
   before: number;
   after: number;
   unit?: string;
-  before_text?: string;
-  after_text?: string;
   verb?: string;
-  better?: "lower" | "higher";
 };
 type Spec = {
-  layout: "cards" | "columns" | "flow";
+  layout: "columns" | "flow";
   title: string;
   highlight?: string;
   icon?: string; // an SVG beside the spec, drawn before the title
-  labels: { before: string; after: string };
+  labels?: { before: string; after: string };
   metrics?: Metric[];
   body?: string; // an HTML fragment drawn in place of the metric cells (flow.html)
   footer: string;
@@ -42,17 +39,16 @@ function num(x: number) {
   const digits = Math.max(0, 2 - Math.floor(Math.log10(Math.abs(x))));
   return Number(x.toFixed(digits)).toLocaleString("en-US", { maximumFractionDigits: digits });
 }
-const valueText = (m: Metric, side: "before" | "after") => m[`${side}_text`] ?? `${num(m[side])}${m.unit ? ` ${m.unit}` : ""}`;
+const valueText = (m: Metric, side: "before" | "after") => `${num(m[side])}${m.unit ? ` ${m.unit}` : ""}`;
 
 // The change as a headline number and a word: ["26×", "faster"], ["35%", "less"], or a cost ["+81.3", "ms"].
 function gain(m: Metric): { n: string; word: string; cost: boolean } {
-  const lower = (m.better ?? "lower") === "lower";
-  if (lower ? m.after >= m.before : m.after <= m.before) {
+  if (m.after >= m.before) {
     const diff = m.after - m.before;
     return { n: `${diff > 0 ? "+" : "−"}${num(Math.abs(diff))}`, word: m.unit ?? "", cost: true };
   }
-  const ratio = lower ? m.before / m.after : m.after / m.before;
-  const word = m.verb ?? (lower ? "less" : "more");
+  const ratio = m.before / m.after;
+  const word = m.verb ?? "less";
   if (ratio < 2) return { n: `${Math.round((Math.abs(m.after - m.before) / m.before) * 100)}%`, word, cost: false };
   return { n: ratio >= 10 ? `${Math.round(ratio).toLocaleString("en-US")}×` : `${Number(ratio.toFixed(1))}×`, word, cost: false };
 }
@@ -87,18 +83,7 @@ const strip = `<div class="strip">${[0, 22, 44, 66, 88].map((y) => `<i style="to
   <b class="hatch" style="top:45px;left:58%;width:20%"></b>
   <b style="top:45px;right:0;width:6%;background:#ff6a3d"></b></div>`;
 
-function card(m: Metric, labels: Spec["labels"]) {
-  const max = Math.max(m.before, m.after), w = (v: number) => Math.max(1.2, (v / max) * 100);
-  const cost = gain(m).cost ? " cost" : "";
-  return `<div class="cell"><div class="lbl"><i class="sq"></i>${esc(m.label)}</div>${headline(m)}
-    ${m.context ? `<div class="ctx">${esc(m.context)}</div>` : ""}
-    <div class="pair">
-      <div><div class="k"><span>${esc(labels.before)}</span><span>${esc(valueText(m, "before"))}</span></div><div class="track"><div class="bar b hatch" style="width:${w(m.before)}%"></div></div></div>
-      <div><div class="k"><span>${esc(labels.after)}</span><span class="va">${esc(valueText(m, "after"))}</span></div><div class="track"><div class="bar a${cost}" style="width:${w(m.after)}%"></div></div></div>
-    </div></div>`;
-}
-
-function column(m: Metric, labels: Spec["labels"]) {
+function column(m: Metric, labels: NonNullable<Spec["labels"]>) {
   const max = Math.max(m.before, m.after), h = (v: number) => Math.max(4, (v / max) * 230);
   const cost = gain(m).cost ? " cost" : "";
   return `<div class="cell"><div class="lbl"><i class="sq"></i>${esc(m.label)}</div>
@@ -118,13 +103,13 @@ function page(spec: Spec, dir: string) {
   const metrics = spec.metrics ?? [];
   const cells = spec.body
     ? inlineImages(readFileSync(join(dir, spec.body), "utf8"), dir)
-    : `<div class="cells" style="grid-template-columns:repeat(${metrics.length},1fr)">${metrics.map((m) => (spec.layout === "cards" ? card : column)(m, spec.labels)).join("")}</div>`;
+    : `<div class="cells" style="grid-template-columns:repeat(${metrics.length},1fr)">${metrics.map((m) => column(m, spec.labels!)).join("")}</div>`;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <link rel="stylesheet" href="${FONTS}"><style>${readFileSync(join(HERE, "style.css"), "utf8")}</style></head>
 <body><div class="board ${spec.layout}"><div class="rail" style="left:64px"></div><div class="rail" style="right:64px"></div>
   <div class="head"><div class="copy">
     <h1>${spec.icon ? `<img class="logo" src="data:image/svg+xml;base64,${readFileSync(join(dir, spec.icon)).toString("base64")}">` : ""}${title.replace(/\n/g, "<br>")}</h1>
-    ${spec.body ? "" : `<div class="legend"><span class="key"><i class="hatch" style="outline:1px solid #5e5252"></i>${esc(spec.labels.before)}</span><span class="key"><i style="background:var(--g)"></i>${esc(spec.labels.after)}</span></div>`}
+    ${spec.body ? "" : `<div class="legend"><span class="key"><i class="hatch" style="outline:1px solid #5e5252"></i>${esc(spec.labels!.before)}</span><span class="key"><i style="background:var(--g)"></i>${esc(spec.labels!.after)}</span></div>`}
   </div><div class="art">${terrace()}</div></div>
   ${cells}
   ${strip}<div class="foot">${esc(spec.footer)}</div></div>

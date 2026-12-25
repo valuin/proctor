@@ -7,7 +7,7 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 
-import { isTsModule, stripToCanonicalJs } from "./hash.ts";
+import { isTsModule, stripComments, stripToCanonicalJs } from "./hash.ts";
 
 const CODE_FILE_RE = /\.(?:[cm]?[jt]sx?)$/i;
 const RESOLVE_EXTS = ["", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", "/index.ts", "/index.tsx", "/index.js"];
@@ -28,47 +28,6 @@ function resolveRelativeTarget(importerRel: string, spec: string, traceSet: Set<
     }
   }
   return undefined;
-}
-
-/**
- * Strips comments and string contents (preserving string quotes) enough to scan import/export
- * statements accurately without false matches inside comments.
- */
-function stripCommentsOnly(code: string): string {
-  let out = "";
-  const n = code.length;
-  for (let i = 0; i < n; ) {
-    const ch = code[i]!;
-    const next = code[i + 1];
-    if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < n && code[i] !== "\n") i++;
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      i += 2;
-      while (i < n && !(code[i] === "*" && code[i + 1] === "/")) i++;
-      i += 2;
-      out += " ";
-      continue;
-    }
-    if (ch === "'" || ch === '"' || ch === "`") {
-      const q = ch;
-      out += ch;
-      i++;
-      while (i < n) {
-        const c = code[i]!;
-        out += c;
-        i++;
-        if (c === "\\" && i < n) { out += code[i]!; i++; continue; }
-        if (c === q) break;
-      }
-      continue;
-    }
-    out += ch;
-    i++;
-  }
-  return out;
 }
 
 /**
@@ -97,7 +56,7 @@ export function collectStaticNamedExports(
     if (!CODE_FILE_RE.test(rel)) continue;
     const raw = readSource(rel);
     if (raw === undefined) return new Map();
-    const cleaned = stripCommentsOnly(raw);
+    const cleaned = stripComments(raw);
     // Any dynamic import() or require() anywhere in the trace disables export narrowing for safety.
     if (/\b(?:require|import)\s*\(/.test(cleaned)) return new Map();
 
@@ -143,7 +102,7 @@ export function collectStaticNamedExports(
 
   const out = new Map<string, string[]>();
   for (const [target, syms] of used) {
-    if (!tainted.has(target) && syms.size > 0 && isTsModule(target)) {
+    if (!tainted.has(target) && isTsModule(target)) {
       out.set(target, [...syms].sort());
     }
   }
@@ -206,7 +165,7 @@ function splitTopLevelStatements(code: string): string[] | undefined {
 
 /**
  * Checks whether a `const` initializer is pure (evaluating it at module load time cannot cause
- * side effects): primitive literal, arrow function, function expression, or regex literal.
+ * side effects): primitive literal, arrow function, or function expression.
  */
 function isPureInitializer(rhs: string): boolean {
   const t = rhs.trim();
@@ -230,9 +189,8 @@ export function decomposeExportHashes(rel: string, rawSource: string): Map<strin
   const units = new Map<string, string>(); // internalName -> canonical statement text
   const exports = new Map<string, string>(); // exportName -> internalName
 
-  for (const raw of stmts) {
-    const stmt = raw.trim();
-    if (!stmt || stmt === '"use strict"' || stmt === "'use strict'") continue;
+  for (const stmt of stmts) {
+    if (stmt === '"use strict"' || stmt === "'use strict'") continue;
     if (/^import\s/.test(stmt)) {
       imports.push(stmt);
       continue;
@@ -325,21 +283,4 @@ export function decomposeExportHashes(rel: string, rawSource: string): Map<strin
     result.set(expName, `${prefix}${h.digest("hex")}`);
   }
   return result;
-}
-
-/**
- * Computes a combined hash for `usedExports` from `rel`, or returns `undefined` if `rel` is
- * not pure-decomposable or any requested export is missing (caller falls back to whole-file hash).
- */
-export function exportSubsetHash(rel: string, rawSource: string, usedExports: string[]): string | undefined {
-  const map = decomposeExportHashes(rel, rawSource);
-  if (!map) return undefined;
-  const h = createHash("sha256");
-  h.update("proctor-exp-subset:v1\n");
-  for (const sym of [...usedExports].sort()) {
-    const digest = map.get(sym);
-    if (!digest) return undefined;
-    h.update(`${sym}:${digest}\n`);
-  }
-  return `ex:${h.digest("hex")}`;
 }

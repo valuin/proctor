@@ -8,7 +8,6 @@
 //!   while depth > 0, ignores console control events and sleeps forever.
 //! - `graceful <marker>`: appends its pid to `<marker>.pid`; on Ctrl+Break writes `marker` and
 //!   exits 0, otherwise sleeps forever.
-//! - `priority`: prints its priority class.
 
 #[cfg(windows)]
 fn main() {
@@ -30,7 +29,6 @@ mod windows {
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{BOOL, FALSE, TRUE};
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetPriorityClass};
 
     const CTRL_BREAK_EVENT: u32 = 1;
 
@@ -67,7 +65,6 @@ mod windows {
                 append_pid(&format!("{}.pid", arg(1)));
                 sleep_forever();
             }
-            "priority" => println!("{}", unsafe { GetPriorityClass(GetCurrentProcess()) }),
             other => {
                 eprintln!("proctor-fixture: unknown mode {other:?}");
                 std::process::exit(2);

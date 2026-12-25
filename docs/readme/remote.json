@@ -37,6 +37,5 @@
       "verb": "faster"
     }
   ],
-  "no_cost_reason": "The one cost is the first sync of a new repo (10.4 s), given in the footer.",
   "footer": "From Jakarta through an SSH gateway in Oregon (AWS us-west-2, about 230 ms per TCP connect) to a 4-vCPU instabox VM in Frankfurt. 2,047-file repo with one 0.1 s test, medians of 5. The first sync of a new repo takes 10.4 s."
 }

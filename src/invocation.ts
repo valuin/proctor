@@ -1,8 +1,7 @@
 // What a command line means to proctor: which tool it starts, the package script it runs
 // and the lane its name implies. `invocationOf` reads the words once; everything after
-// reads the fields. The tables below are the only list of the tools and scripts proctor
-// knows by name, and the `bun` shim routes exactly what `routed` says (test/shim.test.ts
-// runs the shim against them).
+// reads the fields. The tables below name the tools and scripts proctor gives a lane to;
+// the pass cache keeps its own lists (cas.ts).
 //
 // Lanes go by `tool`, the same name on every OS (`tsc.cmd` is `tsc`). Routing and the pass
 // cache go by `exe`, the file the OS runs: only Windows ignores case and extension.
@@ -30,23 +29,15 @@ export type Invocation = {
   launches: { tool: string; exe: string; at: number; pinned: boolean } | undefined;
   /** The lane the command's name implies, before `PROCTOR_LANE`, the repository's lanes and run history. */
   namedLane: Lane;
-  /** An end-to-end suite: an `e2e` or `e2e:*` script (not `*:serve`, which only starts servers), or `playwright test`. */
+  /** An end-to-end suite: an `e2e` or `e2e:*` script (not `*:serve`, which only starts servers), `bun [run] .../run-e2e.ts`, or `playwright test`. */
   e2e: boolean;
-  /**
-   * Whether the `bun` shim (installed as `bun`, `bunx` and `npx`) sends the command to
-   * `proctor run`: `bun test`, a verification script, or a tool from the table through
-   * `bun x`, `bunx` or `npx`. Watch mode and UIs go straight to the tool.
-   */
-  routed: boolean;
 };
 
 type ToolRule = {
   lane: Lane;
-  /** The subcommand the tool must be given for the shim to route it; any when unset. */
-  routedWith?: string;
 };
 
-/** Tools proctor gives a lane to. The shim routes them when started directly or through a launcher. */
+/** Tools proctor gives a lane to. */
 export const TOOLS: ReadonlyMap<string, ToolRule> = new Map<string, ToolRule>([
   ["tsc", { lane: "fast" }],
   ["tsgo", { lane: "fast" }],
@@ -58,42 +49,30 @@ export const TOOLS: ReadonlyMap<string, ToolRule> = new Map<string, ToolRule>([
   ["knip", { lane: "fast" }],
   ["vitest", { lane: "heavy" }],
   ["jest", { lane: "heavy" }],
-  // Its other commands install browsers or serve a report.
-  ["playwright", { lane: "heavy", routedWith: "test" }],
+  ["playwright", { lane: "heavy" }],
 ]);
 
 type ScriptRule = {
   lane: Lane;
   /** Also covers `<name>:*` scripts. */
   family: boolean;
-  /** `bun run <script>` goes through the shim to proctor. */
-  routed: boolean;
 };
 
 /** Package scripts proctor knows by name. */
 export const SCRIPTS: ReadonlyMap<string, ScriptRule> = new Map<string, ScriptRule>([
-  ["check", { lane: "fast", family: true, routed: true }],
-  ["lint", { lane: "fast", family: true, routed: true }],
-  ["typecheck", { lane: "fast", family: true, routed: true }],
-  ["knip", { lane: "fast", family: false, routed: true }],
-  ["format", { lane: "fast", family: false, routed: false }],
-  ["oxlint", { lane: "fast", family: false, routed: false }],
-  ["tsrs", { lane: "fast", family: false, routed: false }],
-  ["tsgo", { lane: "fast", family: false, routed: false }],
-  ["tsc", { lane: "fast", family: false, routed: false }],
-  ["test", { lane: "heavy", family: true, routed: true }],
-  ["e2e", { lane: "heavy", family: true, routed: true }],
-  ["build", { lane: "heavy", family: true, routed: true }],
+  ["check", { lane: "fast", family: true }],
+  ["lint", { lane: "fast", family: true }],
+  ["typecheck", { lane: "fast", family: true }],
+  ["knip", { lane: "fast", family: false }],
+  ["format", { lane: "fast", family: false }],
+  ["oxlint", { lane: "fast", family: false }],
+  ["tsrs", { lane: "fast", family: false }],
+  ["tsgo", { lane: "fast", family: false }],
+  ["tsc", { lane: "fast", family: false }],
+  ["test", { lane: "heavy", family: true }],
+  ["e2e", { lane: "heavy", family: true }],
+  ["build", { lane: "heavy", family: true }],
 ]);
-
-/**
- * A script ending in one of these watches files or runs a service (`test:pg:up`), not a check:
- * caching its exit or running it on a remote machine would skip the real work.
- */
-export const SERVICE_SUFFIXES: readonly string[] = [":watch", ":up", ":down", ":status", ":start", ":stop"];
-
-/** Watch mode and UIs never finish, so they aren't runs to time. */
-const ENDLESS_FLAGS = new Set(["--watch", "--watchAll", "--hot", "--ui"]);
 
 const PACKAGE_MANAGERS = new Set(["bun", "npm", "pnpm", "yarn"]);
 const LAUNCHERS = new Set(["bunx", "npx"]);
@@ -110,8 +89,7 @@ export function invocationOf(argv: string[], platform: NodeJS.Platform = process
     ? inFamily(script.name, "e2e") && !script.name.endsWith(":serve")
     : launches?.tool === "playwright" && argv[launches.at + 1] === "test");
   const exe = exeName(argv[0] ?? "", platform);
-  const routed = routedOf(argv, exe, sub, script, platform, wrapper);
-  return { argv, tool, exe, sub, script, launches, namedLane: namedLaneOf(tool, sub, script, launches), e2e, routed };
+  return { argv, tool, exe, sub, script, launches, namedLane: namedLaneOf(tool, sub, script, launches), e2e };
 }
 
 /** The name a command word goes by: its last path segment (after `/` or `\`), lowercased, without a Windows launcher extension. */
@@ -183,25 +161,6 @@ function namedLaneOf(tool: string, sub: string, script: Invocation["script"], la
   if (launched) return launched.lane;
   if (!PACKAGE_MANAGERS.has(tool) || sub === "test") return "heavy";
   return (script && scriptRule(script.name)?.lane) ?? "heavy";
-}
-
-function routedOf(argv: string[], exe: string, sub: string, script: Invocation["script"], platform: NodeJS.Platform, wrapper: boolean): boolean {
-  if (argv.slice(1).some((word) => ENDLESS_FLAGS.has(word))) return false;
-  // The shim's own reading of the tool, which `launches` improves on: the first word after
-  // `bunx`/`npx` that isn't a flag (a `--package` value too), and the word right after `bun x`.
-  const toolAt = LAUNCHERS.has(exe)
-    ? argv.findIndex((word, i) => i > 0 && !word.startsWith("-"))
-    : exe === "bun" && (sub === "x" || sub === "exec")
-      ? 2
-      : undefined;
-  if (toolAt !== undefined) {
-    const rule = TOOLS.get(exeName(argv[toolAt] ?? "", platform));
-    return toolAt > 0 && rule !== undefined && (rule.routedWith === undefined || argv[toolAt + 1] === rule.routedWith);
-  }
-  if (exe !== "bun") return false;
-  if (wrapper || sub === "test") return true;
-  const name = script?.name;
-  return name !== undefined && Boolean(scriptRule(name)?.routed) && !SERVICE_SUFFIXES.some((suffix) => name.endsWith(suffix));
 }
 
 /** The script a plain `<package manager> run <script>` names, with no `--filter`. */

@@ -6,7 +6,7 @@ description: >-
 
 # proctor
 
-proctor sits in front of `bun`, `bunx` and `npx` through shims on `PATH`. Every check goes through one queue per machine: fast checks (lint, typecheck) get their own lane so they never wait behind tests, heavy runs share a budget sized from cores and memory pressure, and a pass already seen in another worktree replays in under 0.1 s. The README (`$(npm root -g)/@valuinn/proctor/README.md`, or github.com/valuin/proctor) is the reference for every variable; this skill is the setup path and the habits that keep a busy machine healthy.
+proctor sits in front of `bun`, `bunx` and `npx` through shims on `PATH`. Every check goes through one queue per machine: fast checks (lint, typecheck) get their own lane so they never wait behind tests, heavy runs share a budget sized from cores and memory pressure, and a pass already seen in another worktree replays in under 0.1 s. The README (`$(npm root -g)/@valuinn/proctor/README.md`, or github.com/valuin/proctor) is the reference; this skill is the setup path and the habits that keep a busy machine healthy.
 
 Pick the branch from what the person asked:
 
@@ -61,7 +61,7 @@ These habits are what keep several agents on one machine from undoing each other
 - **Read replays for what they are.** A cached pass prints the earlier run's output and logs `cas: hit`. To make a run real: `proctor run --no-cas -- <command>`, or `--tier gate` for the final check before a merge (gates never replay). The cache key covers the working tree, HEAD, gitignored inputs, the tool's version and the environment.
 - **Find the failure, not the scrollback.** `proctor last-fail` prints this worktree's newest failed run and the command to rerun it. `proctor report` shows hit rate and time saved; `proctor status` shows what's running per lane.
 - **Time things as jobs.** For a benchmark, `proctor run --no-cas -- <command>` and read `ms` (run time) and `waitMs` (queue wait) from the run's line in `runs.jsonl`. If a timing tool sets per-run environment variables (hyperfine sets `HYPERFINE_ITERATION` and `HYPERFINE_RANDOMIZED_ENVIRONMENT_OFFSET`), unset them, because the environment is part of the cache key and every run becomes a miss.
-- **Suites started outside a shim** can share the budget with `takeSlot` from `@valuinn/proctor` (see the README).
+- **Suites started outside a shim** can take turns among themselves with `takeSlot` from `@valuinn/proctor`, whose slots are separate from `proctor run`'s (see the README).
 
 ## Remote host
 

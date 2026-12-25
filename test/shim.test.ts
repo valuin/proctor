@@ -4,7 +4,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSy
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { invocationOf, SCRIPTS, SERVICE_SUFFIXES, TOOLS } from "../src/invocation.ts";
+import { invocationOf, SCRIPTS, TOOLS } from "../src/invocation.ts";
 
 const shims = path.join(import.meta.dir, "..", "shims");
 let home: string;
@@ -15,7 +15,7 @@ beforeEach(() => {
   project = mkdtempSync(path.join(tmpdir(), "proctor-project-"));
   writeFileSync(
     path.join(project, "package.json"),
-    JSON.stringify({ scripts: { check: "bun run lint", lint: "echo linted", build: "echo built", dev: "echo served" } }),
+    JSON.stringify({ scripts: { check: "bun run lint", lint: "echo linted", build: "echo built" } }),
   );
   // Stand-ins for the real tools, so a routing test reads back the arguments the tool was given.
   tools = mkdtempSync(path.join(tmpdir(), "proctor-tools-"));
@@ -46,13 +46,6 @@ const logged = () => {
   const file = path.join(home, "runs.jsonl");
   return existsSync(file) ? readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
 };
-
-test("anything that isn't a verification script goes straight to bun", () => {
-  const result = bun(["run", "dev"]);
-  expect(result.stdout).toContain("served");
-  expect(result.status).toBe(0);
-  expect(logged()).toEqual([]);
-});
 
 test("a Bun browser wrapper is a gate only in command position", () => {
   for (const args of [["scripts/run-e2e.ts"], ["run", "./scripts/run-e2e.ts"], ["helper.ts", "scripts/run-e2e.ts"]]) {
@@ -88,6 +81,7 @@ test.each([
 
 test.each([
   ["bun", ["install"]],
+  ["bun", ["test", "--watch"]],
   ["bun", ["run", "dev"]],
   ["bun", ["run", "build:watch"]],
   ["bun", ["run", "test:pg:up"]],
@@ -121,10 +115,24 @@ test("inside a proctor job nothing is logged again", () => {
   expect(logged()).toEqual([]);
 });
 
-test("watch mode goes straight to bun", () => {
-  bun(["test", "--watch", "--help"]);
-  expect(logged()).toEqual([]);
-});
+// A `:watch` script watches and the others run a service (`test:pg:up`), not a check.
+const SERVICE_SUFFIXES = [":watch", ":up", ":down", ":status", ":start", ":stop"];
+
+/** The routing table: `bun test`, a verification script, or a tool through `bun x`, `bunx` or `npx`; never watch mode or a UI. */
+function routes(name: string, args: string[]): boolean {
+  if (args.some((word) => ["--watch", "--watchAll", "--hot", "--ui"].includes(word))) return false;
+  const [sub = ""] = args;
+  // `bunx` and `npx` take the first word that isn't a flag, and `bun x` the word right after it.
+  const toolAt = name !== "bun" ? args.findIndex((word) => !word.startsWith("-")) : sub === "x" || sub === "exec" ? 1 : undefined;
+  if (toolAt !== undefined) {
+    const tool = args[toolAt]?.split("/").at(-1) ?? "";
+    // Playwright's other commands install browsers or serve a report.
+    return toolAt >= 0 && TOOLS.has(tool) && (tool !== "playwright" || args[toolAt + 1] === "test");
+  }
+  const script = invocationOf([name, ...args]).script?.name ?? "";
+  if (sub === "test" || /(^|\/)run-e2e\.ts$/.test(script || sub)) return true;
+  return /^((check|lint|typecheck|test|e2e|build)(:|$)|knip$)/.test(script) && !SERVICE_SUFFIXES.some((suffix) => script.endsWith(suffix));
+}
 
 test("the shim routes exactly what the rule table says, for every tool and script in it", { timeout: 60_000 }, async () => {
   // A copy of the shim whose `node` is a stand-in, so a routed command prints "routed" without starting proctor.
@@ -200,13 +208,13 @@ test("the shim routes exactly what the rule table says, for every tool and scrip
       const batch = cases.slice(i, i + 16);
       const said = await Promise.all(batch.map(shimSays));
       batch.forEach(([name, args], j) => {
-        const table = invocationOf([name, ...args]).routed;
+        const table = routes(name, args);
         if (said[j] !== table) disagree.push(`${name} ${args.join(" ")}: shim ${said[j]}, table ${table}`);
       });
     }
     expect(disagree).toEqual([]);
     // The corpus reaches both answers, so a shim that always says one thing cannot pass.
-    expect(cases.filter(([name, args]) => invocationOf([name, ...args]).routed).length).toBeGreaterThan(50);
+    expect(cases.filter(([name, args]) => routes(name, args)).length).toBeGreaterThan(50);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

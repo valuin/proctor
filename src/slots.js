@@ -15,14 +15,8 @@ import * as v from "valibot";
 
 import { acquire, liveLeases, waitForDirChange } from "./lease.js";
 
-/**
- * Where every suite's slots live, so suites from different repositories share one budget.
- * proctor 0.1.0 kept slots of another shape in `proctor-e2e-slots`; a separate root keeps
- * either version from clearing the other's live slots while both are installed.
- */
 export const SLOTS_ROOT = path.join(tmpdir(), "proctor-slots");
 
-/** A quarter of the cores, at most 4. */
 export const defaultSlotCount = () => Math.max(1, Math.min(4, availableParallelism() >> 2));
 
 const DEFAULT_PRIORITY_MS = 30_000;
@@ -56,7 +50,6 @@ export function effectivePriority(entry, now) {
  */
 function readQueue(queueDir, now) {
   const entries = liveLeases(queueDir, (name) => name.endsWith(".json"))
-    .map(({ lease }) => lease)
     .filter((lease) => v.is(Waiter, lease))
     .map(({ id, priority, enqueuedAt }) => ({ id, priority, enqueuedAt, score: effectivePriority({ priority, enqueuedAt }, now) }));
   entries.sort((a, b) => a.score - b.score || a.enqueuedAt - b.enqueuedAt || a.id.localeCompare(b.id));
@@ -64,7 +57,6 @@ function readQueue(queueDir, now) {
 }
 
 /**
- * Returns true if any live waiter is currently queued in `root`.
  * @param {string} [root]
  * @returns {boolean}
  */
@@ -73,7 +65,6 @@ export function hasQueuedWaiters(root = SLOTS_ROOT) {
 }
 
 /**
- * Counts currently held live slots (`slot-*`) in `root`.
  * @param {string} [root]
  * @returns {number}
  */
@@ -87,9 +78,6 @@ export function countHeldSlots(root = SLOTS_ROOT) {
 const noSlot = Object.assign(() => {}, { adopt: () => {} });
 
 /**
- * Waits for one of `count` slots (default `defaultSlotCount()`; 0 turns the
- * budget off) and returns its release. Pass `priority` (estimated work in ms,
- * lower runs first) for SRPT ordering with anti-starvation aging.
  * @param {{ count?: number | (() => number), root?: string, priority?: number, ready?: () => boolean }} [options]
  * Every held slot counts against `count`, also one above a cap that has since shrunk.
  * @returns {Promise<SlotRelease>}
@@ -110,30 +98,21 @@ export async function takeSlot({ count = defaultSlotCount(), root = SLOTS_ROOT, 
     registered?.();
     registered = undefined;
   };
-  const onExit = () => unregister();
 
   try {
     for (;;) {
       const n = countNow();
       const now = Date.now();
       const queue = readQueue(queueDir, now);
-      const myRank = registered ? queue.findIndex((e) => e.id === id) : -1;
+      const rank = queue.findIndex((e) => e.id === id);
       const myScore = effectivePriority({ priority: normalizedPriority, enqueuedAt }, now);
       const freeEst = Math.max(0, n - countHeldSlots(root));
 
       // Only contend for a slot if no strictly higher-priority live waiter is ahead of us
       // (or there are enough free slots for everyone ahead of us too).
-      let canTry = false;
-      if (queue.length === 0) {
-        canTry = true;
-      } else if (registered && myRank >= 0) {
-        canTry = myRank === 0 || myRank < freeEst;
-      } else {
-        const ahead = queue.filter((e) => e.score < myScore).length;
-        canTry = ahead === 0 || ahead < freeEst;
-      }
+      const ahead = rank >= 0 ? rank : queue.filter((e) => e.score < myScore).length;
 
-      if (canTry && freeEst > 0 && (!ready || ready())) {
+      if (ahead < freeEst && (!ready || ready())) {
         // Start at a random slot so equal-priority waiters don't all race for slot 0.
         const offset = Math.floor(Math.random() * n);
         for (let i = 0; i < n; i++) {
@@ -155,13 +134,13 @@ export async function takeSlot({ count = defaultSlotCount(), root = SLOTS_ROOT, 
         const data = { id, priority: normalizedPriority, enqueuedAt };
         const waiter = acquire(waiterFile, data);
         registered = waiter.held ? waiter.release : () => {};
-        process.once("exit", onExit);
+        process.once("exit", unregister);
       }
 
       await waitForDirChange(root, 40 + Math.random() * 40);
     }
   } finally {
-    process.off("exit", onExit);
+    process.off("exit", unregister);
     unregister();
   }
 }

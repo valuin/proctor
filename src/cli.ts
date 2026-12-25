@@ -1,12 +1,4 @@
 #!/usr/bin/env node
-// proctor run [--lane fast|heavy] [--tier inner|gate] [--no-cas] [--remote] [--] <command...>
-// proctor status
-// proctor report [--since <date>]
-// proctor sweep [--dry-run] [--max-age <minutes>] [--quiet]
-// proctor cas <stats|clear>
-// proctor warm [list|stop [<name>] [--force]]
-// proctor last-fail
-import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { availableParallelism, loadavg, tmpdir } from "node:os";
 import path from "node:path";
@@ -16,7 +8,7 @@ import * as v from "valibot";
 import type { ExpandedBunTest, WorkspaceTestTarget } from "./bun-test.ts";
 import { casEligible, casKeyFromSnapshot, clearVerdicts, computeCasKey, tierOf, type VerdictKey, verdictsDir, verdictStats } from "./cas.ts";
 import type { CompoundPlan } from "./compound.ts";
-import { readPackage, type SplitScript } from "./command.ts";
+import { plain, readPackage, type SplitScript } from "./command.ts";
 import { type CasMode, configOf, GateTier, Lane, type Role } from "./config.ts";
 import { runtimeVersionOf, worktreeSnapshot } from "./hash.ts";
 import { type Invocation, invocationOf } from "./invocation.ts";
@@ -47,7 +39,7 @@ import { backgroundCount, bunParallelFor, pgliteSnapEnabled, sampleMemoryPressur
 import type { RemoteReason } from "./remote.ts";
 import type { ShardRun } from "./split.ts";
 import type { FileHasher, FileVerdict, JunitFileResult } from "./rts.ts";
-import type { GitPlace } from "./runs.ts";
+import type { Arm, GitPlace } from "./runs.ts";
 import {
   admissionLaneOf,
   commandFor,
@@ -187,10 +179,10 @@ async function run(raw: string[]) {
     if (!explicitGate && cfg.PROCTOR_RTS && cfg.PROCTOR_E2E_RTS && !expandedPw.explicitSpecs.length && !expandedPw.hasGrep && !expandedPw.hasShard && !expandedPw.isInteractiveOrList) {
       const manifest = pwMod.loadE2eManifest(home, place.worktree, place.repo);
       if (manifest) {
-        const decision = pwMod.selectE2eSpecs({ changed: pwMod.changedFilesInWorktree(place.worktree), manifest, explicitGate });
+        const decision = pwMod.selectE2eSpecs({ changed: pwMod.changedFilesInWorktree(place.worktree), manifest });
         if (decision.kind === "skip") {
           if (!quiet()) process.stderr.write(`[proctor-e2e] skipped (${decision.reason})\n`);
-          appendLog({ v: 1, at: new Date().toISOString(), cmd, argv: inv.argv, cwd, worktree: place.worktree, repo: place.repo, role: roleOf(place), lane: opts.lane ?? "heavy", tier, cas: "skip", e2eRts: "skip", waitMs: 0, ms: 0, exit: 0, signal: null });
+          appendLog({ ...runHead({ queued: new Date(), cmd, argv: inv.argv, cwd, place, role: roleOf(place), lane: opts.lane ?? "heavy", tier }), cas: "skip", e2eRts: "skip", waitMs: 0, ms: 0, exit: 0, signal: null });
           process.exit(0);
         }
         if (decision.kind === "subset") {
@@ -271,9 +263,8 @@ async function run(raw: string[]) {
 
   if (place?.worktree && (configOf().PROCTOR_REMOTE || opts.remote)) {
     const { remoteIsIdle, remoteReasonOf, remoteCooldown } = await import("./remote.ts");
-    // Remote lane: a job asked for with --remote, an e2e run of a listed repo, or a heavy job that
-    // would wait here (or that an idle host can take), runs on
-    // PROCTOR_REMOTE instead, before any local warm service, RTS, CAS or slot is taken for it.
+    // Remote lane (remote.ts): a job it picks runs on PROCTOR_REMOTE, before any local warm
+    // service, RTS, CAS or slot is taken for it.
     const { PROCTOR_REMOTE: program, PROCTOR_REMOTE_HOST: host } = configOf();
     const cooling = program && !opts.remote && remoteCooldown(home, program, host).active();
     if (cooling) job.remoteCooldown = true;
@@ -314,14 +305,12 @@ async function run(raw: string[]) {
 
   const wt: WorktreeJob = { ...job, place };
   const cfg = configOf();
-  // Parallel + per-step cached compound `&&` checks (e.g. `bun run check` -> `oxlint && oxfmt --check && tsrs --noEmit`).
   if (cfg.PROCTOR_COMPOUND && inv.exe === "bun" && inv.sub === "run" && inv.argv.length === 3) {
     const { expandCompoundCheck } = await import("./compound.ts");
     const compoundPlan = expandCompoundCheck({ inv, cwd });
     if (compoundPlan) return runCompound(wt, compoundPlan);
   }
   if (cfg.PROCTOR_RTS && cfg.PROCTOR_CAS !== "off") {
-    // Ekstazi per-file RTS for `bun test` and simple `bun run test*` scripts.
     if (job.eligible && inv.exe === "bun" && (inv.sub === "test" || inv.script !== undefined)) {
       const { expandBunTestCommand, expandBunWorkspaceTestCommand } = await import("./bun-test.ts");
       const expanded = expandBunTestCommand({ inv, cwd });
@@ -585,9 +574,6 @@ async function runOnHybrid(job: WorktreeJob): Promise<never> {
   process.exit(result.exit);
 }
 
-/**
- * Logs a replayed or joined pass and exits 0.
- */
 function exitReplayed(head: Record<string, unknown>, { waitMs, savedMs }: { waitMs: number; savedMs: number }): never {
   appendLog({ ...head, savedMs, ...replayTail(waitMs) });
   process.exit(0);
@@ -797,6 +783,7 @@ async function runRts(
       readFileVerdict,
       saveFileTimings,
       saveLastFailed,
+      shortHash,
       traceStableAcrossRun,
       writeFileTrace,
       writeFileVerdict,
@@ -814,7 +801,7 @@ async function runRts(
   if (files.length === 0) return { outcome: "no-files" };
 
   const replaying = casMode === "on" || casMode === "force";
-  const repoId = place.repo || path.basename(worktree);
+  const repoId = place.repo;
   const effectiveEnv = { ...process.env, ...expanded.scriptEnv };
   const preHasher = sharedHasher ?? new FileHasherCtor(worktree);
   const baseContextHash = await computeBaseContextHash({
@@ -939,7 +926,6 @@ async function runRts(
   const totals = { ran: 0, joined: 0, verified: 0, mismatches: 0, stored: 0, changed: 0, waitMs: 0, execMs: 0 };
   const passedFiles: string[] = [];
   const failedFiles: string[] = [];
-  let failFastSkipped = 0;
   let finalExit: number | null = 0;
   let finalSignal: NodeJS.Signals | null = null;
   let tee: Tee | undefined;
@@ -993,6 +979,10 @@ async function runRts(
     const junitPath = path.join(scratchDir, "junit.xml");
     mkdirSync(traceDir, { recursive: true });
     const cwdRelOf = (file: string) => path.relative(realCwd, path.join(worktree, file)).split(path.sep).join("/");
+    const argOf = (file: string) => {
+      const rel = cwdRelOf(file);
+      return rel.startsWith(".") ? rel : `./${rel}`;
+    };
     const baseSpawnEnv = {
       ...effectiveEnv,
       ...jobEnv({ lane: batchLane, tier, goThreads, goMemLimit, workers: shardCount > 1 ? shardCount : parallel }),
@@ -1004,11 +994,11 @@ async function runRts(
 
     let code: number | null = 0;
     let signal: NodeJS.Signals | null = null;
-    let shardedResult: { passed: boolean; tests: number; assertions: number; skipped: number; serialMs: number; trace?: import("./rts.ts").FileTrace } | undefined;
+    let shardedResult: { passed: boolean; tests: number; assertions: number; skipped: number; ms: number; trace?: import("./rts.ts").FileTrace } | undefined;
 
     if (shardCount > 1 && singleFile) {
       const rel = cwdRelOf(singleFile.file);
-      const argRel = rel.startsWith(".") ? rel : `./${rel}`;
+      const argRel = argOf(singleFile.file);
       const shardRuns = await Promise.all(
         Array.from({ length: shardCount }, async (_, sIdx) => {
           const sTrace = path.join(scratchDir, `traces-${sIdx}`);
@@ -1031,12 +1021,12 @@ async function runRts(
             tee,
             env: { ...baseSpawnEnv, PROCTOR_TRACE_DIR: sTrace, PROCTOR_FILE_SHARD: `${sIdx}/${shardCount}` },
           });
-          return { sIdx, sTrace, sJunit, ...res };
+          return { sTrace, sJunit, ...res };
         }),
       );
       let tests = 0, assertions = 0, skipped = 0, serialMs = 0, allPassed = true;
       const shardTraces: import("./rts.ts").FileTrace[] = [];
-      const traceKey = createHash("sha256").update(singleFile.file).digest("hex").slice(0, 24);
+      const traceKey = shortHash(singleFile.file);
       for (const sr of shardRuns) {
         if (sr.signal) signal ??= sr.signal;
         if (sr.code !== 0 && code === 0) code = sr.code;
@@ -1058,7 +1048,7 @@ async function runRts(
         tests,
         assertions,
         skipped,
-        serialMs: Math.max(serialMs, singleEstMs),
+        ms: Math.max(serialMs, singleEstMs),
         trace: shardTraces.length === shardCount ? mergeFileTraces(singleFile.file, shardTraces) : undefined,
       };
     } else {
@@ -1071,10 +1061,7 @@ async function runRts(
         "--reporter=junit",
         `--reporter-outfile=${junitPath}`,
         ...expanded.passThroughFlags,
-        ...batch.map((item) => {
-          const rel = cwdRelOf(item.file);
-          return rel.startsWith(".") ? rel : `./${rel}`;
-        }),
+        ...batch.map((item) => argOf(item.file)),
       ];
       const command = commandFor(bunArgv, role, slot.arm);
       last = { slot, parallel, clamped: command !== bunArgv };
@@ -1104,7 +1091,8 @@ async function runRts(
     for (const item of batch) {
       const cwdRel = cwdRelOf(item.file);
       const j = junitMap.get(item.file) ?? junitMap.get(cwdRel) ?? junitMap.get(`./${cwdRel}`);
-      const filePassed = shardedResult ? shardedResult.passed : Boolean(j ? j.passed : code === 0 && junitMap.size === 0);
+      const r = shardedResult ?? j;
+      const filePassed = Boolean(r ? r.passed : code === 0 && junitMap.size === 0);
 
       const verifiedHit = verifySet.get(item.file);
       if (verifiedHit && code !== null) {
@@ -1119,12 +1107,11 @@ async function runRts(
         continue;
       }
       passedFiles.push(item.file);
-      if (shardedResult) timingUpdates[item.file] = shardedResult.serialMs;
-      else if (j) timingUpdates[item.file] = j.ms;
+      if (r) timingUpdates[item.file] = r.ms;
 
-      const traceKey = createHash("sha256").update(item.file).digest("hex").slice(0, 24);
+      const traceKey = shortHash(item.file);
       const emittedPath = path.join(traceDir, `${traceKey}.json`);
-      const trace = casMode === "off" ? undefined : shardedResult ? shardedResult.trace : readJson(emittedPath, FileTrace);
+      const trace = shardedResult ? shardedResult.trace : readJson(emittedPath, FileTrace);
       if (trace?.file !== item.file) continue;
       try {
         let finalKey: VerdictKey | undefined;
@@ -1143,14 +1130,14 @@ async function runRts(
           file: item.file,
           repo: place.repo,
           exit: 0,
-          ms: shardedResult ? shardedResult.serialMs : j?.ms ?? ms,
-          tests: shardedResult ? shardedResult.tests : j?.tests ?? 0,
-          assertions: shardedResult ? shardedResult.assertions : j?.assertions ?? 0,
-          skipped: shardedResult ? shardedResult.skipped : j?.skipped ?? 0,
+          ms: r?.ms ?? ms,
+          tests: r?.tests ?? 0,
+          assertions: r?.assertions ?? 0,
+          skipped: r?.skipped ?? 0,
         });
         totals.stored++;
       } catch {
-        // A key that cannot be computed leaves the file uncached.
+        // A key that cannot be computed, or a failed write, leaves the file uncached.
       }
     }
 
@@ -1168,7 +1155,7 @@ async function runRts(
     const estMs = prevFailed.reduce((s, item) => s + (timings[item.file] ?? 2_000), 0);
     await runBatch(prevFailed, estMs);
     if (failedFiles.length > 0 || finalSignal) {
-      failFastSkipped = pendingMisses.length;
+      const failFastSkipped = pendingMisses.length;
       pendingMisses = [];
       pendingVerify = [];
       if (!quiet() && failFastSkipped > 0) {
@@ -1483,7 +1470,6 @@ async function runVitest(
     configOf().PROCTOR_VITEST_DAEMON &&
     expanded.runtime === "node" &&
     vitestVer.major >= 3 &&
-    Boolean(selection.snapshot) &&
     expanded.passThroughFlags.every((f) => f === "--passWithNoTests" || f.startsWith("--maxWorkers=") || f.startsWith("--max-workers="));
 
   if (canUseDaemon && selection.snapshot) {
@@ -1703,17 +1689,17 @@ function report(argv: string[]) {
   }
   if (casHits.length + casMisses.length + verified.length > 0) console.log("");
 
-  const groups = new Map<string, Record<string, number[]>>();
+  const groups = new Map<string, Record<Arm, number[]>>();
   for (const row of rows) {
     if (row.role === "fg" && row.activeBg === 0 && !row.lane) continue;
     const key = `${row.repo ?? "-"}  ${row.lane ?? "legacy"}  ${row.role}  ${row.cmd}`;
     const arms = groups.get(key) ?? { none: [], clamp: [] };
-    arms[row.arm ?? "none"]?.push((row.ms ?? 0) / 1000);
+    arms[row.arm ?? "none"].push((row.ms ?? 0) / 1000);
     groups.set(key, arms);
   }
   console.log("repo  lane  role  command | unclamped n p50 p90 | clamped n p50 p90");
   const cell = (vals: number[]) => (vals.length ? `${vals.length} ${quantile(vals, 0.5).toFixed(1)}s ${quantile(vals, 0.9).toFixed(1)}s` : "0 - -");
-  for (const [key, arms] of [...groups].sort()) console.log(`${key} | ${cell(arms.none ?? [])} | ${cell(arms.clamp ?? [])}`);
+  for (const [key, arms] of [...groups].sort()) console.log(`${key} | ${cell(arms.none)} | ${cell(arms.clamp)}`);
 }
 
 async function status() {
@@ -1818,8 +1804,7 @@ function lastFailCmd() {
   if (passedSince) console.log("It has passed since.");
   for (const file of row.rts?.failed ?? []) console.log(`  failed: ${file}`);
   if (row.logPath && existsSync(row.logPath)) {
-    const lines = readFileSync(row.logPath, "utf8")
-      .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "")
+    const lines = plain(readFileSync(row.logPath, "utf8"))
       .split("\n")
       .filter((line) => FAILURE_LINE.test(line))
       .map((line) => line.trim());
@@ -1845,7 +1830,7 @@ else if (command === "vitest-daemon") await (await import("./vitest-daemon.ts"))
 else if (command === "last-fail") lastFailCmd();
 else {
   console.error(
-    "usage: proctor run [--lane fast|heavy] [--tier inner|gate] [--no-cas] [--remote] [--] <command...> | proctor status | proctor report | proctor sweep | proctor cas <stats|clear> | proctor warm [list|stop] | proctor shadow [dir|stop] | proctor last-fail",
+    "usage: proctor run [--lane fast|heavy] [--tier inner|gate] [--no-cas] [--remote] [--hybrid] [--] <command...> | proctor status | proctor report | proctor sweep | proctor cas <stats|clear> | proctor warm [list|stop] | proctor shadow [dir|stop] | proctor last-fail",
   );
   process.exit(2);
 }

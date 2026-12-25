@@ -9,10 +9,9 @@
 use windows_sys::Win32::Foundation::{BOOL, TRUE};
 use windows_sys::Win32::System::Console::{
     AttachConsole, FreeConsole, GenerateConsoleCtrlEvent, GetConsoleCP, GetStdHandle,
-    SetConsoleCtrlHandler, SetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    SetConsoleCtrlHandler, SetStdHandle, CTRL_BREAK_EVENT, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+    STD_OUTPUT_HANDLE,
 };
-
-const CTRL_BREAK_EVENT: u32 = 1;
 
 unsafe extern "system" fn ignore(_ctrl_type: u32) -> BOOL {
     TRUE
@@ -30,24 +29,22 @@ pub fn has_console() -> bool {
 }
 
 /// Sends `CTRL_BREAK_EVENT` to process group `group`. When the helper has no console, attaches to
-/// the console of the first of `members` (the job's processes) that still runs. Returns whether
-/// the event was sent.
-pub fn send_break(group: u32, members: &[u32]) -> bool {
+/// the console of the first of `members` (the job's processes) that still runs.
+pub fn send_break(group: u32, members: &[u32]) {
     if unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, group) } != 0 {
-        return true;
+        return;
     }
     if has_console() {
         // The tree shares the helper's console, and the event still failed.
-        return false;
+        return;
     }
     let std_handles = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
     let saved = std_handles.map(|which| unsafe { GetStdHandle(which) });
-    let mut sent = false;
     for &pid in std::iter::once(&group).chain(members) {
         if unsafe { AttachConsole(pid) } == 0 {
             continue;
         }
-        sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, group) } != 0;
+        unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, group) };
         unsafe { FreeConsole() };
         break;
     }
@@ -55,5 +52,4 @@ pub fn send_break(group: u32, members: &[u32]) -> bool {
     for (which, handle) in std_handles.into_iter().zip(saved) {
         unsafe { SetStdHandle(which, handle) };
     }
-    sent
 }

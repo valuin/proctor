@@ -7,7 +7,7 @@ import * as v from "valibot";
 
 import type { TestRunner } from "./bun-test.ts";
 import { computeCasKey, envForKey, VerdictKey, verdictKeyOf } from "./cas.ts";
-import { configOf, type GateTier } from "./config.ts";
+import type { GateTier } from "./config.ts";
 import { collectStaticNamedExports, decomposeExportHashes } from "./export-hash.ts";
 import { isTsModule, LOCKFILES, runtimeVersionOf, StatCache } from "./hash.ts";
 import type { Invocation } from "./invocation.ts";
@@ -44,12 +44,7 @@ export type JunitFileResult = {
   file: string; tests: number; assertions: number; failures: number; errors: number; skipped: number; ms: number; passed: boolean;
 };
 
-const shortHash = (s: string): string => createHash("sha256").update(s).digest("hex").slice(0, 24);
-
-export function rtsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  const config = configOf(env);
-  return config.PROCTOR_RTS && config.PROCTOR_CAS !== "off";
-}
+export const shortHash = (s: string): string => createHash("sha256").update(s).digest("hex").slice(0, 24);
 
 /** Per-run memoized file SHA-256 and directory-listing cache backed by persistent `StatCache`. */
 export class FileHasher {
@@ -270,8 +265,8 @@ export function readFileTrace(casDir: string, repoId: string, relFile: string, s
   const trace = readJson(tracePath(casDir, repoId, relFile, scope), FileTrace);
   return trace?.file === relFile ? trace : undefined;
 }
-export function writeFileTrace(casDir: string, repoId: string, trace: FileTrace, scope?: string): boolean {
-  try { writeAtomic(tracePath(casDir, repoId, trace.file, scope), JSON.stringify(trace)); return true; } catch { return false; }
+export function writeFileTrace(casDir: string, repoId: string, trace: FileTrace, scope?: string): void {
+  writeAtomic(tracePath(casDir, repoId, trace.file, scope), JSON.stringify(trace));
 }
 
 /** Merges traces collected across concurrent intra-file shards into one sound file trace. */
@@ -303,12 +298,8 @@ export function mergeFileTraces(file: string, traces: FileTrace[]): FileTrace {
   };
 }
 export const readFileVerdict = (casDir: string, verdictKey: VerdictKey): FileVerdict | undefined => readJson(verdictPath(casDir, verdictKey), FileVerdict);
-export function writeFileVerdict(casDir: string, verdictKey: VerdictKey, verdict: Omit<FileVerdict, "v" | "key" | "at"> & { at?: string }): boolean {
-  if (verdict.exit !== 0) return false;
-  try {
-    writeAtomic(verdictPath(casDir, verdictKey), JSON.stringify({ v: 1, key: verdictKey, ...verdict, at: verdict.at ?? new Date().toISOString() }));
-    return true;
-  } catch { return false; }
+export function writeFileVerdict(casDir: string, verdictKey: VerdictKey, verdict: Omit<FileVerdict, "v" | "key" | "at">): void {
+  writeAtomic(verdictPath(casDir, verdictKey), JSON.stringify({ v: 1, key: verdictKey, ...verdict, at: new Date().toISOString() }));
 }
 export const dropFileVerdict = (casDir: string, verdictKey: VerdictKey): void => rmSync(verdictPath(casDir, verdictKey), { force: true });
 
