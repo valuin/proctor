@@ -2,10 +2,6 @@
  * The process tree: a command and every process it starts. Stopping the tree stops all of them,
  * and the tree keeps running after the process that started it ends, so a job keeps its slot
  * when the scheduler is killed.
- *
- * POSIX: the command leads its own process group.
- * Windows: a detached `proctor-helper` holds a Job Object (kill on close, no breakaway) that the
- * command starts inside; see docs/helper-protocol.md.
  */
 import type { Readable } from "node:stream";
 
@@ -41,8 +37,6 @@ export type TreeOptions = {
   usage?: boolean;
   /** Asked while the tree runs: true puts its processes that macOS runs in the background back at normal priority. */
   lift?: (() => boolean) | undefined;
-  /** "background" runs the tree at lower CPU priority (macOS taskpolicy utility, Windows below normal). */
-  priority?: "normal" | "background";
 };
 
 /** Starts `argv` as a tree. Resolves `.cmd`/`.bat` and PATHEXT on Windows; never needs `shell: true`. */

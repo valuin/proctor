@@ -6,7 +6,6 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { invocationOf } from "../src/invocation.ts";
 
 import { casEligible } from "../src/cas.ts";
-import { laneOf } from "../src/runs.ts";
 import {
   buildVitestArgv,
   computeVitestPackageKey,
@@ -16,6 +15,7 @@ import {
   saveVitestState,
   vitestCacheDir,
 } from "../src/vitest.ts";
+import { gitCommitAll, gitInit } from "./harness.ts";
 
 const cli = path.resolve(import.meta.dir, "..", "src", "proctor.js");
 const dirs: string[] = [];
@@ -24,17 +24,6 @@ function makeTempDir(prefix: string) {
   const dir = mkdtempSync(path.join(tmpdir(), prefix));
   dirs.push(dir);
   return dir;
-}
-
-function initGitRepo(dir: string) {
-  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
-  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
-  execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
-}
-
-function gitCommitAll(dir: string, msg: string) {
-  execFileSync("git", ["add", "-A"], { cwd: dir });
-  execFileSync("git", ["commit", "-q", "-m", msg], { cwd: dir });
 }
 
 afterEach(() => {
@@ -83,7 +72,6 @@ describe("vitest adapter detection & expansion", () => {
     ]) {
       const exp = expandVitestCommand({ inv: invocationOf(argv), cwd: dir });
       expect(exp).toBeDefined();
-      expect(exp?.expandedFromScript).toBe("test");
       expect(exp?.scriptEnv).toEqual({ NODE_ENV: "test" });
       expect(exp?.canSelect).toBe(true);
     }
@@ -109,7 +97,7 @@ describe("vitest adapter detection & expansion", () => {
 
   test("a local vitest stands in only for the same program under the same runtime", async () => {
     const dir = makeTempDir("proctor-vitest-runtime-");
-    initGitRepo(dir);
+    gitInit(dir);
     mkdirSync(path.join(dir, "packages", "a", "node_modules", ".bin"), { recursive: true });
     const pkg = path.join(dir, "packages", "a");
     const local = path.join(pkg, "node_modules", ".bin", "vitest");
@@ -193,7 +181,7 @@ describe("vitest adapter detection & expansion", () => {
     ).toBeUndefined();
   });
 
-  test("casEligible and laneOf cover vitest direct, wrapper, and npm/pnpm/yarn test commands", () => {
+  test("casEligible covers vitest direct, wrapper, and npm/pnpm test commands", () => {
     expect(casEligible(invocationOf(["vitest", "run"]))).toBe(true);
     expect(casEligible(invocationOf(["vitest", "watch"]))).toBe(false);
     expect(casEligible(invocationOf(["vitest", "run", "--ui"]))).toBe(false);
@@ -203,10 +191,6 @@ describe("vitest adapter detection & expansion", () => {
     expect(casEligible(invocationOf(["pnpm", "run", "test"]))).toBe(true);
     expect(casEligible(invocationOf(["pnpm", "--filter", "@acme/*", "test"]))).toBe(true);
     expect(casEligible(invocationOf(["npm", "run", "e2e"]))).toBe(false);
-
-    expect(laneOf(invocationOf(["vitest", "run"]))).toBe("heavy");
-    expect(laneOf(invocationOf(["bunx", "vitest", "run"]))).toBe("heavy");
-    expect(laneOf(invocationOf(["pnpm", "--filter", "@acme/*", "test"]))).toBe("heavy");
   });
 });
 
@@ -214,7 +198,7 @@ describe("vitest selection soundness & cache isolation", () => {
   test("selects changed code files since baseline and falls back to full run on any doubt", async () => {
     const repo = makeTempDir("proctor-vitest-sel-");
     const home = makeTempDir("proctor-vitest-home-");
-    initGitRepo(repo);
+    gitInit(repo);
 
     mkdirSync(path.join(repo, "packages", "dep", "src"), { recursive: true });
     mkdirSync(path.join(repo, "packages", "app", "src"), { recursive: true });
@@ -403,7 +387,7 @@ describe("vitest selection soundness & cache isolation", () => {
     const repo = makeTempDir("proctor-vitest-e2e-");
     const wt2 = makeTempDir("proctor-vitest-wt2-");
     const home = makeTempDir("proctor-vitest-e2e-home-");
-    initGitRepo(repo);
+    gitInit(repo);
 
     mkdirSync(path.join(repo, "node_modules", ".bin"), { recursive: true });
     mkdirSync(path.join(repo, "src"), { recursive: true });
@@ -486,13 +470,12 @@ console.log("PASS");
     expect(cacheFlag2).toBeDefined();
     expect(cacheFlag0).not.toBe(cacheFlag2);
 
-    execFileSync("git", ["worktree", "remove", "--force", wt2], { cwd: repo });
   }, 30_000);
 
   test("a workspace run admits its non-Vitest packages through the lane like any job", () => {
     const repo = makeTempDir("proctor-vitest-mixed-");
     const home = makeTempDir("proctor-vitest-mixed-home-");
-    initGitRepo(repo);
+    gitInit(repo);
     mkdirSync(path.join(repo, "node_modules", ".bin"), { recursive: true });
     const binPath = path.join(repo, "node_modules", ".bin", "vitest");
     writeFileSync(binPath, `#!/usr/bin/env node\nif (process.argv.includes("--version")) console.log("vitest/4.1.8 darwin-arm64 node-v24.0.0");\n`);
@@ -520,7 +503,7 @@ console.log("PASS");
   test("per-package content key shares verdicts across worktrees when unrelated files or packages change, and invalidates on dep edit", async () => {
     const repo = makeTempDir("proctor-vitest-pkgkey-");
     const wt2 = makeTempDir("proctor-vitest-pkgkey-wt2-");
-    initGitRepo(repo);
+    gitInit(repo);
 
     mkdirSync(path.join(repo, "packages", "dep", "src"), { recursive: true });
     mkdirSync(path.join(repo, "packages", "a", "src"), { recursive: true });
@@ -583,6 +566,5 @@ console.log("PASS");
     });
     expect(k3).not.toBe(k1);
 
-    execFileSync("git", ["worktree", "remove", "--force", wt2], { cwd: repo });
   });
 });

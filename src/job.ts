@@ -9,15 +9,14 @@ import { fileURLToPath } from "node:url";
 
 import * as v from "valibot";
 
-import { dropVerdict, pruneLogs, readVerdict, runClaimFile, type VerdictKey, writeVerdict } from "./cas.ts";
-import { type CasMode, configOf, GateTier, Lane, Role } from "./config.ts";
+import { dropVerdict, MAX_VERDICT_STREAM_BYTES, pruneLogs, readVerdict, runClaimFile, type VerdictKey, writeVerdict } from "./cas.ts";
+import { type CasMode, configOf, GateTier, Lane, Role, proctorHome } from "./config.ts";
 import { acquire, liveLeases, type Lease, stillHeld, waitForDirChange } from "./lease.js";
 import { goMemLimitFor, processSnapshotAsync, qosLift, sampleMemoryPressure } from "./pressure.ts";
-import { proctorBuild, runId, Arm, armOf, type GitPlace, goThreadsFor, proctorHome, recordCmdDuration, slotCountFor, type SlotPolicy, slotPolicyForLane } from "./runs.ts";
+import { proctorBuild, runId, Arm, armOf, type GitPlace, goThreadsFor, recordCmdDuration, slotCountFor, type SlotPolicy, slotPolicyForLane } from "./runs.ts";
 import { countHeldSlots, takeSlot } from "./slots.js";
 import { type Keeper, spawnTree, type TreeExit } from "./tree.js";
 
-const MAX_CAPTURE_BYTES = 8 * 1024 * 1024;
 // The published package runs compiled .js; a clone runs the .ts source. Same extension as this file.
 const here = fileURLToPath(import.meta.url);
 export const cliFile = path.join(path.dirname(here), `cli${path.extname(here)}`);
@@ -30,7 +29,7 @@ export const logFile = path.join(home, "runs.jsonl");
  * root keeps either version from clearing the other's live slots while both are installed.
  */
 export const slotsRoot = (lane: Lane | "e2e") => path.join(home, "lane-slots", lane);
-/** `PROCTOR_CAS_QUIET=1` silences the cache's notes on stderr. */
+/** `PROCTOR_CAS_QUIET=1` silences notes on cache hits and waits, skipped or selected tests, the planner and unsplit runs. */
 export const quiet = () => configOf().PROCTOR_CAS_QUIET;
 
 /** What an admitted job's marker lease in `<home>/active` holds, beside its holder. */
@@ -40,7 +39,6 @@ type ActiveJob = v.InferOutput<typeof ActiveJob>;
 /** The jobs proctor runs have open, with dead holders pruned. */
 export const activeJobs = (): (Lease & ActiveJob)[] =>
   liveLeases(activeDir, (name) => name.endsWith(".json"))
-    .map(({ lease }) => lease)
     .filter((lease) => v.is(ActiveJob, lease));
 let markerSeq = 0;
 
@@ -50,7 +48,6 @@ export function slotCountNow(policy: SlotPolicy) {
   return slotCountFor(policy, {
     cores: availableParallelism(),
     load1: loadavg()[0] ?? 0,
-    memFree: pressure.memFree,
     pressureTier: pressure.tier,
   });
 }
@@ -126,7 +123,7 @@ export async function enterSlot({
   const others = activeJobs().filter((job) => job.pid !== process.pid);
   const heldHeavy = countHeldSlots(slotsRoot("heavy"));
   const activeHeavy = Math.max(
-    others.filter((job) => (job.lane ?? "heavy") === "heavy").length,
+    others.filter((job) => job.lane === "heavy").length,
     Math.max(0, heldHeavy - (lane === "heavy" ? 1 : 0)),
   );
   if (lane === "heavy" && configOf().PROCTOR_SWEEP) {
@@ -159,7 +156,7 @@ export async function enterSlot({
         compressedPct: Number((pressure.compressedRatio * 100).toFixed(1)),
         swapoutsPerSec: pressure.swapoutsPerSec,
       };
-      return processSnapshotAsync(home).then((snapshot) => ({
+      return processSnapshotAsync().then((snapshot) => ({
         ...base,
         pri: snapshot.pri,
       }));
@@ -190,9 +187,7 @@ export function startTee({ capture }: { capture: boolean }) {
     pruneLogs(logsDir, { maxAgeMs: 30 * 24 * 3600_000, everyMs: 3600_000 });
     logPath = path.join(logsDir, `${Date.now()}-${process.pid}.log`);
     logFd = openSync(logPath, "w");
-  } catch {
-    logFd = undefined;
-  }
+  } catch { /* no log file */ }
   const stdout: Buffer[] = [];
   const stderr: Buffer[] = [];
   const bytes = { stdout: 0, stderr: 0 };
@@ -207,7 +202,7 @@ export function startTee({ capture }: { capture: boolean }) {
       }
     }
     if (!capture) return;
-    if (bytes[name] + chunk.length <= MAX_CAPTURE_BYTES) {
+    if (bytes[name] + chunk.length <= MAX_VERDICT_STREAM_BYTES) {
       chunks.push(chunk);
       bytes[name] += chunk.length;
     } else {
@@ -361,14 +356,13 @@ export const replayTail = (waitMs: number) => ({
  * The fields a run that executed logs last: the slot setting for the lane it was admitted
  * to, the machine before it started (`before`) and after it ended.
  */
-export async function runTail(lane: Lane, before: Promise<Record<string, unknown>> | Record<string, unknown> | undefined) {
+export async function runTail(lane: Lane, before: Promise<Record<string, unknown>> | undefined) {
   const config = configOf();
-  const resolvedBefore = before ? await before : undefined;
   const end = sampleMemoryPressure({ home });
   return {
     slots: (lane === "fast" ? config.PROCTOR_FAST_SLOTS : config.PROCTOR_HEAVY_SLOTS) ?? config.PROCTOR_SLOTS,
     cores: availableParallelism(),
-    ...resolvedBefore,
+    ...(await before),
     load1End: loadavg()[0],
     memFreeEnd: end.memFree,
     pressureTierEnd: end.tier,
@@ -466,7 +460,7 @@ export async function settleVerdict({
   let cas = verifying ? "verify" : casMode === "shadow" ? "shadow" : "miss";
   // A pass is stored only under the key its inputs still have, so a file edited while
   // the check ran can never earn a verdict for the tree the check did not see.
-  const passed = code === 0 && output !== undefined && !output.overflowed && casMode !== "off";
+  const passed = code === 0 && output !== undefined && !output.overflowed;
   const storable = passed && (await rekey()) === casKey;
   if (passed && !storable) cas = "changed";
   // A killed run says nothing about the cached pass, so only an exit code counts.

@@ -5,15 +5,16 @@
 //
 // Node + Bun compatible; Node runs this file through type stripping.
 import { createHash } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import path from "node:path";
 
 import * as v from "valibot";
 
 import { envForKey, type VerdictKey, verdictKeyOf } from "./cas.ts";
 import { forwardedAfter, readPackage, testScriptOf, toPosix, type WorkspacePackageInfo, workspacePackages, workspaceScriptOf } from "./command.ts";
+import { resolveScriptCommand } from "./compound.ts";
 import type { GateTier } from "./config.ts";
-import { git, ignoredInputsHash, LOCKFILES, runtimeVersionOf, sha256File, StatCache } from "./hash.ts";
+import { git, ignoredInputsHash, LOCKFILES, porcelainEntries, runtimeVersionOf, sha256File, StatCache } from "./hash.ts";
 import { type Invocation, invocationOf, isLauncher, isPackageManager, plainScript } from "./invocation.ts";
 import { readJson, writeAtomic } from "./store.ts";
 
@@ -21,7 +22,6 @@ export type ExpandedVitest = {
   binPrefix: string[];
   /** What runs vitest: Bun when the launcher was given `--bun`, else Node. A pass under one says nothing about the other. */
   runtime: "bun" | "node";
-  expandedFromScript?: string;
   scriptEnv: Record<string, string>;
   passThroughFlags: string[];
   keyFlags: string[];
@@ -98,23 +98,11 @@ const VITEST_CONFIG_FILES = [
   "vite.config.ts", "vite.config.mts", "vite.config.js", "vite.config.mjs",
 ];
 
-function resolveLocalVitestBin(cwd: string): string | undefined {
-  let dir = path.resolve(cwd);
-  for (;;) {
-    const candidate = path.join(dir, "node_modules", ".bin", "vitest");
-    if (existsSync(candidate)) return candidate;
-    const parent = path.dirname(dir);
-    if (parent === dir) return undefined;
-    dir = parent;
-  }
-}
-
 type VitestRun = Pick<ExpandedVitest, "binPrefix" | "runtime"> & { rawArgs: string[] };
 
 /**
  * Reads a command that starts vitest (`vitest`, `bunx vitest`, `npx vitest`,
  * `bun x vitest`, `pnpm exec vitest`, `yarn vitest`).
- * Returns `{ binPrefix, runtime, rawArgs }` or `undefined` if not a vitest run command.
  */
 function parseVitestTokens({ argv, exe, launches }: Invocation, cwd: string): VitestRun | undefined {
   // `exe`: on macOS and Linux `VITEST` or `vitest.exe` is some other program, which the local vitest must not stand in for.
@@ -139,15 +127,15 @@ function parseVitestTokens({ argv, exe, launches }: Invocation, cwd: string): Vi
   // are other programs.
   const runtime = argv.slice(1, launches.at).includes("--bun") ? "bun" : "node";
   const knownLauncher = launches.at === 0 || isLauncher(exe) || isPackageManager(exe);
-  const localBin = runtime === "node" && knownLauncher && !launches.pinned ? resolveLocalVitestBin(cwd) : undefined;
-  return { binPrefix: localBin ? [localBin] : fallbackPrefix, runtime, rawArgs };
+  // A bare `vitest` back means no local bin was found.
+  const [localBin] = runtime === "node" && knownLauncher && !launches.pinned ? resolveScriptCommand(["vitest"], cwd) : [];
+  return { binPrefix: localBin && localBin !== "vitest" ? [localBin] : fallbackPrefix, runtime, rawArgs };
 }
 
 export function expandVitestCommand({ inv, cwd }: { inv: Invocation; cwd: string }): ExpandedVitest | undefined {
   const { argv, exe, sub } = inv;
 
   const scriptEnv: Record<string, string> = {};
-  let expandedFromScript: string | undefined;
   let parsed: VitestRun | undefined;
 
   if (isPackageManager(exe) && (sub === "run" || sub === "test")) {
@@ -159,7 +147,6 @@ export function expandVitestCommand({ inv, cwd }: { inv: Invocation; cwd: string
     if (!baseParsed) return undefined;
     const argStart = sub === "test" ? 2 : 3;
     parsed = { ...baseParsed, rawArgs: [...baseParsed.rawArgs, ...forwardedAfter(argv, argStart)] };
-    expandedFromScript = scriptName;
   } else {
     parsed = parseVitestTokens(inv, cwd);
   }
@@ -238,7 +225,6 @@ export function expandVitestCommand({ inv, cwd }: { inv: Invocation; cwd: string
   return {
     binPrefix: parsed.binPrefix,
     runtime: parsed.runtime,
-    expandedFromScript,
     scriptEnv,
     passThroughFlags,
     keyFlags: keyFlags.sort(),
@@ -262,9 +248,6 @@ export function expandVitestWorkspaceCommand({ inv, cwd }: { inv: Invocation; cw
   return targets.some((t) => t.kind === "vitest") ? targets : undefined;
 }
 
-/**
- * Returns `{ raw, major }` for the given vitest binary prefix.
- */
 export async function vitestVersionOf(binPrefix: string[], cwd: string): Promise<{ raw: string; major: number }> {
   const raw =
     (await runtimeVersionOf(binPrefix[0] ?? "vitest", {
@@ -303,11 +286,8 @@ function vitestHeadStatePath(home: string, repo: string, relCwd: string, keyFlag
   return path.join(home, "vitest-state", `head-${id}.json`);
 }
 
-/**
- * Collects current git HEAD and content hashes of all dirty/untracked files.
- */
 async function snapshotGitState(worktree: string): Promise<GitState | undefined> {
-  let head = "-";
+  let head: string;
   try {
     head = (await git(worktree, ["rev-parse", "-q", "--verify", "HEAD"])).trim();
   } catch {
@@ -321,17 +301,8 @@ async function snapshotGitState(worktree: string): Promise<GitState | undefined>
   }
   const cache = new StatCache(worktree);
   const dirtyFiles: Record<string, string> = {};
-  const parts = rawStatus.split("\0");
-  for (let i = 0; i < parts.length; i++) {
-    const entry = parts[i];
-    if (!entry || entry.length < 4) continue;
-    const xy = entry.slice(0, 2);
-    const rel = entry.slice(3);
-    // For renames/copies (`R` or `C`), the next NUL-delimited token is the old path.
-    if (xy.includes("R") || xy.includes("C")) {
-      const oldRel = parts[++i];
-      if (oldRel) dirtyFiles[oldRel] = "DELETED";
-    }
+  for (const { path: rel, from } of porcelainEntries(rawStatus)) {
+    if (from) dirtyFiles[from] = "DELETED";
     const hash = cache.hashFile(rel)?.sha256;
     dirtyFiles[rel] = hash ?? "DELETED";
   }
@@ -361,12 +332,7 @@ export function createVitestWorkspaceContext(worktree: string): VitestWorkspaceC
       return ignoredHashPromise;
     },
     getAllPackages() {
-      try {
-        allPkgs ??= workspacePackages(realWorktree);
-      } catch {
-        allPkgs = [];
-      }
-      return allPkgs;
+      return (allPkgs ??= workspacePackages(realWorktree));
     },
   };
 }
@@ -393,7 +359,6 @@ async function computeConfigHash({
   const h = createHash("sha256");
   h.update("proctor-vitest-cfg:v1\n");
   h.update(`ver:${vitestVersion}\n`);
-  // A baseline passed under Node says nothing about which tests pass under Bun.
   h.update(`runtime:${runtime}\n`);
   h.update(`env:${createHash("sha256").update(envForKey(env)).digest("hex")}\n`);
   try {
@@ -434,7 +399,7 @@ function resolveWorkspaceDepDirs(worktree: string, cwd: string, workspaceCtx?: V
     if (!dir) break;
     const pkg = readPackage(dir);
     if (!pkg) continue;
-    const deps = { ...pkg?.dependencies, ...pkg?.devDependencies, ...pkg?.peerDependencies, ...pkg?.optionalDependencies };
+    const deps = { ...pkg.dependencies, ...pkg.devDependencies, ...pkg.peerDependencies, ...pkg.optionalDependencies };
     for (const [depName, spec] of Object.entries(deps)) {
       if (typeof spec !== "string" || !spec.startsWith("workspace:")) continue;
       if (visited.has(depName)) continue;
@@ -561,7 +526,7 @@ export async function computeVitestSelection({
   }
 
   const headStatePath =
-    repo && gitState.head && gitState.head !== "-"
+    repo
       ? vitestHeadStatePath(home, repo, relCwd, expanded.keyFlags, gitState.head)
       : undefined;
 
@@ -622,9 +587,9 @@ export async function computeVitestSelection({
     }
   }
 
-  const allDirtyKeys = new Set([...Object.keys(prev.dirtyFiles ?? {}), ...Object.keys(snapshot.dirtyFiles)]);
+  const allDirtyKeys = new Set([...Object.keys(prev.dirtyFiles), ...Object.keys(snapshot.dirtyFiles)]);
   for (const rel of allDirtyKeys) {
-    const before = prev.dirtyFiles?.[rel];
+    const before = prev.dirtyFiles[rel];
     const after = snapshot.dirtyFiles[rel];
     if (before === after) continue;
     if (after === "DELETED") {

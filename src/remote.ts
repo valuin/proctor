@@ -1,5 +1,5 @@
-// Remote lane: decides when a job leaves this machine (asked for with --remote, or a heavy job
-// that would wait here), and hands it to the user's remote program as `<program> <worktree> -- <argv...>`.
+// Remote lane: decides when a job leaves this machine (see `RemoteReason`), and hands it to the
+// user's remote program as `<program> <worktree> -- <argv...>`.
 // How the program reaches its machine and keeps the worktree there in sync is its own business.
 // `<program> --runtime <worktree> -- <bin>` asks it to name that machine and `<bin>`'s version there,
 // which is what a remote verdict is keyed on.
@@ -17,8 +17,8 @@ import { countHeldSlots, hasQueuedWaiters } from "./slots.js";
 import { readJson, writeAtomic } from "./store.ts";
 
 /**
- * The exit code a remote program gives when the job never started on the remote machine (it did not
- * answer, or the upload took too long). Proctor then runs a job it sent on its own (not `--remote`) here.
+ * The exit code a remote program gives when the job never started on the remote machine. Proctor
+ * then runs a job it sent on its own (not `--remote`) here.
  */
 export const NOT_STARTED = 75;
 

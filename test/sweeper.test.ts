@@ -50,7 +50,7 @@ test("isOrphanTestPostgres targets old ephemeral test/review Postgres containers
       want: false,
     },
     {
-      c: { id: "7", image: "postgres:17", name: "myapp-pg17-shared", createdAt: "2026-11-26 03:31:06 +0700 WIB" },
+      c: { id: "7", image: "postgres:17", name: "myapp-shared-test", createdAt: "2026-11-26 03:31:06 +0700 WIB" },
       want: false,
     },
     {

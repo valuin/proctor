@@ -97,7 +97,7 @@ test("sampleMemoryPressure reads live host signals without throwing", () => {
     expect(sample.totalMemBytes).toBeGreaterThan(0);
     if (process.platform === "darwin") {
       expect([1, 2, 4]).toContain(sample.level);
-      expect(sample.compressedRatio).toBeGreaterThanOrEqual(0);
+      expect(sample.memFree).toBeDefined();
     }
   } finally {
     rmSync(home, { recursive: true, force: true });

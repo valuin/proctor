@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds the npm package in dist/: src compiled to .js (Node won't strip TypeScript types inside
 # node_modules), plus the shims, the remote programs, the README and a package.json without
-# "private". Publish with `npm publish ./dist`. The repo root stays private so a stray
+# "private". CI packs and publishes it (docs/releases.md). The repo root stays private so a stray
 # `npm publish` there can't ship the .ts source.
 set -eu
 cd "$(dirname "$0")/.."

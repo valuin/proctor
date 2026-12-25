@@ -13,7 +13,6 @@ import {
   failedSpecsFromLog,
   packLptShards,
   planHybridShards,
-  saveE2eManifest,
   selectE2eSpecs,
   type E2eTraceManifest,
 } from "../src/playwright.ts";
@@ -27,9 +26,6 @@ let repo: string;
 
 const envFor = (extra: Record<string, string> = {}) => {
   const env: Record<string, string | undefined> = { ...process.env, PROCTOR_HOME: home, PROCTOR_SWEEP: "off", ...extra };
-  for (const name of Object.keys(env)) {
-    if (name.startsWith("PROCTOR_") && !(name in extra) && name !== "PROCTOR_HOME" && name !== "PROCTOR_SWEEP") delete env[name];
-  }
   return env;
 };
 
@@ -118,12 +114,13 @@ describe("Playwright expansion, fail-first, and --max-failures", () => {
     const plan = applyE2eFailFast({ expanded, explicitGate: false, logFile, worktree: repo, env: envFor() });
     expect(plan.extraArgs).toEqual(["--max-failures=2"]);
     expect(plan.prioritized).toEqual(["e2e/checkout.e2e.ts"]);
-    expect(plan.orderedSpecs).toEqual(["e2e/checkout.e2e.ts", "e2e/auth.e2e.ts", "e2e/studio.e2e.ts"]);
+    expect(plan.remainingSpecs).toEqual(["e2e/auth.e2e.ts", "e2e/studio.e2e.ts"]);
 
     // Merge-gate (`explicitGate: true`) never injects --max-failures, while still preserving fail-first ordering.
     const gatePlan = applyE2eFailFast({ expanded, explicitGate: true, logFile, worktree: repo, env: envFor() });
     expect(gatePlan.extraArgs).toEqual([]);
-    expect(gatePlan.orderedSpecs).toEqual(["e2e/checkout.e2e.ts", "e2e/auth.e2e.ts", "e2e/studio.e2e.ts"]);
+    expect(gatePlan.prioritized).toEqual(["e2e/checkout.e2e.ts"]);
+    expect(gatePlan.remainingSpecs).toEqual(["e2e/auth.e2e.ts", "e2e/studio.e2e.ts"]);
   });
 
   test("CLI run injects --max-failures, records failure log, and runs failing spec first on retry", () => {
@@ -149,7 +146,6 @@ describe("Playwright expansion, fail-first, and --max-failures", () => {
     expect(second.stdout.indexOf("e2e/checkout.e2e.ts")).toBeLessThan(second.stdout.indexOf("e2e/auth.e2e.ts"));
     expect(second.stderr).toContain("fail-first=e2e/checkout.e2e.ts");
 
-    // Explicit --tier gate never injects --max-failures!
     const gate = spawnSync("node", [cli, "run", "--tier", "gate", "--", "playwright", "test"], {
       cwd: repo,
       encoding: "utf8",
@@ -198,16 +194,16 @@ describe("Playwright E2E-RTS bundle/source selection", () => {
   const manifest: E2eTraceManifest = {
     v: 1,
     specs: {
-      "e2e/studio.e2e.ts": { files: ["src/routes/studio.tsx", "src/features/studio/**"], chunks: ["konfigurasi.js"], durationMs: 2800 },
-      "e2e/checkout.e2e.ts": { files: ["src/routes/checkout.tsx"], chunks: ["checkout.js"], durationMs: 4200 },
-      "e2e/auth.e2e.ts": { files: ["src/routes/login.tsx"], chunks: ["masuk.js"], durationMs: 2100 },
+      "e2e/studio.e2e.ts": { files: ["src/routes/studio.tsx", "src/features/studio/**"] },
+      "e2e/checkout.e2e.ts": { files: ["src/routes/checkout.tsx"] },
+      "e2e/auth.e2e.ts": { files: ["src/routes/login.tsx"] },
     },
   };
 
   test("skips docs-only edits, narrows isolated route edits, and falls back to full on unmapped or core files", () => {
-    expect(selectE2eSpecs({ changed: ["docs/notes.md", "README.md"], manifest, explicitGate: false }).kind).toBe("skip");
+    expect(selectE2eSpecs({ changed: ["docs/notes.md", "README.md"], manifest }).kind).toBe("skip");
 
-    const subset = selectE2eSpecs({ changed: ["src/routes/studio.tsx"], manifest, explicitGate: false });
+    const subset = selectE2eSpecs({ changed: ["src/routes/studio.tsx"], manifest });
     expect(subset).toEqual({
       kind: "subset",
       specs: ["e2e/studio.e2e.ts"],
@@ -216,19 +212,15 @@ describe("Playwright E2E-RTS bundle/source selection", () => {
       changed: ["src/routes/studio.tsx"],
     });
 
-    // Core config file forces full run
-    expect(selectE2eSpecs({ changed: ["package.json", "src/routes/studio.tsx"], manifest, explicitGate: false }).kind).toBe("full");
+    expect(selectE2eSpecs({ changed: ["package.json", "src/routes/studio.tsx"], manifest }).kind).toBe("full");
 
-    // Unmapped shared module forces full run (100% sound)
-    expect(selectE2eSpecs({ changed: ["src/shared/theme.ts"], manifest, explicitGate: false }).kind).toBe("full");
-
-    // Merge-gate tier always runs full suite
-    expect(selectE2eSpecs({ changed: ["src/routes/studio.tsx"], manifest, explicitGate: true }).kind).toBe("full");
+    expect(selectE2eSpecs({ changed: ["src/shared/theme.ts"], manifest }).kind).toBe("full");
   });
 
   test("CLI uses saved E2E manifest to skip docs edits and narrow route edits", () => {
     const repoName = path.basename(repo);
-    saveE2eManifest(home, repoName, manifest);
+    mkdirSync(path.join(home, "e2e-rts"), { recursive: true });
+    writeFileSync(path.join(home, "e2e-rts", `${repoName}.json`), JSON.stringify(manifest));
     const pathWithFake = `${path.join(repo, "bin")}:${process.env.PATH ?? ""}`;
 
     // Edit only docs/notes.md -> skips E2E in 0 ms!

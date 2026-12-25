@@ -263,9 +263,9 @@ test("partial-pass preservation caches passing files even when another file fail
   // Cold pass to establish traces.
   expect(proctor(repo, ["run", "test"]).status).toBe(0);
 
-  // Break a.ts AND touch b.ts (still valid). Both a and b must run; b passes, a fails.
+  // Break a.ts AND edit b.ts (still valid). Both a and b must run; b passes, a fails.
   writeFileSync(path.join(repo, "src", "a.ts"), "export const A = 999;\n");
-  writeFileSync(path.join(repo, "src", "b.ts"), "export const B = 2; // touched\n");
+  writeFileSync(path.join(repo, "src", "b.ts"), "export const B = 2 + 0;\n");
   expect(proctor(repo, ["run", "test"]).status).not.toBe(0);
 
   // Now fix a.ts. Because b.test.ts passed in the previous batch, b stays cached!
@@ -273,9 +273,8 @@ test("partial-pass preservation caches passing files even when another file fail
   const res = proctor(repo, ["run", "test"]);
   expect(res.status).toBe(0);
   const last = readLogs().at(-1);
-  // a.test.ts (and untraceable c.test.ts because whole-tree changed) run; b.test.ts is cached!
-  expect(last.rts.hit).toBeGreaterThanOrEqual(1);
-  expect(last.rts.ran).toBeLessThanOrEqual(2);
+  // Only a.test.ts runs; b.test.ts is cached from the failed batch, and so is c.test.ts.
+  expect(last.rts).toMatchObject({ total: 3, hit: 2, ran: 1 });
 });
 
 test("cross-worktree RTS shares per-file verdicts even when each worktree edits a different file", () => {

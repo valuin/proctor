@@ -41,13 +41,12 @@ const TEST_FILE_RE = /[^/]+[._](?:test|spec)\.(?:[cm]?[jt]sx?)$/;
 const INELIGIBLE_FLAGS = new Set([
   "--watch", "--hot", "--only", "--bail", "--coverage", "--update-snapshots", "-u", "--rerun-each",
   "--dots", "--todo", "--help", "-h", "--version", "--reporter", "--reporter-outfile",
-  "--randomize", "--seed", "--only-failures",
+  "--randomize", "--seed", "--only-failures", "--update-timings",
 ]);
 
 const VALUE_FLAGS = new Set([
-  "--parallel", "--timings", "--path-ignore-patterns", "--timeout", "--preload", "-r",
-  "--max-concurrency", "--tsconfig-override", "--env-file", "--cwd", "--define", "--conditions",
-  "--bail", "--rerun-each", "--reporter", "--reporter-outfile", "--seed", "-t", "--test-name-pattern",
+  "--timeout", "--preload", "-r", "--max-concurrency", "--tsconfig-override", "--env-file",
+  "--cwd", "--define", "--conditions",
 ]);
 
 /**
@@ -124,9 +123,6 @@ export function expandBunTestCommand({ inv, cwd }: { inv: Invocation; cwd: strin
       const val = inlineVal ?? (next && !next.startsWith("-") ? rawArgs[++i] : undefined);
       if (val) timingsPath = val;
       continue;
-    }
-    if (flag === "--update-timings") {
-      return undefined;
     }
     if (flag === "--path-ignore-patterns") {
       const val = inlineVal ?? rawArgs[++i];
@@ -230,9 +226,6 @@ export function expandBunWorkspaceTestCommand({ inv, cwd }: { inv: Invocation; c
 }
 
 
-/**
- * Walks `dir` collecting files matching Bun's test filename convention.
- */
 function walkTests(dir: string, root: string, ignoreRes: RegExp[], out: string[]): void {
   let entries: import("node:fs").Dirent[];
   try {
@@ -258,9 +251,6 @@ function walkTests(dir: string, root: string, ignoreRes: RegExp[], out: string[]
   }
 }
 
-/**
- * Filters out gitignored files via a single `git check-ignore` call.
- */
 function filterGitIgnored(worktree: string, relFiles: string[]): string[] {
   if (relFiles.length === 0) return relFiles;
   try {
@@ -274,10 +264,8 @@ function filterGitIgnored(worktree: string, relFiles: string[]): string[] {
     const ignored = new Set(out.split("\0").filter(Boolean));
     if (ignored.size === 0) return relFiles;
     return relFiles.filter((f) => !ignored.has(f));
-  } catch (error) {
+  } catch {
     // git check-ignore exits with 1 when NO files are ignored.
-    const status = (error as { status?: number }).status;
-    if (status === 1) return relFiles;
     return relFiles;
   }
 }

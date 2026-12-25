@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { cleanEnv, gitCommitAll, gitInit } from "./harness.ts";
 
 const CLI = path.resolve(import.meta.dir, "..", "src", "cli.ts");
 const REAL_BUN = process.execPath;
@@ -11,39 +12,11 @@ let root: string;
 let home: string;
 let repo: string;
 
-function gitInit(dir: string) {
-  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
-  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
-  execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
-}
-
-function gitCommitAll(dir: string, msg: string) {
-  execFileSync("git", ["add", "-A"], { cwd: dir });
-  execFileSync("git", ["commit", "-q", "-m", msg], { cwd: dir });
-}
-
-function cleanEnv(extra: Record<string, string> = {}) {
-  const env: Record<string, string | undefined> = { ...process.env };
-  for (const k of Object.keys(env)) {
-    if (k.startsWith("PROCTOR_")) delete env[k];
-  }
-  return {
-    ...env,
-    PROCTOR_HOME: home,
-    PROCTOR_SWEEP: "off",
-    PROCTOR_CAS_VERIFY: "0",
-    PROCTOR_SLOTS: "off",
-    PROCTOR_CLAMP: "off",
-    PROCTOR_REMOTE: "",
-    ...extra,
-  };
-}
-
 function runProctor(cwd: string, args: string[], extraEnv: Record<string, string> = {}) {
   return spawnSync(REAL_BUN, [CLI, "run", ...args], {
     cwd,
     encoding: "utf8",
-    env: cleanEnv(extraEnv),
+    env: cleanEnv(home, extraEnv),
   });
 }
 

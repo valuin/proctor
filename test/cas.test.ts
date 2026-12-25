@@ -40,10 +40,6 @@ beforeEach(() => {
     path.join(repo, "test", "math.test.ts"),
     'import { expect, test } from "bun:test";\nimport { add } from "../src/math";\ntest("add", () => expect(add(1, 2)).toBe(3));\n',
   );
-  writeFileSync(
-    path.join(repo, "test", "l3.test.ts"),
-    'import { expect, test } from "bun:test";\nimport { add } from "../src/math";\ntest("l3", () => expect(add(2, 2)).toBe(4));\n',
-  );
 
   const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "ignore" });
   git("init", "-q", "-b", "main");
@@ -144,6 +140,8 @@ test("computeCasKey covers gitignored inputs but not caches or installed package
   writeFileSync(path.join(wt, "generated", "client.ts"), "export const v = 1;\n");
   mkdirSync(path.join(wt, "node_modules", "dep"), { recursive: true });
   const base = await keyIn(wt);
+  writeFileSync(path.join(wt, "node_modules", "dep", "index.js"), "1");
+  expect(await keyIn(wt)).toBe(base);
 
   writeFileSync(path.join(wt, ".env"), "RATE=2\n");
   const afterEnvFile = await keyIn(wt);
@@ -195,7 +193,6 @@ test("computeCasKey of a diff-scoped script follows the branches it compares wit
   expect(pushed).not.toBe(before);
   expect(await key("bun", "run", "test")).toBe(full);
   const named = await key(...affected, "dev");
-  git("update-ref", "refs/remotes/origin/HEAD", "HEAD");
   git("branch", "dev");
   expect(await key(...affected, "dev")).not.toBe(named);
 });
@@ -268,9 +265,8 @@ test("writeVerdict / readVerdict / verdictStats / clearVerdicts round-trip passi
 });
 
 test("end-to-end cross-worktree 0 ms CAS replay and output teeing", () => {
-  const env = { ...process.env, PROCTOR_HOME: home, PROCTOR_SWEEP: "off", PROCTOR_JOB: "1", PROCTOR_CAS_VERIFY: "0" };
+  const env = { ...runEnv(), PROCTOR_CAS_VERIFY: "0" };
 
-  // 1. Cold run in main checkout -> miss, tees output to logs/, stores verdict
   const first = spawnSync("node", [cli, "run", "--", "bun", "test", "test/math.test.ts"], {
     cwd: repo,
     encoding: "utf8",
@@ -279,7 +275,6 @@ test("end-to-end cross-worktree 0 ms CAS replay and output teeing", () => {
   expect(first.status).toBe(0);
   expect(first.stderr + first.stdout).toContain("1 pass");
 
-  // 2. Identical run in linked worktree -> 0 ms CAS HIT!
   const second = spawnSync("node", [cli, "run", "--", "bun", "test", "test/math.test.ts"], {
     cwd: wt,
     encoding: "utf8",
@@ -289,20 +284,17 @@ test("end-to-end cross-worktree 0 ms CAS replay and output teeing", () => {
   expect(second.stderr).toContain("[proctor-cas] hit");
   expect(second.stderr + second.stdout).toContain("1 pass");
 
-  const rows = readFileSync(path.join(home, "runs.jsonl"), "utf8")
-    .trim()
-    .split("\n")
-    .map((l) => JSON.parse(l));
+  const rows = logRows();
   expect(rows).toHaveLength(2);
   expect(rows[0]).toMatchObject({ v: 1, lane: "heavy", cas: "miss", exit: 0 });
   expect(rows[0].logPath).toBeTruthy();
   expect(existsSync(rows[0].logPath)).toBe(true);
   expect(rows[1]).toMatchObject({ v: 1, lane: "heavy", cas: "hit", ms: 0, waitMs: 0, exit: 0 });
-  expect(rows[1].savedMs).toBeGreaterThanOrEqual(0);
+  expect(rows[1].savedMs).toBeGreaterThan(0);
 }, 30_000);
 
 test("a run marked --tier gate never replays a pass", () => {
-  const env = { ...process.env, PROCTOR_HOME: home, PROCTOR_SWEEP: "off", PROCTOR_JOB: "1", PROCTOR_CAS_VERIFY: "0" };
+  const env = { ...runEnv(), PROCTOR_CAS_VERIFY: "0" };
   for (let i = 0; i < 2; i++) {
     const res = spawnSync("node", [cli, "run", "--tier", "gate", "--", "bun", "test", "test/math.test.ts"], {
       cwd: repo,
@@ -312,7 +304,7 @@ test("a run marked --tier gate never replays a pass", () => {
     expect(res.status).toBe(0);
     expect(res.stderr).not.toContain("[proctor-cas] hit");
   }
-  const rows = readFileSync(path.join(home, "runs.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const rows = logRows();
   expect(rows.map((r) => r.cas)).toEqual(["bypass", "bypass"]);
   // The log still says both gates ran on the same inputs.
   expect(rows[0].inputKey).toMatch(/^[a-f0-9]{32}$/);
@@ -411,7 +403,6 @@ test("an identical concurrent run waits for the first and replays its pass", asy
   expect(readFileSync(env.FLAG, "utf8")).toBe("x");
   expect(followerErr).toContain("[proctor-cas] joined");
   expect(logRows().map((r) => r.cas).sort()).toEqual(["joined", "miss"]);
-  expect(existsSync(path.join(home, "verdicts"))).toBe(true);
 }, 30_000);
 
 test("a waiting run executes itself when the run it waited on fails", async () => {

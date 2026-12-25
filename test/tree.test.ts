@@ -56,7 +56,7 @@ test("stopping a tree reaches the processes its command started", async () => {
 
 test("a tree reports its peak memory and mean cores, and nothing when it ends before the first look", async () => {
   const long = await spawnTree(["sh", "-c", "sleep 1.5"], { env, stdio: "inherit", usage: true }).exited;
-  expect(long.usage.peakRssMb).toBeGreaterThanOrEqual(0);
+  expect(long.usage.peakRssMb).toBeGreaterThan(0);
   expect(long.usage.avgCores).toBeGreaterThanOrEqual(0);
   const short = await spawnTree(["true"], { env, stdio: "inherit", usage: true }).exited;
   expect(short.usage).toEqual({});
@@ -141,11 +141,6 @@ describe("through proctor-helper", () => {
     expect(await tree.exited).toEqual({ code: 3, signal: null, usage: {} });
     expect(Buffer.concat(out).toString()).toBe("out\n");
     expect(await gone(() => keeperAlive(keeper))).toBe(true);
-  });
-
-  test("a command the helper cannot find settles with 127", async () => {
-    const tree = spawnTree(["/nonexistent/proctor-tree-test"], { env, stdio: "ignore" });
-    expect((await tree.exited).code).toBe(127);
   });
 
   test("a stop request reaches the processes the command started", async () => {

@@ -13,7 +13,7 @@ type Registry = {
 };
 type Package = { name: string; version: string; file: string; integrity: string };
 
-export function inspect(dir: string, version: string) {
+function inspect(dir: string, version: string) {
   const helpers = arches.map(arch => `${cli}-win32-${arch}`);
   return [...helpers, cli].map((name, i) => {
     // npm interprets a bare directory/file pair as GitHub shorthand.

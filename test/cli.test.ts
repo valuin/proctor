@@ -33,9 +33,6 @@ afterEach(() => {
 /** The environment of a user with nothing configured, and this test's home. */
 const envFor = (extra: Record<string, string> = {}) => {
   const env: Record<string, string | undefined> = { ...process.env, PROCTOR_HOME: home, PROCTOR_SWEEP: "off", ...extra };
-  for (const name of Object.keys(env)) {
-    if (name.startsWith("PROCTOR_") && !(name in extra) && name !== "PROCTOR_HOME" && name !== "PROCTOR_SWEEP") delete env[name];
-  }
   return env;
 };
 const proctor = (args: string[], extra: Record<string, string> = {}) =>

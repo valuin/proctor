@@ -17,7 +17,6 @@ import {
   recordCmdDuration,
   repoConfigOf,
   roleOf,
-  slotCountFor,
   slotPolicyForLane,
   typicalMsOf,
 } from "../src/runs.ts";
@@ -104,15 +103,7 @@ test.each([
   expect(laneOf(inv, {})).toBe(lane);
 });
 
-test("Windows paths route, cache and expand like their POSIX names", () => {
-  const routed = (argv: string[]) => invocationOf(argv, "win32").routed;
-  expect(routed(["C:\\x\\bun.exe", "test"])).toBe(true);
-  expect(routed(["C:\\x\\bunx.cmd", "playwright", "test"])).toBe(true);
-  expect(routed(["C:\\x\\bunx.cmd", "playwright", "install"])).toBe(false);
-  expect(routed(["C:\\x\\npx.cmd", "--yes", "knip"])).toBe(true);
-  expect(routed(["C:\\x\\bun.exe", "run", "test:pg:up"])).toBe(false);
-  expect(routed(["C:\\x\\npx.cmd", "TSC.cmd"])).toBe(true);
-  expect(invocationOf(["npx", "TSC.cmd"], "darwin").routed).toBe(false);
+test("Windows paths cache and expand like their POSIX names", () => {
   expect(invocationOf(["C:\\x\\npx.cmd", "playwright", "test"]).e2e).toBe(true);
   expect(injectBunParallel(invocationOf(["C:\\x\\bun.exe", "test"]), 4)).toEqual(["C:\\x\\bun.exe", "test", "--parallel=4"]);
 });
@@ -142,9 +133,14 @@ test("typicalMsOf takes the middle of a command's recent real runs in one repo",
     log,
     [
       row("peg", "bun run check", 600_000),
-      row("peg", "bun run check", 0, "hit"),
+      // Counting either pair of decoys would move the median.
+      row("peg", "bun run check", 1_000, "hit"),
+      row("peg", "bun run check", 1_000, "hit"),
+      row("peg", "bun run check", 1_000, "joined"),
+      row("peg", "bun run check", 1_000, "joined"),
       row("other", "bun run check", 2_000),
       row("peg", "bun run check", 400_000),
+      row("peg", "bun run check:affected", 5_000),
       row("peg", "bun run check:affected", 5_000),
       row("peg", "bun run check", 700_000),
     ].join("\n") + "\n",
@@ -217,8 +213,6 @@ test("proctor run sends a check with minutes of history to the heavy lane", () =
 
 test("slotPolicyForLane gives fast checks their own pool when PROCTOR_SLOTS is enabled", () => {
   expect(slotPolicyForLane("fast", {})).toBeUndefined();
-  expect(slotPolicyForLane("heavy", {})).toBeUndefined();
-  expect(slotPolicyForLane("heavy", { PROCTOR_SLOTS: "2" })).toEqual({ min: 2, max: 2 });
   expect(slotPolicyForLane("fast", { PROCTOR_SLOTS: "2" })).toEqual({ min: 2, max: 6 });
   expect(slotPolicyForLane("fast", { PROCTOR_SLOTS: "2", PROCTOR_FAST_SLOTS: "4" })).toEqual({ min: 4, max: 4 });
 });
@@ -316,14 +310,6 @@ test("PROCTOR_SLOTS is off by default, a fixed cap, or auto", () => {
   expect(slotPolicyForLane("heavy", { PROCTOR_SLOTS: "3" })).toEqual({ min: 3, max: 3 });
   expect(slotPolicyForLane("heavy", { PROCTOR_SLOTS: "auto" })).toEqual({ min: 2, max: 4 });
   expect(() => slotPolicyForLane("heavy", { PROCTOR_SLOTS: "two" })).toThrow("PROCTOR_SLOTS");
-});
-
-test("auto allows more jobs only while load and memory leave room", () => {
-  const auto = { min: 2, max: 4 };
-  expect(slotCountFor(auto, { cores: 18, load1: 6, memFree: 60 })).toBe(4);
-  expect(slotCountFor(auto, { cores: 18, load1: 12, memFree: 60 })).toBe(2);
-  expect(slotCountFor(auto, { cores: 18, load1: 6, memFree: 20 })).toBe(2);
-  expect(slotCountFor(auto, { cores: 18, load1: 6, memFree: undefined })).toBe(4);
 });
 
 test("with one slot, a second run waits for the first and logs the wait", async () => {

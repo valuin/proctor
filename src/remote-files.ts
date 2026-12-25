@@ -168,7 +168,7 @@ async function blobsOf(worktree: string, tree: string, rels: string[]): Promise<
  * `since`, had it. One changed, created or deleted here since then stays as it is, and the run's
  * copy goes to `keptDir` instead.
  */
-export async function putBack({
+async function putBack({
   from, worktree, tree, since, keptDir,
 }: { from: string; worktree: string; tree: string; since: number; keptDir: string }): Promise<{ copied: string[]; kept: string[] }> {
   const rels = filesIn(from);
@@ -252,6 +252,8 @@ async function fetchOffered({
   return true;
 }
 
+const count = (n: number) => `${n} ${n === 1 ? "file" : "files"}`;
+
 /** The paths one by one while they are few, else how many each folder got. */
 export function listFiles(rels: string[], most = 8): string {
   if (rels.length <= most) return rels.map((rel) => `  ${rel}\n`).join("");
@@ -270,7 +272,7 @@ export function listFiles(rels: string[], most = 8): string {
     if (next.size > most) break;
     counts = next;
   }
-  return [...counts].map(([dir, n]) => `  ${dir}${path.sep} (${n} ${n === 1 ? "file" : "files"})\n`).join("");
+  return [...counts].map(([dir, n]) => `  ${dir}${path.sep} (${count(n)})\n`).join("");
 }
 
 /**
@@ -295,7 +297,6 @@ export async function bringBack({
   received: string;
   children: Set<ChildProcess>;
 }): Promise<void> {
-  const count = (n: number) => `${n} ${n === 1 ? "file" : "files"}`;
   const say = (text: string) => process.stderr.write(`[proctor remote] ${text}`);
   const temp = mkdtempSync(path.join(tmpdir(), "proctor-files-"));
   try {

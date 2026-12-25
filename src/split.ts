@@ -9,7 +9,7 @@ import { gzipSync } from "node:zlib";
 
 import * as v from "valibot";
 
-import { forwardedAfter, type SplitScript } from "./command.ts";
+import { forwardedAfter, plain, type SplitScript } from "./command.ts";
 import type { Invocation } from "./invocation.ts";
 import { packLptShards, prefixStream } from "./playwright.ts";
 import { NOT_STARTED, type RemoteResult } from "./remote.ts";
@@ -24,8 +24,6 @@ const Durations = v.record(v.string(), v.number());
 const durationsFile = (home: string, repo: string) => path.join(home, "e2e-durations", `${repo}.json`);
 export const durationsOf = (home: string, repo: string): Map<string, number> =>
   new Map(Object.entries(readJson(durationsFile(home, repo), Durations) ?? {}));
-
-const plain = (text: string) => text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
 
 /**
  * What a listed test and its result line share: the project, the spec's name, its place in it and
@@ -187,7 +185,7 @@ export async function runSplit({
 }
 
 /** The files a shard ran and how many there were to share out, from the line `bun test --shard` prints. */
-export function shardFilesOf(output: string): { ran: number; of: number } | undefined {
+function shardFilesOf(output: string): { ran: number; of: number } | undefined {
   const match = /^.*\b\d+\/\d+: running (\d+)\/(\d+) test files\b/m.exec(plain(output));
   return match ? { ran: Number(match[1]), of: Number(match[2]) } : undefined;
 }

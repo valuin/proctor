@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { decomposeExportHashes } from "../src/export-hash.ts";
 import { parseHookPayload } from "../src/shadow.ts";
+import { cleanEnv, gitCommitAll, gitInit } from "./harness.ts";
 
 const CLI = path.resolve(import.meta.dir, "..", "src", "cli.ts");
 const REAL_BUN = process.execPath;
@@ -14,39 +15,11 @@ let root: string;
 let home: string;
 let repo: string;
 
-function gitInit(dir: string) {
-  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
-  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
-  execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
-}
-
-function gitCommitAll(dir: string, msg: string) {
-  execFileSync("git", ["add", "-A"], { cwd: dir });
-  execFileSync("git", ["commit", "-q", "-m", msg], { cwd: dir });
-}
-
-function cleanEnv(extra: Record<string, string> = {}) {
-  const env: Record<string, string | undefined> = { ...process.env };
-  for (const k of Object.keys(env)) {
-    if (k.startsWith("PROCTOR_")) delete env[k];
-  }
-  return {
-    ...env,
-    PROCTOR_HOME: home,
-    PROCTOR_SWEEP: "off",
-    PROCTOR_CAS_VERIFY: "0",
-    PROCTOR_SLOTS: "off",
-    PROCTOR_CLAMP: "off",
-    PROCTOR_REMOTE: "",
-    ...extra,
-  };
-}
-
 function runProctor(cwd: string, args: string[], extraEnv: Record<string, string> = {}) {
   return spawnSync(REAL_BUN, [CLI, ...args], {
     cwd,
     encoding: "utf8",
-    env: cleanEnv(extraEnv),
+    env: cleanEnv(home, extraEnv),
   });
 }
 
@@ -202,14 +175,18 @@ test("proctor shadow --hook parses Claude, Codex, Antigravity, and Gemini CLI pa
     filePath: srcFile,
   });
 
-  // Non-code edit (.md) returns {} immediately without failing.
-  const mdPayload = JSON.stringify({ cwd: repo, tool_input: { file_path: path.join(repo, "README.md") } });
-  const r = spawnSync(REAL_BUN, [CLI, "shadow", "--hook", "--debounce", "0"], {
-    cwd: repo,
-    input: mdPayload,
-    encoding: "utf8",
-    env: cleanEnv(),
-  });
-  expect(r.status).toBe(0);
-  expect(r.stdout.trim()).toBe("{}");
+  // A non-code edit (.md) starts no shadow run; a code edit does.
+  const hook = (file: string) => {
+    const r = spawnSync(REAL_BUN, [CLI, "shadow", "--hook", "--debounce", "0"], {
+      cwd: repo,
+      input: JSON.stringify({ cwd: repo, tool_input: { file_path: path.join(repo, file) } }),
+      encoding: "utf8",
+      env: cleanEnv(home),
+    });
+    expect(r.status).toBe(0);
+    expect(r.stdout.trim()).toBe("{}");
+    return existsSync(path.join(home, "shadow"));
+  };
+  expect(hook("README.md")).toBe(false);
+  expect(hook("src/v.ts")).toBe(true);
 });

@@ -14,16 +14,16 @@ import * as v from "valibot";
 
 import { waitForDirChange } from "./lease.js";
 import { readJson, writeAtomic } from "./store.ts";
+import { keeperAlive } from "./tree.js";
 
 const DaemonMeta = v.object({
   pid: v.number(),
   socketPath: v.string(),
-  cwd: v.string(),
   configHash: v.string(),
 });
 type DaemonMeta = v.InferOutput<typeof DaemonMeta>;
 
-export type VitestDaemonRequest = {
+type VitestDaemonRequest = {
   configHash: string;
   mode: "full" | "related" | "files";
   changedFiles?: string[];
@@ -32,10 +32,10 @@ export type VitestDaemonRequest = {
   passWithNoTests?: boolean;
 };
 
-export type VitestDaemonResponse =
-  | { type: "done"; exit: number; stdout: string; stderr: string; files: number; ms: number }
+type VitestDaemonResponse =
+  | { type: "done"; exit: number; stdout: string; stderr: string }
   | { type: "restart" }
-  | { type: "fallback"; reason: string };
+  | { type: "fallback" };
 
 type VitestInstance = {
   config: { related?: string[] };
@@ -73,43 +73,15 @@ function socketFile(id: string): string {
   return path.join(tmpdir(), `pvd-${id}.sock`);
 }
 
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
+const pidAlive = (pid: number) => keeperAlive({ pid, start: 0 });
 
 async function importVitestNode(cwd: string): Promise<{ createVitest: (...args: unknown[]) => Promise<VitestInstance> } | undefined> {
-  const candidates: string[] = [];
   try {
-    const req = createRequire(path.join(cwd, "package.json"));
-    try {
-      candidates.push(req.resolve("vitest/node"));
-    } catch {
-      const pkg = req.resolve("vitest/package.json");
-      candidates.push(path.join(path.dirname(pkg), "dist", "node.js"));
-    }
+    const file = createRequire(path.join(cwd, "package.json")).resolve("vitest/node");
+    const mod = (await import(pathToFileURL(file).href)) as { createVitest?: (...args: unknown[]) => Promise<VitestInstance> };
+    if (typeof mod.createVitest === "function") return { createVitest: mod.createVitest };
   } catch {
-    // Walk up node_modules manually.
-    let dir = path.resolve(cwd);
-    for (;;) {
-      const p = path.join(dir, "node_modules", "vitest", "dist", "node.js");
-      if (existsSync(p)) { candidates.push(p); break; }
-      const parent = path.dirname(dir);
-      if (parent === dir) break;
-      dir = parent;
-    }
-  }
-  for (const file of candidates) {
-    try {
-      const mod = (await import(pathToFileURL(file).href)) as { createVitest?: (...args: unknown[]) => Promise<VitestInstance> };
-      if (typeof mod.createVitest === "function") return { createVitest: mod.createVitest };
-    } catch {
-      // Try next candidate.
-    }
+    // No vitest to load: the caller runs vitest directly.
   }
   return undefined;
 }
@@ -189,7 +161,7 @@ export async function runViaVitestDaemon({
   maxWorkers?: number;
   req: Omit<VitestDaemonRequest, "configHash">;
   env?: NodeJS.ProcessEnv;
-}): Promise<{ exit: number; stdout: string; stderr: string; files: number; ms: number } | undefined> {
+}): Promise<{ exit: number; stdout: string; stderr: string } | undefined> {
   if (process.platform === "win32") return undefined;
   const id = daemonId(home, worktree, cwd);
   const sockPath = socketFile(id);
@@ -227,10 +199,9 @@ export async function runViaVitestDaemon({
 
   for (let attempt = 0; attempt < 2; attempt++) {
     const meta = readJson(mPath, DaemonMeta);
-    let needsSpawn = !meta || meta.configHash !== configHash || !pidAlive(meta.pid) || !existsSync(sockPath);
+    const needsSpawn = !meta || meta.configHash !== configHash || !pidAlive(meta.pid) || !existsSync(sockPath);
     if (meta && meta.configHash !== configHash && pidAlive(meta.pid)) {
       try { process.kill(meta.pid, "SIGTERM"); } catch { /* already gone */ }
-      needsSpawn = true;
     }
     if (needsSpawn) {
       const ready = await startDaemon();
@@ -238,7 +209,7 @@ export async function runViaVitestDaemon({
     }
     try {
       const resp = await sendSocketRequest(sockPath, { ...req, configHash });
-      if (resp.type === "done") return { exit: resp.exit, stdout: resp.stdout, stderr: resp.stderr, files: resp.files, ms: resp.ms };
+      if (resp.type === "done") return { exit: resp.exit, stdout: resp.stdout, stderr: resp.stderr };
       if (resp.type === "restart") continue;
       return undefined;
     } catch {
@@ -276,7 +247,7 @@ export function stopVitestDaemons(home: string): number {
  * Entry point for `proctor vitest-daemon ...`: boots a single persistent `createVitest`
  * instance and serves run requests over a Unix domain socket until idle or killed.
  */
-export async function runVitestDaemonServer(argv: string[]): Promise<never> {
+export async function runVitestDaemonServer(argv: string[]): Promise<void> {
   const flagOf = (flag: string): string | undefined => {
     const i = argv.indexOf(flag);
     return i >= 0 ? argv[i + 1] : undefined;
@@ -287,7 +258,6 @@ export async function runVitestDaemonServer(argv: string[]): Promise<never> {
   const expectedConfigHash = flagOf("--config-hash") ?? "";
   const maxWorkersRaw = flagOf("--max-workers");
   const maxWorkers = maxWorkersRaw ? Number(maxWorkersRaw) : undefined;
-  const idleMs = Number(flagOf("--idle-ms")) || DEFAULT_IDLE_MS;
 
   if (!sockPath || !mPath || !root) process.exit(2);
 
@@ -317,26 +287,26 @@ export async function runVitestDaemonServer(argv: string[]): Promise<never> {
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let server: net.Server | undefined;
 
-  const cleanupAndExit = async (code = 0) => {
+  const cleanupAndExit = async () => {
     if (closing) return;
     closing = true;
     if (idleTimer) clearTimeout(idleTimer);
-    try { server?.close(); } catch { /* ignore */ }
+    server?.close();
     rmSync(sockPath, { force: true });
     rmSync(mPath, { force: true });
     try { await vitest.close(); } catch { /* ignore */ }
-    process.exit(code);
+    process.exit(0);
   };
 
   const resetIdle = () => {
     if (idleTimer) clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => { void cleanupAndExit(0); }, idleMs);
+    idleTimer = setTimeout(() => { void cleanupAndExit(); }, DEFAULT_IDLE_MS);
     idleTimer.unref?.();
   };
   resetIdle();
 
-  process.on("SIGTERM", () => { void cleanupAndExit(0); });
-  process.on("SIGINT", () => { void cleanupAndExit(0); });
+  process.on("SIGTERM", () => { void cleanupAndExit(); });
+  process.on("SIGINT", () => { void cleanupAndExit(); });
 
   let queue: Promise<void> = Promise.resolve();
   const origOutWrite = process.stdout.write.bind(process.stdout);
@@ -345,10 +315,9 @@ export async function runVitestDaemonServer(argv: string[]): Promise<never> {
   const handleRequest = async (req: VitestDaemonRequest): Promise<VitestDaemonResponse> => {
     resetIdle();
     if (req.configHash !== expectedConfigHash) {
-      setTimeout(() => { void cleanupAndExit(0); }, 20);
+      setTimeout(() => { void cleanupAndExit(); }, 20);
       return { type: "restart" };
     }
-    const t0 = Date.now();
     const outChunks: string[] = [];
     const errChunks: string[] = [];
     const captureOut = (chunk: string | Uint8Array): boolean => {
@@ -383,23 +352,20 @@ export async function runVitestDaemonServer(argv: string[]): Promise<never> {
       }
 
       if (specs.length === 0) {
-        const exit = req.passWithNoTests || req.mode === "related" ? 0 : 1;
-        return { type: "done", exit, stdout: outChunks.join(""), stderr: errChunks.join(""), files: 0, ms: Date.now() - t0 };
+        const exit = req.passWithNoTests ? 0 : 1;
+        return { type: "done", exit, stdout: outChunks.join(""), stderr: errChunks.join("") };
       }
 
       const res = await vitest.runTestSpecifications(specs, true);
       const passed = res.testModules.every((m) => m.ok()) && !(res.unhandledErrors && res.unhandledErrors.length > 0);
-      process.exitCode = 0;
       return {
         type: "done",
         exit: passed ? 0 : 1,
         stdout: outChunks.join(""),
         stderr: errChunks.join(""),
-        files: specs.length,
-        ms: Date.now() - t0,
       };
-    } catch (err) {
-      return { type: "fallback", reason: err instanceof Error ? err.message : String(err) };
+    } catch {
+      return { type: "fallback" };
     } finally {
       process.stdout.write = origOutWrite;
       process.stderr.write = origErrWrite;
@@ -420,7 +386,7 @@ export async function runVitestDaemonServer(argv: string[]): Promise<never> {
       try {
         req = JSON.parse(line) as VitestDaemonRequest;
       } catch {
-        conn.end(`${JSON.stringify({ type: "fallback", reason: "bad-json" })}\n`);
+        conn.end(`${JSON.stringify({ type: "fallback" })}\n`);
         return;
       }
       queue = queue.then(async () => {
@@ -434,9 +400,5 @@ export async function runVitestDaemonServer(argv: string[]): Promise<never> {
     server!.once("error", reject);
     server!.listen(sockPath, () => resolve());
   });
-  writeAtomic(mPath, JSON.stringify({ pid: process.pid, socketPath: sockPath, cwd: root, configHash: expectedConfigHash } satisfies DaemonMeta));
-
-  // Keep process alive while server listens.
-  await new Promise(() => {});
-  process.exit(0);
+  writeAtomic(mPath, JSON.stringify({ pid: process.pid, socketPath: sockPath, configHash: expectedConfigHash } satisfies DaemonMeta));
 }

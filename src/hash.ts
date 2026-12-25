@@ -1,23 +1,21 @@
 // Unified git, content-hashing, ignored-input, and runtime-version engine.
-// Single owner shared by cas.ts, rts.ts, vitest.ts, compound.ts, runs.ts, and remote-git.ts.
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import * as nodeModule from "node:module";
-import { homedir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 
 import * as v from "valibot";
 
-import { configOf } from "./config.ts";
+import { proctorHome } from "./config.ts";
 import { readJson, writeAtomic } from "./store.ts";
 
 const execFileAsync = promisify(execFile);
 
 export const LOCKFILES = ["bun.lock", "bun.lockb", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"] as const;
-export const IGNORED_NOISE = /(^|\/)(\.DS_Store|\.eslintcache|[^/]*\.tsbuildinfo|[^/]*\.log|[^/]*\.sw[po])$/;
-export const CACHE_DIRS = new Set(["coverage", "_", "tmp", "playwright-report", "test-results"]);
+const IGNORED_NOISE = /(^|\/)(\.DS_Store|\.eslintcache|[^/]*\.tsbuildinfo|[^/]*\.log|[^/]*\.sw[po])$/;
+const CACHE_DIRS = new Set(["coverage", "_", "tmp", "playwright-report", "test-results"]);
 export const SKIP_DIRS = new Set([
   ".git", "node_modules", "dist", "build", "coverage", "out", ".output", ".next",
   ".nuxt", ".svelte-kit", ".turbo", ".cache", ".tanstack", ".vite", ".afk", ".vercel",
@@ -30,12 +28,17 @@ export async function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv, 
   return (await run).stdout;
 }
 
-function cacheHome(env: NodeJS.ProcessEnv = process.env): string {
-  const set = configOf(env).PROCTOR_HOME;
-  if (set) return set;
-  return process.platform === "darwin"
-    ? path.join(homedir(), "Library", "Caches", "proctor")
-    : path.join(env.XDG_CACHE_HOME || path.join(homedir(), ".cache"), "proctor");
+/** The entries of `git status --porcelain=v1 -z`; `from` is a rename's or copy's old path. */
+export function porcelainEntries(status: string): { path: string; from: string | undefined }[] {
+  const tokens = status.split("\0");
+  const entries: { path: string; from: string | undefined }[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const entry = tokens[i]!;
+    if (entry.length < 4) continue;
+    // For renames/copies (`R` or `C`), the next NUL-delimited token is the old path.
+    entries.push({ path: entry.slice(3), from: /[RC]/.test(entry.slice(0, 2)) ? tokens[++i] : undefined });
+  }
+  return entries;
 }
 
 /** Walks up from `cwd` to locate `.git` directly (~0.05 ms, zero subprocesses). */
@@ -112,12 +115,8 @@ export const isTsModule = (rel: string): boolean => TS_MODULE_RE.test(rel) && !D
 let bunTsTranspiler: { transformSync(code: string): string } | undefined;
 let bunTsxTranspiler: { transformSync(code: string): string } | undefined;
 
-/**
- * Strips comments and collapses horizontal/blank-line whitespace outside strings, templates,
- * and regex literals (preserving line breaks for ASI safety). Used under Node when Bun's
- * native transpiler is unavailable.
- */
-function stripCommentsAndFormat(code: string): string {
+/** Strips comments outside strings, templates and regex literals, keeping line breaks. */
+export function stripComments(code: string): string {
   let out = "";
   const n = code.length;
   let i = 0;
@@ -126,13 +125,11 @@ function stripCommentsAndFormat(code: string): string {
   while (i < n) {
     const ch = code[i]!;
     const next = code[i + 1];
-    // Line comment
     if (ch === "/" && next === "/") {
       i += 2;
       while (i < n && code[i] !== "\n") i++;
       continue;
     }
-    // Block comment
     if (ch === "/" && next === "*") {
       i += 2;
       let hadNl = false;
@@ -181,7 +178,15 @@ function stripCommentsAndFormat(code: string): string {
     if (ch !== " " && ch !== "\t" && ch !== "\r") prevNonWs = ch;
     i++;
   }
-  return out
+  return out;
+}
+
+/**
+ * Comment-free text with horizontal and blank-line whitespace collapsed (line breaks kept for ASI
+ * safety). Used under Node when Bun's native transpiler is unavailable.
+ */
+function stripCommentsAndFormat(code: string): string {
+  return stripComments(code)
     .split("\n")
     .map((line) => line.replace(/[ \t\r]+/g, " ").trim())
     .filter((line) => line.length > 0)
@@ -218,7 +223,7 @@ export function stripToCanonicalJs(rel: string, src: string): string {
  * Computes a semantic hash of a TypeScript module by stripping types, comments, and formatting.
  * Returns "" for non-TS files or on any parser fallback so callers safely fall back to raw SHA-256.
  */
-export function semanticHashTs(rel: string, buf: Buffer): string {
+function semanticHashTs(rel: string, buf: Buffer): string {
   const js = stripToCanonicalJs(rel, buf.toString("utf8"));
   if (!js) return "";
   const prefix = typeof Bun !== "undefined" && typeof Bun.Transpiler === "function" ? "b1:" : "n1:";
@@ -244,7 +249,7 @@ export class StatCache {
 
   constructor(worktree: string, env: NodeJS.ProcessEnv = process.env) {
     this.worktree = realpathSync(worktree);
-    this.file = path.join(cacheHome(env), "stat-cache", `${createHash("sha256").update(this.worktree).digest("hex").slice(0, 16)}.tsv`);
+    this.file = path.join(proctorHome(env), "stat-cache", `${createHash("sha256").update(this.worktree).digest("hex").slice(0, 16)}.tsv`);
     this.load();
   }
 
@@ -349,7 +354,7 @@ export class StatCache {
   }
 }
 
-export function contentOrStatStamp(file: string): string {
+function contentOrStatStamp(file: string): string {
   try {
     const st = statSync(file);
     return st.isFile() && st.size <= 2 * 1024 * 1024
@@ -520,7 +525,7 @@ export async function runtimeVersionOf(
   const memHit = memoryVersionCache.get(memKey);
   if (memHit !== undefined) return memHit;
 
-  const storePath = path.join(cacheHome(env), "runtime-versions.json");
+  const storePath = path.join(proctorHome(env), "runtime-versions.json");
   const resolved = extraArgs.length === 0 ? resolveExecutable(bin, env) : undefined;
   let statKey: { size: number; mtimeMs: number } | undefined;
   if (resolved) {

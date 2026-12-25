@@ -1,12 +1,8 @@
 #!/bin/sh
 # Sends verification commands through `proctor run`, and everything else straight
 # to the real tool. This file is the `bun` shim; `bunx` and `npx` are links to it.
-# What it routes is `routed` in src/invocation.ts, kept in step by test/shim.test.ts,
-# which runs this file against every tool and script in that table.
-#
-#   bun test
-#   bun [--filter x] run <script>   check, test, typecheck, lint, e2e, build (and their `:` forms), knip
-#   bun x <tool>, bunx <tool>, npx <tool>   a type checker, linter or test runner
+# test/shim.test.ts holds what it routes and runs this file against every tool and
+# script in the tables in src/invocation.ts.
 #
 # A job proctor started has PROCTOR_JOB set, so the scripts it runs inside (check runs
 # lint, typecheck, ...) go straight to the tool and are logged once, as part of it.
@@ -99,8 +95,7 @@ if [ -z "$PROCTOR_JOB" ] && [ -z "$endless" ]; then
             esac
           done
           # A `:up`/`:down`/`:status`/`:start`/`:stop` script runs a service (`test:pg:up`), not
-          # a check: caching its exit or running it on a remote machine would skip the real work
-          # (SERVICE_SUFFIXES and SCRIPTS in src/invocation.ts).
+          # a check: caching its exit or running it on a remote machine would skip the real work.
           case "$script" in
             *:watch | *:up | *:down | *:status | *:start | *:stop) ;;
             run-e2e.ts | */run-e2e.ts | check | check:* | test | test:* | typecheck | typecheck:* | lint | lint:* | e2e | e2e:* | build | build:* | knip) route=1 ;;

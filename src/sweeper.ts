@@ -14,7 +14,6 @@ import path from "node:path";
 
 import * as v from "valibot";
 
-import { configOf } from "./config.ts";
 import { readJson, updateJson } from "./store.ts";
 
 const SweepStamp = v.object({ at: v.number() });
@@ -47,25 +46,24 @@ const KEEP_NAME_PATTERNS = [/(^|[-_])shared($|[-_])/i, /pgroll/i, /(^|[-_])prod(
 
 export function parseDockerTimestamp(createdAt: string): number | undefined {
   // Docker prints e.g. "2026-11-28 22:01:16 +0700 WIB" or "2026-11-28 22:01:16 +0000 UTC".
-  const m = String(createdAt).match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})\s*([+-]\d{2})(\d{2})/);
+  const m = createdAt.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})\s*([+-]\d{2})(\d{2})/);
   if (m) {
     const iso = `${m[1]}T${m[2]}${m[3]}:${m[4]}`;
     const ms = Date.parse(iso);
     if (Number.isFinite(ms)) return ms;
   }
-  const fallback = Date.parse(String(createdAt));
-  return Number.isFinite(fallback) ? fallback : undefined;
+  return undefined;
 }
 
 export function isOrphanTestPostgres(
   container: DockerContainer,
   { maxAgeMin = 120, nowMs = Date.now() }: { maxAgeMin?: number; nowMs?: number } = {},
 ): boolean {
-  const image = (container.image ?? "").toLowerCase();
-  const name = container.name ?? "";
+  const image = container.image.toLowerCase();
+  const name = container.name;
   const labels = container.labels ?? "";
 
-  // Only target official postgres images (excludes pgvector app DBs unless named explicitly).
+  // Only the official postgres image; pgvector app DBs are never touched.
   if (!/^postgres(:|$)/.test(image)) return false;
   if (labels.includes("proctor.keep=true")) return false;
   if (KEEP_NAME_PATTERNS.some((re) => re.test(name))) return false;
@@ -92,8 +90,7 @@ function hasActivePgConnections(id: string): boolean {
       ],
       { encoding: "utf8", timeout: 2_000, stdio: ["ignore", "pipe", "ignore"] },
     ).trim();
-    const count = Number(out);
-    return Number.isFinite(count) && count > 0;
+    return Number(out) > 0;
   } catch {
     // If psql isn't available or user differs, treat as unknown/idle only if old enough.
     return false;
@@ -121,14 +118,12 @@ export function sweepOrphanPostgres({
   dryRun = false,
   maxAgeMin = 120,
   nowMs = Date.now(),
-  checkActive = true,
   containers,
   removeFn,
 }: {
   dryRun?: boolean;
   maxAgeMin?: number;
   nowMs?: number;
-  checkActive?: boolean;
   containers?: DockerContainer[];
   removeFn?: (id: string) => void;
 } = {}): SweepResult {
@@ -141,7 +136,7 @@ export function sweepOrphanPostgres({
   for (const c of list) {
     if (!isOrphanTestPostgres(c, { maxAgeMin, nowMs })) continue;
     candidates.push(c);
-    if (checkActive && !containers && hasActivePgConnections(c.id)) {
+    if (!containers && hasActivePgConnections(c.id)) {
       skippedActive.push(c);
       continue;
     }
@@ -161,39 +156,31 @@ export function sweepOrphanPostgres({
   return { scanned: list.length, candidates, reaped, skippedActive, errors };
 }
 
-export function maybeAutoSweep(home: string, cliPath: string, env: NodeJS.ProcessEnv = process.env): boolean {
-  if (!configOf(env).PROCTOR_SWEEP) return false;
+export function maybeAutoSweep(home: string, cliPath: string): void {
   const intervalMs = 30 * 60_000;
   const now = Date.now();
   const stampFile = path.join(home, "last-sweep.json");
-  // Fast lock-free read: skip acquiring the directory lock on the 99.9% of runs where a sweep ran recently.
-  try {
-    const seen = readJson(stampFile, SweepStamp);
-    if (seen && now - seen.at < intervalMs) return false;
-  } catch {
-    // Fall through to locked update.
-  }
-  // Under the stamp's lock, so one of several jobs starting together sweeps.
   let due = false;
   try {
+    // Lock-free first: on almost every run a sweep ran recently.
+    const seen = readJson(stampFile, SweepStamp);
+    if (seen && now - seen.at < intervalMs) return;
+    // Under the stamp's lock, so one of several jobs starting together sweeps.
     updateJson(stampFile, SweepStamp, (last) => {
       due = !last || !(now - last.at < intervalMs);
       return due || !last ? { at: now } : last;
     });
   } catch {
-    return false;
+    return;
   }
-  if (!due) return false;
+  if (!due) return;
   // Fire-and-forget detached sweep so verification latency is never impacted.
   try {
     const child = spawn(process.execPath, [cliPath, "sweep", "--quiet"], {
       detached: true,
       stdio: "ignore",
-      env: { ...env, PROCTOR_HOME: home, PROCTOR_JOB: "1" },
+      env: { ...process.env, PROCTOR_HOME: home, PROCTOR_JOB: "1" },
     });
     child.unref();
-    return true;
-  } catch {
-    return false;
-  }
+  } catch { /* the next heavy run tries again */ }
 }
