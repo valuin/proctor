@@ -12,7 +12,7 @@ proctor schedules every check on the machine. Fast checks and heavy ones get sep
   <img src="docs/readme/flow.png" alt="Without proctor, six agents start their checks at once, four on the local machine and two on a remote host over rsync and ssh. With proctor, the bun, bunx and npx shims send every check to one scheduler. It picks a fast or heavy lane, sends heavy runs to a remote host when the heavy lane is full (0.94 s instead of 24.9 s), replays checks that already passed (0.09 s instead of 5.18 s), and gives each lane its own slots: tsc took 22 s instead of 779 s while six agents ran vitest, and peak memory fell from 22.2 GB to 5.4 GB." width="100%">
 </p>
 
-proctor is at `0.1.0`. Commands, flags and environment variables may change before `1.0`.
+Commands, flags and environment variables may change before `1.0`.
 
 ## Results
 
@@ -151,7 +151,7 @@ Every tenth hit runs for real to catch this. A result that doesn't match deletes
 
 ### `proctor run [--lane fast|heavy] [--tier inner|gate] [--no-cas] [--remote] [--hybrid] [--] <command...>`
 
-Runs a check, tees its output, and adds a line to `runs.jsonl` in `~/Library/Caches/proctor` (`~/.cache/proctor` on Linux and Windows, or `PROCTOR_HOME`). That folder is `<home>` below. Runs that aren't split through the per-file test cache also log `peakRssMb` and `avgCores`: the peak memory and mean CPU use in cores of the run's processes, including browsers and others that leave its process group, sampled every 2 s. A process that starts and ends between two samples is missed. On Windows both come from the Job Object when the run ends, and `peakRssMb` there is peak committed memory, not resident memory.
+Runs a check, tees its output, and adds a line to `runs.jsonl` in `~/Library/Caches/proctor` (`~/.cache/proctor` on Linux and Windows, or `PROCTOR_HOME`). That folder is `<home>` below. Commands proctor runs as they are on this machine (not per-file `bun test`, Vitest, compound, sharded, workspace or remote runs) also log `peakRssMb` and `avgCores`: the peak memory and mean CPU use in cores of the run's processes, including browsers and others that leave its process group, sampled every 2 s. A process that starts and ends between two samples is missed. On Windows both come from the Job Object when the run ends, and `peakRssMb` there is peak committed memory, not resident memory.
 
 `--tier gate` (or `PROCTOR_TIER=gate`) marks a merge-gate run, the final check before you merge. A run marked this way skips the cache (unless `PROCTOR_CAS=force`) and runs Playwright with no failure cap.
 
@@ -208,7 +208,7 @@ jq -c --arg id 'RUN_ID' 'select(.runId == $id) |
 
 #### Test Postgres sweeper
 
-- `proctor sweep [--dry-run] [--max-age <minutes>]` removes idle `postgres:*` containers whose names match test, review, PR or `t3-*-db-*` patterns, that are older than 120 min by default, and that have 0 active queries in `pg_stat_activity`.
+- `proctor sweep [--dry-run] [--max-age <minutes>]` removes idle `postgres:*` containers whose names match test, review, PR, `t3-*-db-*`, `bench-*`, `proctor-*` or `ephemeral-*` patterns (`_` works like `-` after those three), that are older than 120 min by default, and that have 0 active queries in `pg_stat_activity`.
 - It skips app databases, shared or PgRoll daemons, and containers labeled `proctor.keep=true`.
 - It also runs in the background at most once every 30 min during heavy runs. Turn that off with `PROCTOR_SWEEP=off`.
 
@@ -216,7 +216,7 @@ jq -c --arg id 'RUN_ID' 'select(.runId == $id) |
 
 - Passing (`exit === 0`) results are saved in `~/.cache/proctor/verdicts/` (`PROCTOR_CAS_DIR` overrides it, and with `PROCTOR_HOME` set they go in `<PROCTOR_HOME>/verdicts`).
 - A run that matches an earlier pass in any worktree replays its saved stdout and stderr. Set `PROCTOR_CAS=on|shadow|off|force` to control this (`shadow` saves passes without replaying them).
-- The key covers the command (ignoring `--parallel=N`), the folder inside the worktree, the runtime version, the HEAD commit, the environment, and a hash of the whole working tree: tracked and untracked files, hashed through a temporary index so your git index isn't touched. Single-file `bun test <file>` runs use the same tree hash, because tests can read files they don't import, such as migrations or fixtures.
+- The key covers the command (ignoring `--parallel=N`), the folder inside the worktree, the runtime version, the HEAD commit, the environment, and a hash of the whole working tree: tracked and untracked files, hashed directly so your git index isn't touched. Single-file `bun test <file>` runs use the same tree hash, because tests can read files they don't import, such as migrations or fixtures.
 - Gitignored files count too: `.env` files and generated sources by content (by size and modification time above 2 MB), and each `node_modules` by whether it's installed. Hidden folders, report folders, logs and build caches are left out.
 - Environment variables count except session, terminal, token and agent variables (`PATH`, `TERM*`, `SSH_*`, `PROCTOR_*`, anything with `SESSION` or `TOKEN` in its name, and similar).
 - Outside state such as a running database isn't in the key, so a change there can replay a stale pass. See [When a cached pass looks wrong](#when-a-cached-pass-looks-wrong).
@@ -273,7 +273,7 @@ jq -c --arg id 'RUN_ID' 'select(.runId == $id) |
 - proctor calls `<program> <worktree> -- <command...>` with `PROCTOR_REMOTE_CWD` set to the folder inside the worktree and `PROCTOR_REMOTE_CACHE` set to `<home>/remote`, then exits with `<program>`'s exit code.
 - Exit code 75 means the run didn't start remotely (the host didn't answer or the upload timed out). Overflow runs then run locally and log `fallback: "local"` in `runs.jsonl`. Runs sent with `--remote` exit 75.
 - `proctor run --remote` sends that run in any lane. It needs `PROCTOR_REMOTE` (and the repo in `PROCTOR_REMOTE_REPOS`, if that's set), and exits with an error instead of running locally when either is missing.
-- Remote runs skip local warm services and the per-file cache. Their `runs.jsonl` line records `remote` (`asked`, `queued`, `full` or `forced`) and `waitMs: 0`.
+- Remote runs skip local warm services and the per-file cache. Their `runs.jsonl` line records `remote` (`asked`, `e2e`, `forced`, `queued`, `full` or `idle`) and `waitMs: 0`. A `--hybrid` run records `remote: "hybrid"` with its local queue wait.
 - Before sending a cacheable run, proctor calls `<program> --runtime <worktree> -- <bin>`, where `<bin>` is the command's first word. `<program>` prints one line naming the host and `<bin>`'s version (for example `build-vm Linux x86_64 1.3.4`), and that line takes the place of the local runtime version in the cache key. Remote passes replay only for remote runs that print the same line. Hits replay without syncing, misses tee output to `<home>/logs` and save passes as usual, and sampled `PROCTOR_CAS_VERIFY` hits rerun remotely.
 - If `--runtime` exits non-zero or prints nothing, the run goes remote without caching. Merge-gate runs (including `--tier gate`) and commands that write output files skip both the cache and `--runtime`.
 - `PROCTOR_REMOTE_CORES=<N>` sets `--parallel=<N>` on `bun test` commands sent remotely, including `bun run test*` when that script is just `bun test …` (no env prefix, runner or pre/post script), which goes as that `bun test`. A `--parallel` already given stays as it is. An e2e run gets the number as `PROCTOR_WORKERS`.
@@ -335,10 +335,10 @@ jq -c --arg id 'RUN_ID' 'select(.runId == $id) |
 `shims/bun` routes these commands through `proctor run` and passes everything else to the real tool. `shims/bunx` and `shims/npx` are symlinks to `shims/bun`, and `shims/proctor` is a symlink to the CLI.
 
 - `bun test`
-- `bun run <script>` for `check`, `test`, `typecheck`, `lint`, `e2e`, `build` (each with its `:` forms) and `knip`, including behind `--filter`: `bun run --filter web typecheck`, `bun --filter web run test`
+- `bun run <script>` for `check`, `test`, `typecheck`, `lint`, `e2e`, `build` (each with its `:` forms, except the service and watch suffixes below) and `knip`, including behind `--filter`: `bun run --filter web typecheck`, `bun --filter web run test`
 - `bun x <tool>`, `bunx <tool>` and `npx <tool>` for `tsc`, `tsgo`, `tsrs`, `oxlint`, `eslint`, `biome`, `prettier`, `knip`, `vitest`, `jest` and `playwright test`
 
-Watch and interactive modes pass straight through: `--watch`, `--watchAll`, `--hot`, `--ui` and `*:watch` scripts. Scripts started inside a proctor run see `PROCTOR_JOB=1` and pass through too.
+Watch and interactive modes pass straight through: `--watch`, `--watchAll`, `--hot`, `--ui` and `*:watch` scripts. So do service scripts (`*:up`, `*:down`, `*:status`, `*:start` and `*:stop`). Scripts started inside a proctor run see `PROCTOR_JOB=1` and pass through too.
 
 ### `takeSlot`
 
@@ -353,4 +353,4 @@ try {
 }
 ```
 
-`takeSlot` waits for one of the machine's heavy slots, so a suite started outside `proctor run` shares the same budget. `priority` is the expected duration in milliseconds. Shorter runs go first, and a run that has waited long enough moves ahead of shorter ones. `count` sets the pool size (a quarter of the cores by default, at most 4, and `0` turns the budget off).
+`takeSlot` waits for one of a set of slots that its callers share across repositories, so suites started outside `proctor run` take turns. These slots are separate from `proctor run`'s lanes. `priority` is the expected duration in milliseconds. Shorter runs go first, and a run that has waited long enough moves ahead of shorter ones. `count` sets the pool size (a quarter of the cores by default, at most 4, and `0` turns the budget off).

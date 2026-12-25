@@ -13,8 +13,6 @@
       "before": 794,
       "after": 394,
       "unit": "s",
-      "before_text": "794 s",
-      "after_text": "394 s",
       "verb": "faster"
     },
     {
@@ -23,8 +21,6 @@
       "before": 4282,
       "after": 1714,
       "unit": "s",
-      "before_text": "4,282 s",
-      "after_text": "1,714 s",
       "verb": "less"
     },
     {
@@ -33,8 +29,6 @@
       "before": 22.2,
       "after": 5.4,
       "unit": "GB",
-      "before_text": "22.2 GB",
-      "after_text": "5.4 GB",
       "verb": "less"
     },
     {
@@ -43,12 +37,9 @@
       "before": 779,
       "after": 22,
       "unit": "s",
-      "before_text": "779 s",
-      "after_text": "22 s",
       "verb": "faster"
     }
   ],
-  "no_cost_reason": "Time, CPU and memory all went down; agent failures went from 18 to 0 (footer).",
   "footer": "vitest 3.0.6 on 167 files. Each agent made a different edit (docs, clean, leaf, wide, targeted, same-leaf). Medians of 3 rounds, alternating with and without proctor, with the cache warmed on an unedited HEAD. Without proctor every agent timed out in every round (load around 80), with proctor none did. tsc took 52 to 818 s without and 9 to 35 s with. Shared Mac, Dec 2026.",
   "icon": "excalidraw.svg"
 }
