@@ -1,23 +1,31 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { invocationOf } from "../src/invocation.ts";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+import { hasMemoryRoom } from "../src/pressure.ts";
+import { takeSlot } from "../src/slots.js";
 import { configOf } from "../src/config.ts";
 import {
   admissionLaneOf,
   armOf,
   commandFor,
+  formatDemand,
   gitPlace,
   goThreadsFor,
   injectBunParallel,
   laneOf,
+  lightTimedRun,
   recordCmdDuration,
   repoConfigOf,
   roleOf,
+  scriptDemand,
+  scriptHistory,
+  shortTimedTest,
   slotPolicyForLane,
+  timedTestHistory,
   typicalMsOf,
 } from "../src/runs.ts";
 
@@ -171,6 +179,210 @@ test("a heavy command that has been short waits in the fast lane, except a brows
   expect(lane(["bun", "run", "test:affected"], 2_000)).toBe("heavy");
   expect(lane(["bunx", "playwright", "test"], 2_000)).toBe("heavy");
 });
+
+test("only the report destination varies in a timed Bun test's history", () => {
+  const prefix = ["/usr/bin/time", "-l", "-o", "a", "bun"];
+  const key = timedTestHistory([...prefix, "test", "one two"], "pkg", {}, { PROCTOR_SLOTS: "auto" })?.();
+  expect(key).toBeDefined();
+  expect(timedTestHistory([...prefix, "test", "one", "two"], "pkg", {}, { PROCTOR_SLOTS: "auto" })?.()).not.toBe(key);
+  expect(timedTestHistory([...prefix, "test", "one two"], "other", {}, { PROCTOR_SLOTS: "auto" })?.()).not.toBe(key);
+  for (const name of ["build", "test:affected", "test:e2e", "test:playwright", "test:pinned"]) {
+    expect(timedTestHistory([...prefix, "run", name], "", { "test:pinned": "heavy" }, { PROCTOR_SLOTS: "auto" })).toBeUndefined();
+  }
+  const log = path.join(home, "runs.jsonl");
+  writeFileSync(log, "");
+  const record = (ms: number) => recordCmdDuration(log, { repo, cmd: "same report", ms }, { key: key!, light: true });
+  record(500);
+  record(600);
+  expect(shortTimedTest(log, repo, key!)).toBe(false);
+  record(15_000);
+  expect(shortTimedTest(log, repo, key!)).toBe(true);
+  expect(shortTimedTest(log, "other", key!)).toBe(false);
+  expect(typicalMsOf(log, { repo, cmd: "same report" })).toBe(600);
+  record(15_001);
+  expect(shortTimedTest(log, repo, key!)).toBe(false);
+});
+
+test("backfill needs a light history and an automatic fast pool", () => {
+  const argv = ["/usr/bin/time", "-l", "-o", "out", "bun", "run", "test:screens"];
+  for (const env of [{ PROCTOR_BACKFILL: "off" }, { PROCTOR_FAST_SLOTS: "4" }, { PROCTOR_FAST_SLOTS: "off" }]) {
+    expect(timedTestHistory(argv, "", {}, { PROCTOR_SLOTS: "auto", ...env })).toBeUndefined();
+  }
+  const key = timedTestHistory(argv, "", {}, { PROCTOR_SLOTS: "auto" })!();
+  expect(timedTestHistory(argv, "", {}, { PROCTOR_SLOTS: "auto", PWD: "/different" })?.()).toBe(key);
+  const changed = timedTestHistory(argv, "", {}, { PROCTOR_SLOTS: "auto", TEST_WORKERS: "many-workers" })?.();
+  expect(changed).not.toBe(key);
+  expect(changed).not.toContain("many-workers");
+  const log = path.join(home, "runs.jsonl");
+  writeFileSync(log, "");
+  const run = { repo, cmd: "timed", ms: 650 };
+  for (let i = 0; i < 3; i++) recordCmdDuration(log, run, { key, light: true });
+  expect(shortTimedTest(log, repo, key)).toBe(true);
+  recordCmdDuration(log, run, { key, light: false });
+  expect(shortTimedTest(log, repo, key)).toBe(false);
+});
+
+test("predicted work needs spare memory and cannot cross a pressure threshold", () => {
+  const gb = 1024 ** 3;
+  const stable = { level: 1, totalMemBytes: 16 * gb, compressedRatio: 0.16, tier: "elevated" as const, swapoutsPerSec: 0, compressionsPerSec: 0 };
+  expect(hasMemoryRoom(stable, gb, 256)).toBe(true);
+  expect(hasMemoryRoom(stable, gb, 513)).toBe(false);
+  expect(hasMemoryRoom(stable, 3 * gb, 1024)).toBe(false);
+  expect(hasMemoryRoom({ ...stable, swapoutsPerSec: 1 }, gb, 256)).toBe(false);
+  expect(hasMemoryRoom({ ...stable, compressionsPerSec: 2000 }, gb, 256)).toBe(false);
+  expect(hasMemoryRoom({ ...stable, tier: "warn", compressedRatio: 0.23 }, gb, 256)).toBe(false);
+});
+
+test("only bounded local formatter inputs get a cold prediction", () => {
+  const predict = (...args: string[]) => formatDemand(["bunx", "oxfmt", ...args], repo);
+  writeFileSync(path.join(repo, "one.ts"), "const x=1");
+  expect(predict("--write", "one.ts")).toBeUndefined();
+  mkdirSync(path.join(repo, "node_modules/.bin"), { recursive: true });
+  writeFileSync(path.join(repo, "node_modules/.bin/oxfmt"), "");
+  expect(predict("--check", "one.ts")).toEqual({ cores: 2, rssMb: 256 });
+  writeFileSync(path.join(repo, "two.js"), Buffer.alloc(256 * 1024));
+  expect(predict("--write", "two.js")).toBeDefined();
+  for (const args of [[], ["."], ["*.ts"], ["missing.ts"], ["--ignore-path", "one.ts"], ["one.ts", "two.js"], Array(5).fill("one.ts")]) {
+    expect(predict("--write", ...args)).toBeUndefined();
+  }
+});
+
+test("direct scripts need two fresh, complete, light observations of the same input", () => {
+  const log = path.join(home, "runs.jsonl");
+  const argv = ["bun", "one.ts", "a b"];
+  writeFileSync(path.join(home, "one.ts"), "console.log(1)");
+  const key = scriptHistory(argv, home, {})!()!;
+  expect(key).toHaveLength(64);
+  expect(scriptHistory(["bun", "one.ts", "a", "b"], home, {})!()).not.toBe(key);
+  expect(scriptHistory(argv, home, { WORKERS: "8" })!()).not.toBe(key);
+  expect(scriptHistory(["bun", "run-e2e.ts"], home)).toBeUndefined();
+  expect(scriptHistory(["node", "-e", "foo"], home)).toBeUndefined();
+  const row = { scriptKey: key, at: new Date().toISOString(), exit: 0, ms: 900, avgCores: 0.2, peakRssMb: 20 };
+  const write = (...rows: unknown[]) => writeFileSync(log, rows.map((r) => JSON.stringify(r)).join("\n"));
+  write(row);
+  expect(scriptDemand(log, key)).toBeUndefined();
+  write({ ...row, avgCores: 0.9, peakRssMb: 220 }, row);
+  expect(scriptDemand(log, key)).toEqual({ cores: 2, rssMb: 440 });
+  for (const change of [{ exit: 1 }, { signal: "SIGTERM" }, { avgCores: undefined }, { peakRssMb: 0 }, { peakRssMb: 513 },
+    { avgCores: 1.1 }, { ms: 5001 }, { at: "invalid" }, { at: new Date(Date.now() - 3_601_000).toISOString() }]) {
+    write(row, row, { ...row, ...change });
+    expect(scriptDemand(log, key)).toBeUndefined();
+  }
+  writeFileSync(path.join(home, "one.ts"), "console.log(123)");
+  expect(scriptHistory(argv, home, {})!()).not.toBe(key);
+});
+
+test("a subsecond command can use multiple cores before the first tree sample", () => {
+  const file = path.join(home, "report");
+  const report = (user: string, rss = 12345678) => writeFileSync(file,
+    `  0.67 real    ${user} user    0.05 sys\n    ${rss}  maximum resident set size\n`);
+  expect(lightTimedRun(file, 0, {})).toBe(false);
+  report("2.94");
+  expect(lightTimedRun(file, 0, {})).toBe(false);
+  report("0.10", 2 ** 31);
+  expect(lightTimedRun(file, 0, {})).toBe(false);
+  report("0.10");
+  expect(lightTimedRun(file, 0, {})).toBe(true);
+  expect(lightTimedRun(file, Date.now() + 10_000, {})).toBe(false);
+  expect(lightTimedRun(file, 0, { avgCores: 2 })).toBe(false);
+  expect(lightTimedRun(file, 0, { peakRssMb: 2048 })).toBe(false);
+  writeFileSync(file, "truncated");
+  expect(lightTimedRun(file, 0, {})).toBe(false);
+});
+
+test.skipIf(process.platform !== "darwin")("backfill leaves the full fast pool available and releases its lease", async () => {
+  const env = {
+    ...process.env, PROCTOR_HOME: home, PROCTOR_SWEEP: "off", PROCTOR_CAS: "off", PROCTOR_REMOTE: "",
+    PROCTOR_HEAVY_SLOTS: "1", PROCTOR_FAST_SLOTS: "auto", PROCTOR_BACKFILL: "",
+  };
+  // Hold machine inputs constant even on a busy test runner.
+  const machine = path.join(home, "room.mjs");
+  writeFileSync(machine, `
+    import os from "node:os";
+    import { syncBuiltinESMExports } from "node:module";
+    os.loadavg = () => [1,1,1];
+    os.availableParallelism = () => 16;
+    syncBuiltinESMExports();
+  `);
+  writeFileSync(path.join(repo, "one.test.ts"), `
+    import { test, expect } from "bun:test";
+    import { countHeldSlots, takeSlot } from ${JSON.stringify(path.join(import.meta.dir, "../src/slots.js"))};
+    import { existsSync } from "node:fs";
+    test("all six fast slots are usable during backfill", async () => {
+      const root = ${JSON.stringify(path.join(home, "lane-slots", "fast"))};
+      await Bun.sleep(75);
+      if (!existsSync(root + "/backfill")) return;
+      const releases = [];
+      try {
+        for (let i = 0; i < 6; i++) releases.push(await takeSlot({root, count: 6}));
+        expect(countHeldSlots(root)).toBe(6);
+      } finally {
+        for (const release of releases) release();
+      }
+    });
+  `);
+  const run = (name: string) => {
+    writeFileSync(path.join(home, "pressure-cache.json"), JSON.stringify({
+      at: Date.now(), level: 1, compressedRatio: 0, totalMemBytes: 48 * 1024 ** 3, tier: "normal",
+      swapouts: 0, compressions: 0, swapoutsPerSec: 0, compressionsPerSec: 0,
+    }));
+    const report = path.join(home, name);
+    const argv = ["/usr/bin/time", "-l", "-o", report, "bun", "test", "one.test.ts"];
+    const result = spawnSync("node", ["--import", machine, cli, "run", "--no-cas", "--", ...argv], { cwd: repo, env, encoding: "utf8", timeout: 4_000 });
+    expect(result.stderr).toContain("1 pass");
+    expect(readFileSync(report, "utf8")).toContain("maximum resident");
+    const row = logged().at(-1);
+    expect(row).toMatchObject({ argv, lane: "heavy", exit: 0 });
+    return row;
+  };
+  for (let i = 0; i < 4; i++) expect(run("warm " + i).admittedLane).toBeUndefined();
+  const release = await takeSlot({ root: path.join(home, "lane-slots", "heavy"), count: 1 });
+  try {
+    expect(run("new report")).toMatchObject({ admittedLane: "backfill", slotCount: 1 });
+    expect(existsSync(path.join(home, "lane-slots", "fast", "backfill"))).toBe(false);
+  } finally {
+    release();
+  }
+}, 15_000);
+
+test.skipIf(process.platform !== "darwin")("a changing list of small files borrows once without a free heavy slot", async () => {
+  const machine = path.join(home, "machine.mjs");
+  writeFileSync(machine, `
+    import os from "node:os";
+    import { syncBuiltinESMExports } from "node:module";
+    os.loadavg = () => [1,1,1];
+    os.availableParallelism = () => 16;
+    os.freemem = () => 4 * 1024 ** 3;
+    syncBuiltinESMExports();
+  `);
+  const bin = path.join(repo, "node_modules/.bin");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(path.join(bin, "oxfmt"), "#!/bin/sh\ncat \"$2\"\n", { mode: 0o755 });
+  writeFileSync(path.join(bin, "bunx"), "#!/bin/sh\nexec \"$@\"\n", { mode: 0o755 });
+  const env = {
+    ...process.env, PATH: bin + ":" + process.env.PATH, PROCTOR_HOME: home, PROCTOR_ROLE: "fg", PROCTOR_SWEEP: "off",
+    PROCTOR_REMOTE: "", PROCTOR_BACKFILL: "on", PROCTOR_HEAVY_SLOTS: "auto", PROCTOR_FAST_SLOTS: "auto",
+  };
+  const root = path.join(home, "lane-slots", "heavy");
+  const releases = [];
+  try {
+    for (let i = 0; i < 3; i++) releases.push(await takeSlot({ root, count: 3 }));
+    for (const file of ["one.ts", "two.ts"]) {
+      writeFileSync(path.join(repo, file), file);
+      writeFileSync(path.join(home, "pressure-cache.json"), JSON.stringify({
+        at: Date.now(), level: 1, compressedRatio: 0.16, totalMemBytes: 48 * 1024 ** 3, tier: "elevated",
+        swapouts: 0, compressions: 0, swapoutsPerSec: 0, compressionsPerSec: 0,
+      }));
+      const out = spawnSync("node", ["--import", machine, cli, "run", "--no-cas", "--", "bunx", "oxfmt", "--write", file],
+        { env, cwd: repo, timeout: 4000, encoding: "utf8" });
+      expect(out.stdout).toBe(file);
+      expect(logged().at(-1)).toMatchObject({ lane: "heavy", admittedLane: "backfill", exit: 0, slotCount: 1 });
+      expect(existsSync(path.join(home, "lane-slots/fast/backfill"))).toBe(false);
+    }
+  } finally {
+    for (const release of releases) release();
+  }
+}, 12_000);
 
 test("a short heavy command runs while a long one holds the only heavy slot", async () => {
   writeFileSync(path.join(repo, "package.json"), JSON.stringify({ scripts: { "test:unit": "echo tested" } }));
@@ -431,6 +643,7 @@ test("unset and empty settings take their defaults", () => {
       PROCTOR_CAS: "on",
       PROCTOR_CAS_VERIFY: 10,
       PROCTOR_SLOTS: 0,
+      PROCTOR_BACKFILL: true,
       PROCTOR_E2E_SLOTS: 1,
       PROCTOR_PARALLEL: "auto",
       PROCTOR_PGLITE_SNAP: "auto",

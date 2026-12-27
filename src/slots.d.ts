@@ -30,6 +30,8 @@ export function takeSlot(options?: {
   root?: string;
   priority?: number;
   ready?: () => boolean;
+  /** Try a separate lease once, only if every slot is held on arrival. */
+  onFull?: (() => SlotRelease | undefined) | undefined;
 }): Promise<SlotRelease>;
 
 /**

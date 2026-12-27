@@ -27,7 +27,7 @@
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, watch, writeFileSync } from "node:fs";
 import path from "node:path";
 
-import { keeperAlive } from "./tree.js";
+import { checkStarts, keeperAlive } from "./tree.js";
 
 /** @typedef {import("./tree.js").Keeper} Keeper */
 /**
@@ -59,15 +59,18 @@ const ABSENT = new Set(["ENOENT", "ENOTDIR", "EISDIR"]);
 const me = () => ({ pid: process.pid, start: Math.round(performance.timeOrigin) });
 const nonce = () => `${process.pid}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 10)}`;
 
+/** @param {Owner} owner */
+function holderAlive({ pid, start }) {
+  return (pid === process.pid && start === me().start) || keeperAlive({ pid, start });
+}
+
 /**
  * Whether the process that holds `owner`, or the tree it adopted, still runs. A start time
  * that cannot be read on either side falls back to the pid alone.
  * @param {Owner} owner
  */
 export function ownerAlive(owner) {
-  const { pid, start } = owner;
-  if (pid === process.pid && start === me().start) return true;
-  if (keeperAlive({ pid, start })) return true;
+  if (holderAlive(owner)) return true;
   const adopted = adoptedOf(owner);
   return adopted !== undefined && keeperAlive(adopted);
 }
@@ -370,14 +373,15 @@ export function stillHeld(file, holder) {
 }
 
 /**
- * The live leases in `dir` whose names pass `keep`, clearing dead holders' leases as it goes.
+ * A snapshot counts even dead owners. It can show there is room, but
+ * only a live check can prove the pool is full or remove a dead owner.
  * @param {string} dir
- * @param {(name: string) => boolean} [keep]
- * @returns {Lease[]}
+ * @param {(name: string) => boolean} keep
+ * @param {"live" | "snapshot"} [mode]
+ * @param {number} [verifyAt] Below this count, even counting dead leases leaves room.
  */
-export function liveLeases(dir, keep = () => true) {
-  /** @type {Lease[]} */
-  const live = [];
+export function leaseEntries(dir, keep, mode = "live", verifyAt = 1) {
+  const entries = [];
   for (const name of namesIn(dir) ?? []) {
     const file = path.join(dir, name);
     if (LEFTOVER.test(name)) {
@@ -388,37 +392,96 @@ export function liveLeases(dir, keep = () => true) {
     }
     if (!keep(name)) continue;
     const lease = readLease(file);
-    if (lease && ownerAlive(lease)) live.push(lease);
+    if (lease) entries.push({ file, lease });
     else clearIfStale(file, lease);
   }
-  return live;
+  if (mode === "snapshot" || entries.length < verifyAt) return entries;
+  return liveEntries(entries);
+}
+
+/** @param {{file: string, lease: Lease}[]} entries */
+export function liveEntries(entries) {
+  if (entries.length > 1) checkStarts(entries.map(({ lease }) => lease));
+  return entries.filter(({ file, lease }) => {
+    if (ownerAlive(lease)) return true;
+    clearIfStale(file, lease);
+    return false;
+  });
 }
 
 /**
- * Waits until `dir` sees a filesystem event (e.g. a slot or claim released) or `fallbackMs`
- * elapses, waking waiters in ~1–2 ms instead of sleeping for the full poll interval.
  * @param {string} dir
- * @param {number} fallbackMs
- * @returns {Promise<void>}
+ * @param {(name: string) => boolean} [keep]
  */
-export function waitForDirChange(dir, fallbackMs) {
-  return new Promise((resolve) => {
-    let done = false;
-    /** @type {import("node:fs").FSWatcher | undefined} */
-    let watcher;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      watcher?.close();
-      resolve();
-    };
-    const timer = setTimeout(finish, fallbackMs);
-    try {
-      watcher = watch(dir, { persistent: false }, finish);
-      watcher.on("error", () => {});
-    } catch {
-      // Directory missing or watcher unavailable: fall back to the timer.
-    }
-  });
+export function liveLeases(dir, keep = () => true) {
+  return leaseEntries(dir, keep).map(({ lease }) => lease);
+}
+
+/** @param {{file: string, lease: Lease}} entry */
+export function noncePath({ file, lease }) {
+  return path.join(file, lease.nonce);
+}
+
+/**
+ * After the original holder dies, rescan for a tree it may have adopted.
+ * @param {ReturnType<typeof leaseEntries>} held
+ */
+export function holdersPresent(held) {
+  if (!held.every((entry) => existsQuiet(noncePath(entry)))) return false;
+  if (held.length > 1) checkStarts(held.map(({ lease }) => lease));
+  return held.every(({ lease }) => holderAlive(lease));
+}
+
+/**
+ * Watch a directory or the exact nonce files blocking a slot. A nonce missing
+ * at watch installation means the release already happened. Keep the timer for
+ * missed events, unavailable watches, cap changes and dead owners.
+ * @param {string | string[]} target
+ * @param {number} fallbackMs
+ * @param {() => boolean} [stillBlocked]
+ * @returns {Promise<boolean>} True for a change, false for a timed recheck.
+ */
+export async function waitForDirChange(target, fallbackMs, stillBlocked) {
+  /** @type {import("node:fs").FSWatcher[]} */
+  const watchers = [];
+  /** @type {ReturnType<typeof setInterval> | undefined} */
+  let timer;
+  /** @type {ReturnType<typeof setInterval> | undefined} */
+  let poll;
+  try {
+    return await new Promise((resolve, reject) => {
+      timer = setInterval(() => {
+        try {
+          if (!stillBlocked?.()) resolve(false);
+        } catch (error) {
+          reject(error);
+        }
+      }, fallbackMs);
+      // Bun on macOS often misses unlink events on individual files. Poll
+      // just the nonce paths there, keeping identity and cap checks off this timer.
+      if (Array.isArray(target) && process.platform === "darwin" && process.versions.bun) {
+        poll = setInterval(() => {
+          try {
+            if (!target.every(existsQuiet)) resolve(true);
+          } catch (error) {
+            reject(error);
+          }
+        }, 4);
+        return;
+      }
+      try {
+        for (const file of typeof target === "string" ? [target] : target) {
+          const watcher = watch(file, { persistent: false }, () => resolve(true));
+          watchers.push(watcher);
+          watcher.on("error", () => {});
+        }
+      } catch (error) {
+        if (Array.isArray(target) && ABSENT.has(codeOf(error))) resolve(true);
+      }
+    });
+  } finally {
+    clearInterval(timer);
+    clearInterval(poll);
+    for (const watcher of watchers) watcher.close();
+  }
 }

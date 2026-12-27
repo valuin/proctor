@@ -1,15 +1,16 @@
 // What a `proctor run` decides before starting a job, and where it records it.
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import path from "node:path";
 
 import * as v from "valibot";
 
+import { envForKey } from "./cas.ts";
 import { lenient, type PackageJson, readPackage } from "./command.ts";
 import { type Cap, configOf, Lane, Role } from "./config.ts";
 import { findGitDirs } from "./hash.ts";
-import { type Invocation, isDiffScoped } from "./invocation.ts";
+import { inFamily, type Invocation, invocationOf, isDiffScoped } from "./invocation.ts";
 import type { PressureTier } from "./pressure.ts";
 import { jsonLines, readJson, writeAtomic } from "./store.ts";
 
@@ -178,30 +179,153 @@ export function admissionLaneOf(inv: Invocation, lane: Lane, typicalMs: () => nu
 /** The `proctor` field of the package.json in `dir`, or an empty config. */
 export const repoConfigOf = (dir: string): RepoConfig => readPackage(dir)?.proctor ?? {};
 
+/**
+ * Only the timing report destination varies between repeats. Keep every test
+ * argument and the package directory separate, even across linked checkouts.
+ * The NUL prefix cannot collide with a command line.
+ */
+export function timedTestHistory(argv: string[], dir: string, lanes: RepoConfig["lanes"], env: NodeJS.ProcessEnv = process.env) {
+  if (argv[0] !== "/usr/bin/time" || argv[1] !== "-l" || argv[2] !== "-o" || !argv[3] || argv[4] !== "bun") return;
+  const config = configOf(env);
+  if (!config.PROCTOR_BACKFILL || !slotPolicyForLane("heavy", env)) return;
+  const fast = slotPolicyForLane("fast", env);
+  if (!fast || fast.min === fast.max) return;
+  const inner = invocationOf(argv.slice(4));
+  if (inner.sub !== "test" && !timedTestScript(inner, lanes)) return;
+  // A suite can select a different workload through the environment.
+  // Match the pass cache's exclusions and never write environment values.
+  // Fingerprinting process.env can cost more than taking a free slot.
+  // Defer it until a vacancy is ruled out, or until recording the result.
+  let key: string | undefined;
+  return () => key ??= "\0backfill" + createHash("sha256")
+    .update(JSON.stringify([dir, ...inner.argv])).update("\0").update(envForKey(env)).digest("hex");
+}
+
+function timedTestScript(inv: Invocation, lanes: RepoConfig["lanes"]) {
+  const name = inv.script?.name;
+  return inv.sub === "run" && name && inFamily(name, "test") && !lanes?.[name] && !isDiffScoped(inv)
+    && !name.split(":").some((part) => part === "e2e" || part === "playwright");
+}
+
+export type Demand = { cores: number; rssMb: number };
+
+/** A formatter with a short, explicit file list has a useful bound even on its
+ * first run. Never infer that a directory, glob or package download is small. */
+export function formatDemand(argv: string[], cwd: string): Demand | undefined {
+  if (argv[0] !== "bunx" || argv[1] !== "oxfmt" || (argv[2] !== "--check" && argv[2] !== "--write")) return;
+  if (argv.length < 4 || argv.length > 7) return;
+  let bytes = 0;
+  try {
+    if (!statSync(path.join(cwd, "node_modules/.bin/oxfmt")).isFile()) return;
+    for (const file of argv.slice(3)) {
+      if (!/^[\w./][\w./-]*\.(?:[cm]?[jt]sx?|json|md|css)$/.test(file)) return;
+      const stat = lstatSync(path.resolve(cwd, file));
+      if (!stat.isFile()) return;
+      bytes += stat.size;
+    }
+  } catch { return; }
+  if (bytes <= 256 * 1024) return { cores: Math.max(2, argv.length - 3), rssMb: 256 };
+}
+
+/** Outside Git there is no repository duration index. Match only direct
+ * scripts and invalidate the sample when the script, arguments or env change. */
+export function scriptHistory(argv: string[], cwd: string, env: NodeJS.ProcessEnv = process.env) {
+  const [runner, file] = argv;
+  if (!file || file.startsWith("-") || /e2e|playwright/i.test(file)) return;
+  if (!(runner === "python3" && file.endsWith(".py")) &&
+      !((runner === "bun" || runner === "node") && /\.[cm]?[jt]s$/.test(file))) return;
+  let key: string | undefined;
+  return () => {
+    if (key) return key;
+    try {
+      const stat = lstatSync(path.resolve(cwd, file));
+      if (!stat.isFile()) return;
+      key = createHash("sha256").update(JSON.stringify([cwd, argv, env.PATH, stat.ino, stat.ctimeMs, stat.size]))
+        .update("\0").update(envForKey(env)).digest("hex");
+      return key;
+    } catch { return; }
+  };
+}
+
+/** Reuse actual local observations only on contention. Tree samples are
+ * estimates, so reserve twice the highest observed cost with a minimum floor. */
+export function scriptDemand(logFile: string, key: string): Demand | undefined {
+  let cores = 1, rssMb = 256, samples = 0;
+  const now = Date.now();
+  for (const row of newestRows(logFile, 256 * 1024, (line) => line.includes(key))) {
+    if (row.scriptKey !== key) continue;
+    const age = now - Date.parse(row.at ?? "");
+    if (row.exit !== 0 || row.signal || !(age >= 0 && age <= 3_600_000) ||
+        !row.ms || row.ms < 200 || row.ms > 5_000 ||
+        typeof row.avgCores !== "number" || row.avgCores < 0 || row.avgCores > 1 ||
+        typeof row.peakRssMb !== "number" || row.peakRssMb <= 0 || row.peakRssMb > 512) return;
+    cores = Math.max(cores, Math.ceil(row.avgCores * 2));
+    rssMb = Math.max(rssMb, row.peakRssMb * 2);
+    if (++samples === 2) return { cores, rssMb };
+  }
+}
+
 const CmdMedians = v.record(v.string(), v.array(v.number()));
 const MAX_MEDIAN_KEYS = 256;
 const MEDIAN_WINDOW = 20;
 const mediansFileOf = (logFile: string) => path.join(path.dirname(logFile), "cmd-medians.json");
 
+/** The one-second tree sampler can miss an entire parallel job. Read just
+ * the CPU and RSS header from this invocation's macOS time report. */
+export function lightTimedRun(file: string, since: number, usage: { avgCores?: number | undefined; peakRssMb?: number | undefined }) {
+  if ((usage.avgCores ?? 0) > 1 || (usage.peakRssMb ?? 0) > 1024) return false;
+  try {
+    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || stat.mtimeMs < since) return false;
+      const buf = Buffer.alloc(256);
+      const header = buf.toString("utf8", 0, readSync(fd, buf, 0, buf.length, 0));
+      const match = /^\s*(\d+\.\d+) real\s+(\d+\.\d+) user\s+(\d+\.\d+) sys\s+(\d+) +maximum resident set size\s/.exec(header);
+      if (!match) return false;
+      const [, real, user, sys, rss] = match;
+      return Number(real) > 0 && Number(user) + Number(sys) <= Number(real) && Number(rss) > 0 && Number(rss) <= 1024 ** 3;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+export type TimedSample = { key: string; light: boolean };
+
 /**
  * Updates the O(1) rolling duration index beside `runs.jsonl` so `typicalMsOf` does not
  * scan 4 MiB of JSONL on every fast-lane run.
  */
-export function recordCmdDuration(logFile: string, { repo, cmd, ms }: { repo: string; cmd: string; ms: number }): void {
+export function recordCmdDuration(logFile: string, { repo, cmd, ms }: { repo: string; cmd: string; ms: number }, timed?: TimedSample): void {
   const file = mediansFileOf(logFile);
   try {
     const cur = readJson(file, CmdMedians) ?? {};
-    const key = `${repo}\0${cmd}`;
-    const list = cur[key] ?? [];
-    list.push(Math.round(ms));
-    if (list.length > MEDIAN_WINDOW) list.splice(0, list.length - MEDIAN_WINDOW);
-    cur[key] = list;
+    // Discard the prediction after an expensive run. The exact history
+    // still keeps every duration, including expensive ones.
+    if (timed && !timed.light) delete cur[`${repo}\0${timed.key}`];
+    for (const name of timed?.light ? [cmd, timed.key] : [cmd]) {
+      const key = `${repo}\0${name}`;
+      const list = cur[key] ?? [];
+      list.push(Math.round(ms));
+      if (list.length > MEDIAN_WINDOW) list.splice(0, list.length - MEDIAN_WINDOW);
+      cur[key] = list;
+    }
     const keys = Object.keys(cur);
-    if (keys.length > MAX_MEDIAN_KEYS) delete cur[keys[0]!];
+    for (let i = 0; i < keys.length - MAX_MEDIAN_KEYS; i++) delete cur[keys[i]!];
     writeAtomic(file, JSON.stringify(cur));
   } catch {
     // Best-effort index update.
   }
+}
+
+/** Borrowing is optional. A cold index or even one long run keeps the heavy lane. */
+export function shortTimedTest(logFile: string, repo: string, key: string): boolean {
+  if (!existsSync(logFile)) return false;
+  const samples = readJson(mediansFileOf(logFile), CmdMedians)?.[`${repo}\0${key}`];
+  return Boolean(samples && samples.length >= 3 && samples.every((ms) => ms > 0 && ms <= SHORT_RUN_MS));
 }
 
 /** The middle `ms` of the newest `MEDIAN_WINDOW` runs of `cmd` in `repo` that ran (not replayed), from the run log's tail; undefined under 3 runs. */
@@ -332,6 +456,8 @@ export function slotPolicyForLane(lane: Lane, env: NodeJS.ProcessEnv = process.e
   return policyOf(config.PROCTOR_FAST_SLOTS ?? (config.PROCTOR_SLOTS === 0 ? 0 : "auto"), { min: 2, max: 6 });
 }
 
+export const hasCpuRoom = (cores: number, load1: number) => load1 < cores * 0.65;
+
 /** The cap right now, driven by real XNU `pressureTier` and load average. */
 export function slotCountFor(
   policy: SlotPolicy,
@@ -342,11 +468,11 @@ export function slotCountFor(
   if (tier === "critical") return 1;
   if (tier === "warn") return policy.min;
   if (tier === "elevated") {
-    return machine.load1 < machine.cores * 0.65
+    return hasCpuRoom(machine.cores, machine.load1)
       ? Math.max(policy.min, Math.min(policy.max, Math.ceil((policy.min + policy.max) / 2)))
       : policy.min;
   }
-  return machine.load1 < machine.cores * 0.65 ? policy.max : policy.min;
+  return hasCpuRoom(machine.cores, machine.load1) ? policy.max : policy.min;
 }
 
 /** Injects `--parallel=<N>` into a `bun test` invocation unless already specified or `--help` is passed. */

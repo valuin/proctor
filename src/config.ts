@@ -79,6 +79,8 @@ const Env = v.object({
   PROCTOR_SLOTS: v.optional(Cap, "off"),
   PROCTOR_FAST_SLOTS: v.optional(Cap),
   PROCTOR_HEAVY_SLOTS: v.optional(Cap),
+  /** Allow one predicted short job to use spare capacity under automatic scheduling. */
+  PROCTOR_BACKFILL: v.optional(Switch, "on"),
   /** End-to-end runs at once, inside the heavy lane's cap; each starts its own servers and browsers. */
   PROCTOR_E2E_SLOTS: v.optional(Limit, "1"),
   /** `bun test --parallel` workers per job; auto splits a budget from cores, memory and pressure. */

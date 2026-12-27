@@ -1,5 +1,5 @@
 // Real macOS XNU memory pressure signals and dynamic worker/Go memory budgeting.
-import { execFile, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { totalmem } from "node:os";
 import path from "node:path";
 
@@ -24,6 +24,7 @@ const PressureCache = v.object({
   memFree: v.optional(v.number()),
 });
 const PRESSURE_TTL_MS = 1_500;
+const ELEVATED_COMPRESSIONS_PER_SEC = 2_000;
 let lastPressure: { home: string; at: number; value: MemoryPressure } | undefined;
 
 type MemoryPressure = Omit<v.InferOutput<typeof PressureCache>, "at" | "swapouts" | "compressions">;
@@ -48,8 +49,17 @@ export function classifyPressure({ level = 1, compressedRatio = 0, swapoutsPerSe
 }): PressureTier {
   if (level >= 4 || compressedRatio >= 0.35 || swapoutsPerSec >= 500) return "critical";
   if (level >= 2 || compressedRatio >= 0.22 || swapoutsPerSec >= 100) return "warn";
-  if (compressedRatio >= 0.14 || swapoutsPerSec >= 20 || compressionsPerSec >= 2000) return "elevated";
+  if (compressedRatio >= 0.14 || swapoutsPerSec >= 20 || compressionsPerSec >= ELEVATED_COMPRESSIONS_PER_SEC) return "elevated";
   return "normal";
+}
+
+/** Reserve the predicted working set twice in free memory. A run may
+ * overlap stable compression, but must not push pressure into a worse tier. */
+export function hasMemoryRoom(pressure: MemoryPressure, freeBytes: number, rssMb: number): boolean {
+  const bytes = rssMb * 1024 ** 2;
+  if (pressure.tier === "warn" || pressure.tier === "critical" || freeBytes < bytes * 2) return false;
+  if (pressure.swapoutsPerSec || pressure.compressionsPerSec >= ELEVATED_COMPRESSIONS_PER_SEC) return false;
+  return classifyPressure({ ...pressure, compressedRatio: pressure.compressedRatio + bytes / pressure.totalMemBytes }) === pressure.tier;
 }
 
 export function sampleMemoryPressure({ home }: { home: string }): MemoryPressure {
@@ -143,16 +153,6 @@ export function pgliteSnapEnabled({ totalMemBytes = totalmem(), tier = "normal",
 } = {}): boolean {
   const mode = configOf(env).PROCTOR_PGLITE_SNAP;
   return mode !== "auto" ? mode : totalMemBytes >= 32 * 1024 ** 3 && tier !== "critical";
-}
-
-/** Non-blocking `ps -o pri= -p <pid>` (~1.5 ms) running concurrently with the child. */
-export function processSnapshotAsync(): Promise<{ pri?: number }> {
-  return new Promise((resolve) => {
-    execFile("ps", ["-o", "pri=", "-p", String(process.pid)], { encoding: "utf8", timeout: 1_500 }, (error, stdout) => {
-      const pri = error ? Number.NaN : Number(stdout.trim());
-      resolve(Number.isFinite(pri) ? { pri } : {});
-    });
-  });
 }
 
 const POWER_TTL_MS = 30_000;
