@@ -48,5 +48,11 @@ export const BACKGROUND_PRI: number;
 /** Whether the tree `keeper` names still runs. Synchronous and cheap enough for lease polling. */
 export function keeperAlive(keeper: Keeper): boolean;
 
+/** Populate the process start cache for a group of lease owners. */
+export function checkStarts(owners: { pid: number; start: number }[]): void;
+
+/** Sample priority while checking the identities needed for the run log. */
+export function processSnapshotAsync(owners: { pid: number; start: number }[]): Promise<{ pri?: number }>;
+
 /** When process `pid` started, in epoch ms, or 0 when it is gone or cannot be read. */
 export function startOf(pid: number): number;

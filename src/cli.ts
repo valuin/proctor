@@ -12,7 +12,7 @@ import { plain, readPackage, type SplitScript } from "./command.ts";
 import { type CasMode, configOf, GateTier, Lane, type Role } from "./config.ts";
 import { runtimeVersionOf, worktreeSnapshot } from "./hash.ts";
 import { type Invocation, invocationOf } from "./invocation.ts";
-import type { Tee } from "./job.ts";
+import type { Forecast, Tee } from "./job.ts";
 import {
   activeJobs,
   appendLog,
@@ -43,15 +43,21 @@ import type { Arm, GitPlace } from "./runs.ts";
 import {
   admissionLaneOf,
   commandFor,
+  formatDemand,
   gitPlace,
   injectBunParallel,
   laneOf,
   lastFailOf,
+  lightTimedRun,
   repoConfigOf,
   roleOf,
   runRows,
+  scriptDemand,
+  scriptHistory,
+  shortTimedTest,
   slotCountFor,
   slotPolicyForLane,
+  timedTestHistory,
   typicalMsOf,
 } from "./runs.ts";
 import { countHeldSlots, hasQueuedWaiters } from "./slots.js";
@@ -63,6 +69,7 @@ const preloadFile = path.join(path.dirname(cliFile), `preload${path.extname(cliF
 type Job = {
   queued: Date; cmd: string; inv: Invocation; cwd: string; place: GitPlace | undefined;
   role: Role; lane: Lane; explicitLane: boolean; tier: GateTier;
+  timedKey: ReturnType<typeof timedTestHistory>;
   remoteCooldown?: true;
   casMode: CasMode; casDir: string; eligible: boolean; followUpArgv?: string[];
 };
@@ -208,6 +215,7 @@ async function run(raw: string[]) {
   };
   const { pwMod, expandedPw, followUpArgv, unsplit } = await runPlaywrightPre();
 
+  const explicitLane = Boolean(opts.lane ?? configOf().PROCTOR_LANE);
   const job: Job = {
     queued: new Date(),
     cmd,
@@ -221,7 +229,10 @@ async function run(raw: string[]) {
         lanes: repoConfig.lanes,
         typicalMs: place ? () => typicalMsOf(logFile, { repo: place.repo, cmd }) : undefined,
       }),
-    explicitLane: Boolean(opts.lane ?? configOf().PROCTOR_LANE),
+    explicitLane,
+    timedKey: inv.tool === "time" && place && tier === "inner" && !explicitLane
+      ? timedTestHistory(inv.argv, path.relative(place.worktree, cwd), repoConfig.lanes)
+      : undefined,
     tier,
     casMode: opts.noCas ? "off" : configOf().PROCTOR_CAS,
     casDir: verdictsDir(),
@@ -579,6 +590,31 @@ function exitReplayed(head: Record<string, unknown>, { waitMs, savedMs }: { wait
   process.exit(0);
 }
 
+function wholeAdmission({ place, explicitLane, lane, inv, cmd, timedKey, cwd, tier, role }: Job): {
+  lane: Lane; priority: number; backfill?: Forecast; scriptKey?: () => string | undefined;
+} {
+  const requested = place && !explicitLane ? admissionLaneOf(inv, lane, () => typicalMsOf(logFile, { repo: place.repo, cmd })) : lane;
+  const admission = { lane: requested, priority: estimateCommandPriorityMs(inv, requested) };
+  if (requested !== "heavy" || explicitLane || tier !== "inner" || inv.e2e) return admission;
+  if (place && timedKey) {
+    return { ...admission, backfill: () => shortTimedTest(logFile, place.repo, timedKey()) ? "timed" : undefined };
+  }
+  const formatter = inv.argv[0] === "bunx" && inv.argv[1] === "oxfmt";
+  const scriptKey = !place && role === "fg" ? scriptHistory(inv.argv, cwd) : undefined;
+  if (!formatter && !scriptKey) return admission;
+  const config = configOf();
+  if (!config.PROCTOR_BACKFILL || (config.PROCTOR_HEAVY_SLOTS ?? config.PROCTOR_SLOTS) !== "auto" ||
+      (config.PROCTOR_FAST_SLOTS ?? "auto") !== "auto") return admission;
+  if (!scriptKey) return { ...admission, backfill: () => formatDemand(inv.argv, cwd) };
+  return {
+    ...admission, scriptKey,
+    backfill: () => {
+      const key = scriptKey();
+      return key ? scriptDemand(logFile, key) : undefined;
+    },
+  };
+}
+
 /**
  * Any command as one unit: whole-tree pass cache, then a slot, then the command.
  */
@@ -591,9 +627,9 @@ async function runWhole(job: Job) {
 
   const ceiling = inv.e2e && !inv.argv.includes("--list") ? repoConfigOf(place?.worktree ?? cwd).e2eMaxLoadPerCore : undefined;
   const e2eMaxLoad = ceiling ? Number(process.env.E2E_MAX_LOAD ?? Math.round(availableParallelism() * ceiling)) : undefined;
-  const admittedLane =
-    place && !job.explicitLane ? admissionLaneOf(inv, lane, () => typicalMsOf(logFile, { repo: place.repo, cmd: job.cmd })) : lane;
-  const slot = await enterSlot({ lane: admittedLane, priority: estimateCommandPriorityMs(inv, admittedLane), e2e: inv.e2e, e2eMaxLoad, role, tier, cmd: job.cmd });
+  const admission = wholeAdmission(job);
+  const slot = await enterSlot({ ...admission, e2e: inv.e2e, e2eMaxLoad, role, tier, cmd: job.cmd });
+  const admittedLane = slot.lane;
   const { pressure, goThreads, goMemLimit } = slot;
   const bunParallel =
     lane === "heavy"
@@ -601,7 +637,6 @@ async function runWhole(job: Job) {
       : undefined;
   const effectiveArgv = injectBunParallel(inv, bunParallel);
   const command = commandFor(effectiveArgv, role, slot.arm);
-  const before = slot.before();
   const tee = teeFor(Boolean(casKey) || inv.e2e);
   const inputKey = await gateInputKey(job);
   const spawnEnv = {
@@ -609,12 +644,13 @@ async function runWhole(job: Job) {
     ...jobEnv({ lane, tier, goThreads, goMemLimit, workers: bunParallel }),
     ...(ceiling && slot.slotCount && configOf().PROCTOR_E2E_SLOTS ? { PROCTOR_E2E_ADMITTED: "1" } : {}),
   };
-  let { code, signal, usage } = await spawnJob(command, {
-    slot,
-    env: spawnEnv,
-    tee,
-    usage: true,
-  });
+  const running = spawnJob(command, { slot, env: spawnEnv, tee, usage: true });
+  // spawnJob adopts the tree and forwards signals before its first await.
+  // Start the priority probe and fingerprint while the command runs.
+  const before = slot.before();
+  const timedKey = job.timedKey?.();
+  const scriptKey = admission.scriptKey?.();
+  let { code, signal, usage } = await running;
   if (code === 0 && !signal && job.followUpArgv) {
     const phase2Command = commandFor(job.followUpArgv, role, slot.arm);
     const phase2 = await spawnJob(phase2Command, {
@@ -664,7 +700,11 @@ async function runWhole(job: Job) {
     signal,
     ...usage,
     ...(await runTail(admittedLane, before)),
-  });
+    scriptKey,
+  }, timedKey ? {
+    key: timedKey,
+    light: code === 0 && !signal && lightTimedRun(path.resolve(cwd, inv.argv[3]!), slot.started.getTime(), usage),
+  } : undefined);
   process.exit(exitCodeOf(code, signal));
 }
 

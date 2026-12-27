@@ -94,6 +94,139 @@ test("a count function is read again while waiting, so a raised cap admits a wai
   (await second)();
 });
 
+test("a full lane skips queue scans but recovers a missed release without a watcher", () => {
+  const script = path.join(root, "no-watch.ts");
+  writeFileSync(
+    script,
+    `import { mock } from "bun:test";
+import * as fs from "node:fs";
+const root = ${JSON.stringify(root)};
+const list = fs.readdirSync;
+let scans = 0;
+mock.module("node:fs", () => ({
+  ...fs,
+  watch() { throw new Error("watch unavailable"); },
+  readdirSync(dir, ...args) {
+    if (dir === ${JSON.stringify(path.join(root, "queue"))}) scans++;
+    return list(dir, ...args);
+  },
+}));
+const { takeSlot } = await import(${JSON.stringify(path.join(src, "slots.js"))});
+const release = await takeSlot({ root, count: 1 });
+let checks = 0;
+const pending = takeSlot({ root, count: () => { checks++; return 1; } });
+const initial = scans;
+const until = checks + 4;
+while (checks < until) await Bun.sleep(10);
+const repeated = scans - initial;
+release();
+(await pending)();
+console.log(repeated);
+`,
+  );
+  const child = spawnSync(process.execPath, [script], { encoding: "utf8", timeout: 4_000 });
+  expect(child.status).toBe(0);
+  expect(child.stdout.trim()).toBe("0");
+});
+
+test.skipIf(process.platform === "win32")("a cold scan batches distinct pids and verifies missing or mismatched starts individually", () => {
+  // Keep the simulated process table and clock out of the test runner.
+  const script = path.join(root, "starts.ts");
+  writeFileSync(
+    script,
+    `import { mock } from "bun:test";
+import assert from "node:assert/strict";
+import * as cp from "node:child_process";
+delete process.env.PROCTOR_HELPER;
+const calls = [];
+const rows = {
+  700001: "Fri Dec 11 09:36:23 2026",
+  700002: "Fri Dec 11 09:36:26 2026",
+  700003: "Fri Dec 11 09:36:29 2026",
+};
+mock.module("node:child_process", () => ({
+  ...cp,
+  execFile(cmd, args, opts, done) {
+    assert.equal(cmd, "ps");
+    assert.equal(args[1], "pri=,pid=,lstart=");
+    done(null, [
+      "  9 700002 " + rows[700002],
+      " 31 " + process.pid + " " + rows[700001],
+      " 21 700001 " + rows[700001],
+    ].join("\\n"));
+  },
+  execFileSync(cmd, args) {
+    assert.equal(cmd, "ps");
+    const pids = args.at(-1).split(",");
+    calls.push(pids.slice().sort());
+    return pids.reverse().filter(pid => pid !== "700003" || pids.length === 1)
+      .map(pid => "  " + pid + " " + rows[pid] + "   ").join("\\n");
+  },
+}));
+const { checkStarts, keeperAlive, processSnapshotAsync } = await import(${JSON.stringify(path.join(src, "tree.js"))});
+let now = Date.UTC(2026, 11, 11, 9, 36, 30);
+Date.now = () => now;
+let dead = 0;
+process.kill = (pid, signal) => {
+  assert.equal(signal, 0);
+  if (pid === dead) throw Object.assign(new Error(), { code: "ESRCH" });
+  return true;
+};
+const owners = [700001, 700002, 700003].map((pid, i) => ({ pid, start: now - 7000 + i * 3000 }));
+const reused = { pid: 700001, start: now - 60000 };
+checkStarts([...owners, reused]);
+assert.deepEqual(calls, [["700001", "700002", "700003"]]);
+assert(owners.every(keeperAlive));
+assert(!keeperAlive(reused));
+checkStarts(owners);
+assert.deepEqual(calls.slice(1), [["700003"], ["700001"]]);
+dead = 700002;
+assert(!keeperAlive(owners[1]));
+now += 11000;
+checkStarts(owners);
+assert.deepEqual(calls[3], calls[0]);
+now += 11000;
+dead = 0;
+calls.length = 0;
+assert.deepEqual(await processSnapshotAsync([...owners, reused]), { pri: 31 });
+assert(owners.every(keeperAlive));
+assert(!keeperAlive(reused));
+assert.deepEqual(calls, [["700003"], ["700001"]]);
+`,
+  );
+  const child = spawnSync(process.execPath, [script], { encoding: "utf8", timeout: 4_000 });
+  expect(child.stderr).toBe("");
+  expect(child.status).toBe(0);
+});
+
+test("a dead waiter in the release snapshot is pruned before it can stall the queue", async () => {
+  const release = await takeSlot({ root, count: 1 });
+  const pending = takeSlot({ root, count: 1 });
+  const stale = path.join(root, "queue", "dead.json");
+  const dead = { pid: 4_194_305, start: 0, id: "dead", priority: 1, enqueuedAt: Date.now() };
+  writeLease(stale, dead);
+  release();
+  const next = await pending;
+  expect(existsSync(stale)).toBe(false);
+  next();
+});
+
+test("a failed cap check while blocked unregisters the waiter", async () => {
+  const release = await takeSlot({ root, count: 1 });
+  let fail = false;
+  const pending = takeSlot({
+    root,
+    count: () => {
+      if (fail) throw new Error("cap unavailable");
+      return 1;
+    },
+  });
+  fail = true;
+  await expect(pending).rejects.toThrow("cap unavailable");
+  expect(readdirSync(path.join(root, "queue"))).toEqual([]);
+  release();
+});
+
 test("SRPT admits a short waiter ahead of a long waiter queued earlier", async () => {
   const holder = await takeSlot({ root, count: 1, priority: 50_000 });
   const order: string[] = [];
@@ -574,4 +707,22 @@ test("a step that fails busy is tried again a few times, then its error is throw
     }),
   ).toThrow("ENOSPC");
   expect(calls).toBe(1);
+});
+
+test("an alternate lease is tried once on a full live census, never against a vacancy or reduced cap", async () => {
+  let attempts = 0;
+  const onFull = () => { attempts++; return undefined; };
+  const a = await takeSlot({ root, count: 2, onFull });
+  const b = await takeSlot({ root, count: 2, onFull });
+  expect(attempts).toBe(0);
+  const queued = takeSlot({ root, count: 2, onFull });
+  await Bun.sleep(160);
+  expect(attempts).toBe(1);
+  a();
+  const c = await queued;
+  const reduced = takeSlot({ root, count: 1, onFull });
+  b();
+  c();
+  (await reduced)();
+  expect(attempts).toBe(1);
 });

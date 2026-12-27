@@ -2,7 +2,7 @@
 // slot, spawn with output teed and signals forwarded, settle the verdict, log one line, exit.
 import { randomBytes } from "node:crypto";
 import { appendFileSync, closeSync, mkdirSync, openSync, writeFileSync, writeSync } from "node:fs";
-import { availableParallelism, constants, loadavg } from "node:os";
+import { availableParallelism, constants, freemem, loadavg } from "node:os";
 import path from "node:path";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
@@ -11,11 +11,11 @@ import * as v from "valibot";
 
 import { dropVerdict, MAX_VERDICT_STREAM_BYTES, pruneLogs, readVerdict, runClaimFile, type VerdictKey, writeVerdict } from "./cas.ts";
 import { type CasMode, configOf, GateTier, Lane, Role, proctorHome } from "./config.ts";
-import { acquire, liveLeases, type Lease, stillHeld, waitForDirChange } from "./lease.js";
-import { goMemLimitFor, processSnapshotAsync, qosLift, sampleMemoryPressure } from "./pressure.ts";
-import { proctorBuild, runId, Arm, armOf, type GitPlace, goThreadsFor, recordCmdDuration, slotCountFor, type SlotPolicy, slotPolicyForLane } from "./runs.ts";
-import { countHeldSlots, takeSlot } from "./slots.js";
-import { type Keeper, spawnTree, type TreeExit } from "./tree.js";
+import { acquire, leaseEntries, liveEntries, type Lease, stillHeld, waitForDirChange } from "./lease.js";
+import { goMemLimitFor, hasMemoryRoom, qosLift, sampleMemoryPressure } from "./pressure.ts";
+import { proctorBuild, runId, Arm, armOf, type Demand, type GitPlace, hasCpuRoom, goThreadsFor, recordCmdDuration, slotCountFor, type SlotPolicy, slotPolicyForLane, type TimedSample } from "./runs.ts";
+import { countHeldSlots, hasQueuedWaiters, takeSlot } from "./slots.js";
+import { type Keeper, processSnapshotAsync, spawnTree, type TreeExit } from "./tree.js";
 
 // The published package runs compiled .js; a clone runs the .ts source. Same extension as this file.
 const here = fileURLToPath(import.meta.url);
@@ -33,12 +33,15 @@ export const slotsRoot = (lane: Lane | "e2e") => path.join(home, "lane-slots", l
 export const quiet = () => configOf().PROCTOR_CAS_QUIET;
 
 /** What an admitted job's marker lease in `<home>/active` holds, beside its holder. */
-const ActiveJob = v.object({ role: Role, lane: Lane, tier: GateTier, arm: Arm, cmd: v.string(), at: v.string() });
+const Admission = v.union([Lane, v.literal("backfill")]);
+type Admission = v.InferOutput<typeof Admission>;
+const ActiveJob = v.object({ role: Role, lane: Admission, tier: GateTier, arm: Arm, cmd: v.string(), at: v.string() });
 type ActiveJob = v.InferOutput<typeof ActiveJob>;
 
+const activeMarkers = () => leaseEntries(activeDir, (name) => name.endsWith(".json"), "snapshot");
 /** The jobs proctor runs have open, with dead holders pruned. */
-export const activeJobs = (): (Lease & ActiveJob)[] =>
-  liveLeases(activeDir, (name) => name.endsWith(".json"))
+export const activeJobs = (markers = activeMarkers()): (Lease & ActiveJob)[] =>
+  liveEntries(markers).map(({ lease }) => lease)
     .filter((lease) => v.is(ActiveJob, lease));
 let markerSeq = 0;
 
@@ -52,6 +55,47 @@ export function slotCountNow(policy: SlotPolicy) {
   });
 }
 
+function concurrency(lane: Admission, markers: ReturnType<typeof activeMarkers>) {
+  const others = activeJobs(markers).filter((job) => job.pid !== process.pid);
+  const heldHeavy = countHeldSlots(slotsRoot("heavy"));
+  const activeHeavy = Math.max(
+    others.filter((job) => job.lane === "heavy").length,
+    Math.max(0, heldHeavy - (lane === "heavy" ? 1 : 0)),
+  );
+  return {
+    activeHeavy,
+    activeBg: others.filter((job) => job.role === "bg").length,
+    activeFg: others.filter((job) => job.role === "fg").length,
+    activeFast: others.filter((job) => job.lane === "fast").length,
+  };
+}
+
+export type Forecast = () => Demand | "timed" | undefined;
+
+/** One extra job must leave room for the entire automatic fast pool. */
+function tryBackfill(heavyCap: number, forecast: Forecast) {
+  const fast = slotPolicyForLane("fast");
+  if (!fast || fast.min === fast.max) return;
+  const cores = availableParallelism();
+  const load1 = loadavg()[0] ?? cores;
+  const pressure = sampleMemoryPressure({ home });
+  const fits = (cost: number) => {
+    const projected = Math.max(heavyCap, load1) + cost;
+    return projected + fast.max <= cores && hasCpuRoom(cores, projected);
+  };
+  // Don't read history when even the smallest forecast cannot fit.
+  if (!fits(1) || pressure.tier === "warn" || pressure.tier === "critical") return;
+  const demand = forecast();
+  if (!demand) return;
+  if (demand === "timed") {
+    if (pressure.tier !== "normal") return;
+  } else if (!fits(demand.cores) || !hasMemoryRoom(pressure, freemem(), demand.rssMb)) return;
+  const root = slotsRoot("fast");
+  if (countHeldSlots(root) || hasQueuedWaiters(root)) return;
+  const extra = acquire(path.join(root, "backfill"));
+  if (extra.held) return Object.assign(extra.release, { adopt: extra.adopt });
+}
+
 /**
  * Waits for a slot in `lane` (and first an end-to-end slot for an e2e run), then marks this
  * process active and samples the machine. Pressure and load are sampled at most every 2 s
@@ -60,6 +104,7 @@ export function slotCountNow(policy: SlotPolicy) {
 export async function enterSlot({
   lane,
   priority,
+  backfill,
   e2e = false,
   e2eMaxLoad,
   role,
@@ -68,6 +113,7 @@ export async function enterSlot({
 }: {
   lane: Lane;
   priority?: number;
+  backfill?: Forecast | undefined;
   e2e?: boolean;
   e2eMaxLoad?: number | undefined;
   role: Role;
@@ -76,6 +122,7 @@ export async function enterSlot({
 }) {
   const admitStart = Date.now();
   const policy = slotPolicyForLane(lane);
+  let admitted: Admission = lane;
   let leave = () => {};
   let adopt = (_keeper: Keeper) => {};
   let slotCount: number | undefined;
@@ -102,8 +149,18 @@ export async function enterSlot({
       }
       return count;
     };
-    const leaveLane = await takeSlot({ count: countNow, root: slotsRoot(lane), priority });
-    slotCount = count;
+    const leaveLane = await takeSlot({
+      count: countNow, root: slotsRoot(lane), priority,
+      onFull: backfill ? () => {
+        const extra = tryBackfill(count, backfill);
+        if (extra) {
+          admitted = "backfill";
+          slotCount = 1;
+        }
+        return extra;
+      } : undefined,
+    });
+    slotCount ??= count;
     leave = () => {
       leaveLane();
       leaveE2e?.();
@@ -117,47 +174,43 @@ export async function enterSlot({
   const arm = armOf(started);
   // One marker per admission: a per-file RTS run is admitted once for every batch.
   const marker = path.join(activeDir, `${process.pid}-${++markerSeq}.json`);
-  const marked = acquire(marker, { role, lane, tier, arm, cmd, at: started.toISOString() } satisfies ActiveJob);
+  const marked = acquire(marker, { role, lane: admitted, tier, arm, cmd, at: started.toISOString() } satisfies ActiveJob);
   const cores = availableParallelism();
   const pressure = sampleMemoryPressure({ home });
-  const others = activeJobs().filter((job) => job.pid !== process.pid);
-  const heldHeavy = countHeldSlots(slotsRoot("heavy"));
-  const activeHeavy = Math.max(
-    others.filter((job) => job.lane === "heavy").length,
-    Math.max(0, heldHeavy - (lane === "heavy" ? 1 : 0)),
-  );
-  if (lane === "heavy" && configOf().PROCTOR_SWEEP) {
+  // Parallelism decisions need the counts before launch. For telemetry alone,
+  // collect them alongside the child, after the asynchronous priority sample.
+  const markers = activeMarkers();
+  let counts: ReturnType<typeof concurrency> | undefined;
+  const load = () => (counts ??= concurrency(admitted, markers));
+  if (admitted === "heavy" && configOf().PROCTOR_SWEEP) {
     const { maybeAutoSweep } = await import("./sweeper.ts");
     maybeAutoSweep(home, cliFile);
   }
   return {
-    lane,
+    lane: admitted,
     slotCount,
     started,
     waitMs: started.getTime() - admitStart,
     arm,
     cores,
     pressure,
-    activeHeavy,
+    get activeHeavy() { return load().activeHeavy; },
     goThreads: goThreadsFor(role, cores),
     goMemLimit: goMemLimitFor(pressure.totalMemBytes, pressure.tier),
-    /** The machine as this job found it, for the run log. Runs `ps` asynchronously alongside the child. */
+    /** Sample load at admission and process telemetry alongside the child. */
     before(): Promise<Record<string, unknown>> {
       const base = {
         load1: loadavg()[0],
         load5: loadavg()[1],
-        activeBg: others.filter((job) => job.role === "bg").length,
-        activeFg: others.filter((job) => job.role === "fg").length,
-        activeHeavy,
-        activeFast: others.filter((job) => job.lane === "fast").length,
         memFree: pressure.memFree,
         pressureLevel: pressure.level,
         pressureTier: pressure.tier,
         compressedPct: Number((pressure.compressedRatio * 100).toFixed(1)),
         swapoutsPerSec: pressure.swapoutsPerSec,
       };
-      return processSnapshotAsync().then((snapshot) => ({
+      return processSnapshotAsync(counts ? [] : markers.map(({ lease }) => lease)).then((snapshot) => ({
         ...base,
+        ...load(),
         pri: snapshot.pri,
       }));
     },
@@ -282,7 +335,7 @@ export async function spawnJob(
 export const exitCodeOf = (code: number | null, signal: NodeJS.Signals | null) => code ?? 128 + (signal ? constants.signals[signal] : 1);
 
 const build = proctorBuild();
-export function appendLog(line: Record<string, unknown>) {
+export function appendLog(line: Record<string, unknown>, timed?: TimedSample) {
   line = { runId, proctor: build, ...line, attemptId: line.attemptId ?? randomBytes(8).toString("hex") };
   try {
     mkdirSync(home, { recursive: true });
@@ -300,7 +353,7 @@ export function appendLog(line: Record<string, unknown>) {
       line.cas !== "hit" &&
       line.cas !== "joined"
     ) {
-      recordCmdDuration(logFile, { repo: line.repo, cmd: line.cmd, ms: line.ms });
+      recordCmdDuration(logFile, { repo: line.repo, cmd: line.cmd, ms: line.ms }, timed);
     }
   } catch (error) {
     console.error(`proctor: could not write ${logFile}: ${error}`);
@@ -356,11 +409,11 @@ export const replayTail = (waitMs: number) => ({
  * The fields a run that executed logs last: the slot setting for the lane it was admitted
  * to, the machine before it started (`before`) and after it ended.
  */
-export async function runTail(lane: Lane, before: Promise<Record<string, unknown>> | undefined) {
+export async function runTail(lane: Admission, before: Promise<Record<string, unknown>> | undefined) {
   const config = configOf();
   const end = sampleMemoryPressure({ home });
   return {
-    slots: (lane === "fast" ? config.PROCTOR_FAST_SLOTS : config.PROCTOR_HEAVY_SLOTS) ?? config.PROCTOR_SLOTS,
+    slots: lane === "backfill" ? 1 : (lane === "fast" ? config.PROCTOR_FAST_SLOTS : config.PROCTOR_HEAVY_SLOTS) ?? config.PROCTOR_SLOTS,
     cores: availableParallelism(),
     ...(await before),
     load1End: loadavg()[0],

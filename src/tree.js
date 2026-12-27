@@ -246,6 +246,34 @@ function groupAlive(group) {
 }
 
 /** @param {number} pid @param {number} start */
+const identity = (pid, start) => `${pid}\0${start}`;
+
+/**
+ * Check cold lease identities in one POSIX process listing. Only a matching start
+ * populates the usual cache. Missing rows, reused pids and helper platforms still
+ * take pidAlive's individual path, and every reader still probes the pid itself.
+ * @param {{pid: number, start: number}[]} owners
+ */
+export function checkStarts(owners) {
+  if (owners.length < 2 || viaHelper()) return;
+  const now = Date.now();
+  const cold = owners.filter(({ pid, start }) =>
+    pid !== process.pid && Number.isSafeInteger(pid) && pid > 0 && start > 0 && (checked.get(identity(pid, start)) ?? 0) <= now,
+  );
+  const pids = new Set(cold.map(({ pid }) => pid));
+  if (pids.size < 2) return;
+  cacheStarts(cold, processStarts([...pids]), now);
+}
+
+/** @param {{pid:number, start:number}[]} cold @param {Map<number,number>} starts @param {number} now */
+function cacheStarts(cold, starts, now) {
+  for (const { pid, start } of cold) {
+    const began = starts.get(pid);
+    if (began && began <= start + PS_ROUNDING_MS) checked.set(identity(pid, start), now + CHECKED_TTL_MS);
+  }
+}
+
+/** @param {number} pid @param {number} start */
 function pidAlive(pid, start) {
   if (!(pid > 0)) return false;
   try {
@@ -255,7 +283,7 @@ function pidAlive(pid, start) {
     if (/** @type {NodeJS.ErrnoException} */ (error).code !== "EPERM") return false;
   }
   if (!start) return true;
-  const key = `${pid}\0${start}`;
+  const key = identity(pid, start);
   const until = checked.get(key);
   if (until !== undefined && until > Date.now()) return true;
   // A process that reused the pid started after the one the keeper names.
@@ -280,21 +308,59 @@ export function startOf(pid) {
       return 0;
     }
   }
+  return processStarts([pid]).get(pid) ?? 0;
+}
+
+/** @param {number[]} pids */
+function processStarts(pids) {
   let out;
   try {
-    out = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+    out = execFileSync("ps", ["-o", "pid=,lstart=", "-p", pids.join(",")], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
       env: { ...process.env, TZ: "UTC", LC_ALL: "C" },
     });
   } catch {
-    return 0;
+    return new Map();
   }
-  // "Fri Dec 11 09:36:23 2026"
-  const m = /^\w{3} (\w{3}) +(\d+) (\d+):(\d+):(\d+) (\d+)$/.exec(out.trim());
-  if (!m) return 0;
-  const [, month = "", day, hour, minute, second, year] = m;
-  return Date.UTC(Number(year), MONTHS.indexOf(month) / 3, Number(day), Number(hour), Number(minute), Number(second));
+  return parseStarts(out);
+}
+
+/** @param {string} out */
+function parseStarts(out) {
+  /** @type {Map<number, number>} */
+  const starts = new Map();
+  // "  123 Fri Dec 11 09:36:23 2026". ps need not return rows in request order.
+  for (const line of out.trim().split("\n")) {
+    const m = /^ *(\d+) +\w{3} (\w{3}) +(\d+) (\d+):(\d+):(\d+) (\d+)$/.exec(line.trimEnd());
+    if (!m) continue;
+    const [, pid, month = "", day, hour, minute, second, year] = m;
+    starts.set(Number(pid), Date.UTC(Number(year), MONTHS.indexOf(month) / 3, Number(day), Number(hour), Number(minute), Number(second)));
+  }
+  return starts;
+}
+
+/**
+ * Read our priority alongside the child. If a log sample also needs other
+ * processes' start times, fetch them with the same ps. Missing rows still
+ * go through the usual individual check.
+ * @param {{pid:number, start:number}[]} owners
+ * @returns {Promise<{pri?:number}>}
+ */
+export function processSnapshotAsync(owners) {
+  const peers = viaHelper() ? [] : owners.filter(({ pid }) => Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid);
+  const now = Date.now();
+  const pids = [process.pid, ...peers.map(({ pid }) => pid)];
+  const args = ["-o", peers.length ? "pri=,pid=,lstart=" : "pri=", "-p", pids.join(",")];
+  return new Promise((resolve) => {
+    execFile("ps", args, { encoding: "utf8", timeout: 1_500, env: { ...process.env, TZ: "UTC", LC_ALL: "C" } }, (error, out) => {
+      if (error) return resolve({});
+      if (!peers.length) return resolve(Number.isFinite(Number(out)) ? { pri: Number(out) } : {});
+      const pri = Number(new RegExp(`^ *(-?\\d+) +${process.pid} +`, "m").exec(out)?.[1]);
+      cacheStarts(peers, parseStarts(out.replace(/^ *-?\d+ +/gm, "")), now);
+      resolve(Number.isFinite(pri) ? { pri } : {});
+    });
+  });
 }
 
 /** The scheduler priority `ps` shows for a process macOS runs in the background (darwin-background). */
