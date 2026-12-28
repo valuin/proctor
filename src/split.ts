@@ -1,5 +1,5 @@
 // One Playwright suite over several remote hosts at once. The tests are listed here, packed by
-// how long each took last time and sent as one `--test-list` per host. A test counts only once
+// how long each took last time and sent as one `--test-list` per batch. A test counts only once
 // its host reported it, so a list that didn't match, a host that dropped out or a run that ended
 // early sends its tests again and never passes for them.
 import { type ChildProcess, spawnSync } from "node:child_process";
@@ -12,7 +12,8 @@ import * as v from "valibot";
 import { forwardedAfter, plain, type SplitScript } from "./command.ts";
 import type { Invocation } from "./invocation.ts";
 import { packLptShards, prefixStream } from "./playwright.ts";
-import { NOT_STARTED, type RemoteResult } from "./remote.ts";
+import { NOT_STARTED, RemoteReport, type RemoteResult } from "./remote.ts";
+import { newestRows } from "./runs.ts";
 import { readJson, writeAtomic } from "./store.ts";
 
 /** Test time worth a host of its own: below it, starting the servers there costs more than it saves. */
@@ -110,7 +111,68 @@ export function withTestList(argv: string[], tests: string[], env: Record<string
 }
 
 type Shard = { tests: string[]; name: string };
-export type ShardRun = { shard: string; tests: number; exit: number; ms: number; again?: true; local?: true };
+const ShardRun = v.object({
+  shard: v.string(), tests: v.number(), exit: v.number(), ms: v.number(),
+  again: v.optional(v.literal(true)), local: v.optional(v.literal(true)),
+  attemptId: v.optional(v.string()), remoteReport: v.optional(RemoteReport),
+  remoteExit: v.optional(v.number()), remoteMs: v.optional(v.number()),
+});
+export type ShardRun = v.InferOutput<typeof ShardRun>;
+export const SplitRecord = v.object({
+  tests: v.number(), hosts: v.number(), pieces: v.optional(v.number()), shards: v.array(ShardRun),
+});
+
+/** A second wave costs another setup per worker. Try it only for large suites
+ * with repeated idle time. Revert when that trial fails or takes as long as a
+ * typical single wave. A retry is never evidence of useful parallelism. */
+export function batchesFor(log: string, repo: string, dir: string, cmd: string, hosts: number): number {
+  if (hosts < 2) return 1;
+  const baseline: number[] = [];
+  let uneven = 0;
+  let lastTrial: number | undefined;
+  for (const row of newestRows(log, 48 << 20, (line) => line.includes('"split":'))) {
+    if (row.repo !== repo || row.cmd !== cmd || row.ms === undefined || !row.cwd || !row.worktree ||
+        path.relative(row.worktree, row.cwd) !== dir || row.plan || !v.is(SplitRecord, row.split)) continue;
+    const { shards, pieces = hosts, tests, hosts: used } = row.split;
+    if (used !== hosts) continue;
+    const clean = row.exit === 0 && !row.signal && !shards.some((s) => s.local || s.again || s.exit !== 0);
+    if (pieces > hosts) {
+      lastTrial ??= clean ? row.ms : Infinity;
+      continue;
+    }
+    if (!clean || shards.length !== hosts) continue;
+    if (tests < hosts * 4) return 1;
+    const times = shards.map((s) => s.ms).sort((a, b) => a - b);
+    const middle = (times[(hosts - 1) >> 1]! + times[hosts >> 1]!) / 2;
+    const overhead = Math.max(...shards.map((s) => s.ms - (s.remoteReport?.executionMs ?? s.ms)));
+    if (times[hosts - 1]! - middle > Math.max(60_000, middle / 2, 2 * overhead)) uneven++;
+    baseline.push(row.ms);
+    if (baseline.length === 3) {
+      const typical = baseline.sort((a, b) => a - b)[1]!;
+      return uneven >= 2 && (lastTrial === undefined || lastTrial < typical) ? 2 : 1;
+    }
+  }
+  return 1;
+}
+
+/** An available worker takes the next unstarted piece. The adapter owns the
+ * actual box. After a cancellation, drain in-flight children and never refill. */
+async function dispatch(count: number, hosts: number, run: (i: number, stopped: () => boolean) => Promise<void>) {
+  let next = 0;
+  let cancelled = false;
+  const stop = () => { cancelled = true; };
+  const stopped = () => cancelled;
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+  for (const signal of signals) process.on(signal, stop);
+  try {
+    await Promise.all(Array.from({ length: Math.min(hosts, count) }, async () => {
+      while (!cancelled && next < count) await run(next++, stopped);
+    }));
+    return cancelled;
+  } finally {
+    for (const signal of signals) process.off(signal, stop);
+  }
+}
 
 /** Prints a child's lines under its shard's name; the returned function gives all of them so far. */
 function follow({ stdout, stderr }: ChildProcess, name: string): () => string {
@@ -126,9 +188,10 @@ function follow({ stdout, stderr }: ChildProcess, name: string): () => string {
  * machine when no host takes them. Resolves with exit 0 only when every test was reported and none failed.
  */
 export async function runSplit({
-  packs, send, runHere, home, repo,
+  packs, hosts, send, runHere, home, repo,
 }: {
   packs: string[][];
+  hosts: number;
   send: (shard: Shard) => { child: ChildProcess; done: Promise<RemoteResult> };
   runHere: (shard: Shard) => Promise<{ exit: number; output: string }>;
   home: string;
@@ -150,22 +213,28 @@ export async function runSplit({
       if (!ok) failed.push(key);
     }
     shards.push({ shard: shard.name, tests: shard.tests.length, exit: code, ms, ...extra });
-    const open = counted >= shard.tests.length ? [] : shard.tests.filter((test) => !results.has(testKey(test) ?? ""));
+    // A closing count can rescue an interleaved line, but never an observed
+    // mismatch. Extra batches must prove their own list by identity.
+    const expected = new Set(shard.tests.map(testKey));
+    const complete = packs.length <= hosts && counted === shard.tests.length && [...results.keys()].every((key) => expected.has(key));
+    const open = complete ? [] : shard.tests.filter((test) => !results.has(testKey(test) ?? ""));
     // With every test reported, the job's own exit stands. Otherwise the tests left open decide.
     if (open.length === 0) exit ||= code;
     return open;
   };
 
   const missing: string[] = [];
-  await Promise.all(packs.map(async (tests, i) => {
+  const cancelled = await dispatch(packs.length, hosts, async (i, stopped) => {
+    const tests = packs[i]!;
     let shard: Shard = { tests, name: `${i + 1}/${packs.length}` };
     for (const again of [false, true]) {
       const { child, done } = send(shard);
       const output = follow(child, shard.name);
       const result = await done;
-      const open = settle(shard, output(), result.exit, again ? { again } : {}, result.ms);
+      const { attemptId, remoteReport } = result;
+      const open = settle(shard, output(), result.exit, { attemptId, remoteReport, ...(again && { again }) }, result.ms);
       if (open.length === 0) return;
-      if (result.signal) return void missing.push(...open);
+      if (stopped() || result.signal) return void missing.push(...open);
       shard = { tests: open, name: `${i + 1}b/${packs.length}` };
       if (!again) process.stderr.write(`[proctor] ${open.length} of ${tests.length} tests of ${i + 1}/${packs.length} have no result, so they go to another host\n`);
       else if (result.exit === NOT_STARTED) {
@@ -177,51 +246,59 @@ export async function runSplit({
       }
     }
     missing.push(...shard.tests);
-  }));
+  });
 
-  if (failed.length > 0 || missing.length > 0) exit ||= 1;
+  if (cancelled || failed.length > 0 || missing.length > 0) exit ||= 1;
   writeAtomic(durationsFile(home, repo), `${JSON.stringify(Object.fromEntries(durations))}\n`);
   return { exit, ms: Math.round(performance.now() - started), shards, failed, missing, output: outputs.join("\n") };
 }
 
 /** The files a shard ran and how many there were to share out, from the line `bun test --shard` prints. */
-function shardFilesOf(output: string): { ran: number; of: number } | undefined {
-  const match = /^.*\b\d+\/\d+: running (\d+)\/(\d+) test files\b/m.exec(plain(output));
-  return match ? { ran: Number(match[1]), of: Number(match[2]) } : undefined;
+function shardFilesOf(output: string, shard: string): { ran: number; of: number } | undefined {
+  const match = /^.*\b(\d+\/\d+): running (\d+)\/(\d+) test files\b/m.exec(plain(output));
+  return match?.[1] === shard ? { ran: Number(match[2]), of: Number(match[3]) } : undefined;
 }
 
 /**
- * Runs a `bun test` script as one shard per host, each here when no host takes it. Bun or the repo
+ * Runs a `bun test` script in shards, each here when no host takes it. Bun or the repo
  * shares the files out, so the run passes only when every shard did and their files add up.
  */
 export async function runShards({
-  hosts, send, runHere,
+  hosts, batches, send, runHere,
 }: {
   hosts: number;
+  batches: number;
   send: (name: string) => { child: ChildProcess; done: Promise<RemoteResult> };
   runHere: (name: string) => Promise<{ exit: number; output: string }>;
 }): Promise<{ exit: number; ms: number; files: number; shards: ShardRun[]; problem?: string; output: string }> {
   const started = performance.now();
   const outputs: string[] = [];
-  const shards = await Promise.all(Array.from({ length: hosts }, async (_, i): Promise<ShardRun & { of?: number }> => {
-    const shard = `${i + 1}/${hosts}`;
+  const count = hosts * batches;
+  const shards: (ShardRun & { of?: number })[] = [];
+  const cancelled = await dispatch(count, hosts, async (i, stopped) => {
+    const shard = `${i + 1}/${count}`;
     const at = performance.now();
     const { child, done } = send(shard);
     const printed = follow(child, shard);
-    let { exit, signal } = await done;
+    const result = await done;
+    let exit = result.exit;
     let output = printed();
-    const local = exit === NOT_STARTED && !signal;
+    const local = exit === NOT_STARTED && !result.signal && !stopped();
     if (local) {
       process.stderr.write(`[proctor] no host takes ${shard}, so it runs here\n`);
       ({ exit, output } = await runHere(shard));
     }
-    outputs.push(output);
-    const files = shardFilesOf(output);
-    return { shard, tests: files?.ran ?? 0, exit, ms: Math.round(performance.now() - at), ...(local && { local }), ...(files && { of: files.of }) };
-  }));
+    outputs[i] = output;
+    const files = shardFilesOf(output, shard);
+    shards[i] = {
+      shard, tests: files?.ran ?? 0, of: files?.of, exit, ms: Math.round(performance.now() - at),
+      attemptId: result.attemptId, remoteReport: result.remoteReport,
+      ...(local && { local, remoteExit: result.exit, remoteMs: result.ms }),
+    };
+  });
   const files = shards.reduce((sum, { tests }) => sum + tests, 0);
   const failed = shards.find(({ exit }) => exit !== 0);
-  const complete = shards.every(({ of }) => of === files);
+  const complete = !cancelled && shards.length === count && shards.every(({ of }) => of === files);
   return {
     exit: failed?.exit ?? (complete ? 0 : 1),
     ms: Math.round(performance.now() - started),

@@ -130,6 +130,8 @@ const Env = v.object({
   PROCTOR_REMOTE_HYBRID: v.optional(CommaList),
   /** Hosts a run may be split over when its repo declares how (`proctor.split`); 0 is off. 1 keeps a bun test script whole, not an e2e run. */
   PROCTOR_REMOTE_SPLIT: v.optional(Limit, "0"),
+  /** Pieces per concurrent host. Auto only subdivides repeatedly uneven large jobs. */
+  PROCTOR_REMOTE_BATCHES: v.optional(v.picklist(["auto", "1", "2", "3", "4"]), "auto"),
   PROCTOR_REMOTE_IDLE: v.optional(v.string()),
   PROCTOR_REMOTE_CORES: v.optional(WholeNumber),
   PROCTOR_REMOTE_HOST: v.optional(v.string()),

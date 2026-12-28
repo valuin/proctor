@@ -483,7 +483,7 @@ const browserJobOnHost = (argv: string[], cores: number | undefined) =>
  * files. Returns when the job has to go whole instead.
  */
 async function runOnHosts(job: WorktreeJob, reason: RemoteReason, scripts: Record<string, SplitScript | undefined> | undefined, plan: Plan | undefined) {
-  const { PROCTOR_REMOTE: program, PROCTOR_REMOTE_SPLIT: hosts, PROCTOR_REMOTE_CORES: cores } = configOf();
+  const { PROCTOR_REMOTE: program, PROCTOR_REMOTE_SPLIT: hosts, PROCTOR_REMOTE_CORES: cores, PROCTOR_REMOTE_BATCHES } = configOf();
   if (!scripts || !program || hosts < 1) return;
   const { runRemote, remoteArgvOf } = await import("./remote.ts");
   const split = await import("./split.ts");
@@ -496,6 +496,9 @@ async function runOnHosts(job: WorktreeJob, reason: RemoteReason, scripts: Recor
     if (hosts > 1 && !quiet()) process.stderr.write(`[proctor] ${inv.script!.name} is not split over ${hosts} hosts: ${why}\n`);
   };
   if (asked.whole) return goWhole(asked.whole);
+  const batches = PROCTOR_REMOTE_BATCHES !== "auto" ? Number(PROCTOR_REMOTE_BATCHES)
+    : plan?.tests || asked.args.length ? 1
+    : split.batchesFor(logFile, place.repo, path.relative(place.worktree, cwd), job.cmd, hosts);
   const inputKey = await gateInputKey(job);
 
   const start = (count: string, on: number) =>
@@ -510,13 +513,13 @@ async function runOnHosts(job: WorktreeJob, reason: RemoteReason, scripts: Recor
     const { stdout, stderr } = output.end();
     return { exit: code ?? 1, output: `${stdout}\n${stderr}` };
   };
-  const finish = ({ exit, ms, shards, output }: { exit: number; ms: number; shards: ShardRun[]; output: string }, tests: number): never => {
+  const finish = ({ exit, ms, shards, output }: { exit: number; ms: number; shards: ShardRun[]; output: string }, tests: number, pieces: number): never => {
     const logPath = exit === 0 ? undefined : saveLog(output);
     appendLog({
       ...headOf(job),
       cas: "bypass",
       remote: reason,
-      split: { tests, hosts: shards.length, shards },
+      split: { tests, hosts: Math.min(hosts, pieces), pieces, shards },
       ...(plan?.tests && { plan: "tests" }),
       ...(inputKey && { inputKey }),
       ...(logPath && { logPath }),
@@ -539,11 +542,12 @@ async function runOnHosts(job: WorktreeJob, reason: RemoteReason, scripts: Recor
     start("its test files", hosts);
     const result = await split.runShards({
       hosts,
+      batches,
       send: (shard) => send(remoteArgvOf({ ...inv, argv: argvOf(shard, sized ? [] : [`--parallel=${cores}`]) })),
       runHere: (shard) => runHere(argvOf(shard)),
     });
     process.stderr.write(`[proctor] ${result.files} test files on ${hosts} hosts in ${Math.round(result.ms / 1000)} s: ${result.problem ?? (result.exit === 0 ? "all passed" : "failed")}\n`);
-    return finish(result, result.files);
+    return finish(result, result.files, hosts * batches);
   }
 
   const tests = plan?.tests ?? split.listTests(cwd, asked.args);
@@ -552,14 +556,17 @@ async function runOnHosts(job: WorktreeJob, reason: RemoteReason, scripts: Recor
   // A test that its result line couldn't be matched to would never count as run.
   const unread = tests.find((test) => !split.testKey(test));
   if (unread) return goWhole(`its planner named a test proctor can't read: ${unread}`);
+  if (new Set(tests.map(split.testKey)).size !== tests.length) return goWhole("some tests have indistinguishable result lines");
   const { together, reports } = asked.config;
-  const packs = split.packTests(tests, split.durationsOf(home, place.repo), { hosts, together });
+  const packs = split.packTests(tests, split.durationsOf(home, place.repo), { hosts: hosts * batches, together });
+  const concurrency = Math.min(hosts, packs.length);
   const argv = [...inv.argv.slice(0, inv.script!.at + 1), ...asked.args, ...(reports ? ["--reporter=list,blob"] : [])];
   const reportEnv = (shard: string) => (reports ? split.reportEnv(reports, shard) : {});
   if (reports) split.clearReports(cwd, reports);
-  start(`${tests.length} tests`, packs.length);
+  start(`${tests.length} tests`, concurrency);
   const result = await split.runSplit({
     packs,
+    hosts,
     home,
     repo: place.repo,
     send: ({ tests: list, name }) => send(split.withTestList(browserJobOnHost(remoteArgvOf({ ...inv, argv }), cores), list, reportEnv(name))),
@@ -568,8 +575,8 @@ async function runOnHosts(job: WorktreeJob, reason: RemoteReason, scripts: Recor
   if (reports && !split.mergeReports(cwd, reports)) process.stderr.write(`[proctor] the hosts' reports could not be joined; the parts are in ${reports}\n`);
   for (const test of result.failed) process.stderr.write(`[proctor] failed: ${test}\n`);
   for (const test of result.missing) process.stderr.write(`[proctor] never reported: ${test}\n`);
-  process.stderr.write(`[proctor] ${tests.length} tests on ${packs.length} ${packs.length === 1 ? "host" : "hosts"} in ${Math.round(result.ms / 1000)} s: ${result.exit === 0 ? "all passed" : `${result.failed.length} failed, ${result.missing.length} without a result`}\n`);
-  return finish(result, tests.length);
+  process.stderr.write(`[proctor] ${tests.length} tests on ${concurrency} ${concurrency === 1 ? "host" : "hosts"} in ${Math.round(result.ms / 1000)} s: ${result.exit === 0 ? "all passed" : `${result.failed.length} failed, ${result.missing.length} without a result`}\n`);
+  return finish(result, tests.length, packs.length);
 }
 
 /**
