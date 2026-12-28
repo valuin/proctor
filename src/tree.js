@@ -85,18 +85,29 @@ function groupTree(argv, { cwd, env, stdio, usage = false, lift }) {
   const group = child.pid;
   const watched = (usage || lift) && group ? watchTree(group, lift) : () => ({});
   const measure = () => (usage ? watched() : (watched(), {}));
+  /** @param {NodeJS.Signals} signal */
+  const signalGroup = (signal) => {
+    if (!group) return;
+    try {
+      process.kill(-group, signal);
+    } catch {
+      // The group has already exited.
+    }
+  };
+  let stopping = false;
   return {
     keeper: group ? { group } : undefined,
     stdout: child.stdout,
     stderr: child.stderr,
     exited: exitOf(child, stdio, measure),
     stop(signal = "SIGTERM") {
-      if (!group) return;
-      try {
-        process.kill(-group, signal);
-      } catch {
-        // The group has already exited.
-      }
+      // A shell can finish forking after the group signal. Once the leader
+      // dies it cannot fork again, but that last child can still hold the pipes.
+      if (!stopping && stdio === "pipe") child.once("exit", (_, cause) => {
+        if (cause) signalGroup(cause);
+      });
+      stopping = true;
+      signalGroup(signal);
     },
   };
 }

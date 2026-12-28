@@ -46,15 +46,20 @@ export type RemoteResult = {
   remoteReport?: RemoteReport;
 };
 
-// Share a short backoff across processes using the same remote adapter. A job that
-// lost contact after starting can be unsafe to repeat. Only 75 allows fallback.
-export function remoteCooldown(home: string, program: string, host: string | undefined) {
-  const key = createHash("sha256").update(JSON.stringify([program, host])).digest("hex");
-  const file = path.join(home, "remote", key + ".retry");
+// A missing binary in one package says nothing about another package or command.
+// Unknown startup failures and transport loss still back off the shared adapter.
+export function remoteCooldown(home: string, program: string, host: string | undefined, cwd: string, argv: string[]) {
+  const file = (...scope: unknown[]) => {
+    const key = createHash("sha256").update(JSON.stringify([program, host, ...scope])).digest("hex");
+    return path.join(home, "remote", key + ".retry");
+  };
+  const active = (path: string) => (readJson(path, v.number()) ?? 0) > Date.now();
   return {
-    active: () => (readJson(file, v.number()) ?? 0) > Date.now(),
-    record: (exit: number | null) => {
-      if (exit === NOT_STARTED || exit === 255) writeAtomic(file, String(Date.now() + 60_000));
+    active: (): "adapter" | "command" | undefined => active(file()) ? "adapter" : active(file(cwd, argv)) ? "command" : undefined,
+    record: ({ exit, signal, remoteReport }: RemoteResult) => {
+      if (signal || (exit !== NOT_STARTED && exit !== 255)) return;
+      const missing = exit === NOT_STARTED && remoteReport?.reason === "nobin";
+      writeAtomic(missing ? file(cwd, argv) : file(), String(Date.now() + 60_000));
     },
   };
 }

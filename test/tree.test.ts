@@ -54,6 +54,25 @@ test("stopping a tree reaches the processes its command started", async () => {
   expect(await gone(() => keeperAlive(keeper))).toBe(true);
 });
 
+test.if(process.platform !== "win32")("a process started during cancellation cannot hold a stopped tree's pipes open", async () => {
+  // Model a fork racing the signal to the process group. The new child has
+  // inherited the pipe, but wasn't in the group when the first signal arrived.
+  const script = `
+    process.once("SIGTERM", () => {
+      require("node:child_process").spawn("sleep", ["4"], { stdio: "inherit" });
+      process.kill(process.pid, "SIGTERM");
+    });
+    console.log("ready");
+    setInterval(() => {}, 1000);
+  `;
+  const tree = spawnTree(["node", "-e", script], { env, stdio: "pipe" });
+  await new Promise((resolve) => tree.stdout!.once("data", resolve));
+  const start = performance.now();
+  tree.stop("SIGTERM");
+  expect((await tree.exited).signal).toBe("SIGTERM");
+  expect(performance.now() - start).toBeLessThan(2000);
+});
+
 test("a tree reports its peak memory and mean cores, and nothing when it ends before the first look", async () => {
   const long = await spawnTree(["sh", "-c", "sleep 1.5"], { env, stdio: "inherit", usage: true }).exited;
   expect(long.usage.peakRssMb).toBeGreaterThan(0);

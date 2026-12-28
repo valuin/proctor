@@ -6,7 +6,7 @@ import path from "node:path";
 
 import { invocationOf } from "../src/invocation.ts";
 import { acquire } from "../src/lease.js";
-import { packTests, resultsOf, splitArgs, testKey } from "../src/split.ts";
+import { batchesFor, packTests, resultsOf, splitArgs, testKey } from "../src/split.ts";
 
 const cli = path.join(import.meta.dir, "..", "src", "proctor.js");
 
@@ -104,6 +104,11 @@ END
     script(path.join(bin, "bun"), `
 [ "$*" = --version ] && { echo 1.0.0; exit 0; }
 case "$*" in *--test-list*) ;; *) echo whole >>"${home}/ran"; exit 0 ;; esac
+if [ -f "${home}/wrong-list" ]; then
+  echo "  ✓  1 [desktop] › stray.e2e.ts:1:1 › stray (1ms)"
+  echo "  1 passed (1ms)"
+  exit 0
+fi
 while [ "$1" != --test-list ]; do shift; done
 echo "$PLAYWRIGHT_BLOB_OUTPUT_NAME $PROCTOR_REMOTE_JOB: $(tr '\\n' ' ' <"$2")" >>"${home}/ran"
 code=0
@@ -158,6 +163,17 @@ exit $code
     expect(logged()).toMatchObject({ exit: 0, remote: "full", split: { tests: 4, hosts: 3 } });
   });
 
+  test("a second batch uses the same concurrency cap, with a distinct report and attempt for every list", () => {
+    expect(run().status).toBe(0);
+    expect(run("e2e:isolated", { PROCTOR_REMOTE_SPLIT: "2", PROCTOR_REMOTE_BATCHES: "2" }).status).toBe(0);
+    const shards = ran().slice(1);
+    expect(shards).toHaveLength(4);
+    expect(new Set(shards.map((line) => line.split(" ")[0])).size).toBe(4);
+    for (const name of TESTS) expect(shards.filter((line) => line.includes(name))).toHaveLength(1);
+    expect(logged().split.hosts).toBe(2);
+    expect(new Set(logged().split.shards.map((s: { attemptId: string }) => s.attemptId)).size).toBe(4);
+  });
+
   test("a run that can't be split goes whole and says why", () => {
     const playwright = path.join(repo, "node_modules", ".bin", "playwright");
     writeFileSync(playwright, "#!/bin/sh\nexit 1\n");
@@ -201,12 +217,22 @@ exit $code
     expect(muted.stderr).toContain("never reported: [desktop] › one.e2e.ts:1:1 › one");
   });
 
+  test("a matching total from a different test list cannot pass a second wave", () => {
+    expect(run().status).toBe(0);
+    writeFileSync(file("wrong-list"), "");
+    const wrong = run("e2e:isolated", { PROCTOR_REMOTE_SPLIT: "2", PROCTOR_REMOTE_BATCHES: "2" });
+    expect(wrong.status).toBe(1);
+    expect(wrong.stderr).toContain("4 without a result");
+  });
+
   test("runs here when no host takes it", () => {
     writeFileSync(file("down"), "");
     const here = run();
     expect(here.status).toBe(0);
     expect(here.stderr).toContain("no host takes 1/1, so its 4 tests run here");
     expect(ran()).toHaveLength(1);
+    expect(logged().split.hosts).toBe(1);
+    expect(logged().split.shards).toHaveLength(3);
   });
 
   test("the planner's pick is all that runs, and nothing starts when it picks nothing", () => {
@@ -258,6 +284,69 @@ describe("a split bun test script", () => {
       },
     });
   const sent = () => readFileSync(path.join(home, "sent"), "utf8").trim().split("\n").sort();
+  const logged = () => JSON.parse(readFileSync(path.join(home, "proctor", "runs.jsonl"), "utf8").trim().split("\n").at(-1)!);
+
+  test("only repeat large delays justify an extra wave, and a slow or failed trial reverses it", () => {
+    const file = path.join(home, "runs.jsonl");
+    const job = (slow: number, pieces = 2, exit = 0) => ({
+      ms: slow, exit, worktree: "/elsewhere", cwd: "/elsewhere/api", repo: "app", cmd: "bun run test",
+      split: { tests: 40, hosts: 2, pieces, shards: Array.from({ length: pieces }, (_, i) => ({
+        shard: `${i + 1}/${pieces}`, tests: 40 / pieces, exit, ms: i === 0 ? 90_000 : slow,
+      })) },
+    });
+    const a = job(320_000), b = job(110_000);
+    const count = (...rows: (typeof a)[]) => {
+      writeFileSync(file, rows.map((r) => JSON.stringify(r)).join("\n"));
+      return batchesFor(file, "app", "api", "bun run test", 2);
+    };
+    expect(count(a, a)).toBe(1);
+    expect(count(b, b, a)).toBe(1);
+    expect(count(a, b, a)).toBe(2);
+    expect(batchesFor(file, "app", "other", "bun run test", 2)).toBe(1);
+    expect(count(a, b, a, job(210_000, 4))).toBe(2);
+    expect(count(a, b, a, job(350_000, 4))).toBe(1);
+    expect(count(a, b, a, job(100_000, 4, 2))).toBe(1);
+    const rescue = job(100_000, 4);
+    expect(count(a, b, a, { ...rescue, split: { ...rescue.split, shards: rescue.split.shards.map((s) => ({ ...s, local: true })) } })).toBe(1);
+    expect(count(a, a, { ...a, split: { ...a.split, tests: 4 } })).toBe(1);
+    const setup = { stage: "execution", connectMs: 0, snapshotMs: 0, startupMs: 200_000, executionMs: 120_000, retries: [], slotWaitMs: 0, worktreeWaitMs: 0 };
+    const costly = { ...a, split: { ...a.split, shards: a.split.shards.map((s) => ({ ...s, remoteReport: setup })) } };
+    expect(count(costly, costly, costly)).toBe(1);
+  });
+
+  test("interrupting a split does not start the waiting pieces or retry a cancelled job locally", () => {
+    writeFileSync(path.join(home, "remote"), `#!/bin/sh
+for last; do :; done
+echo "$last" >>"${home}/sent"
+kill -TERM "$PPID"
+sleep 0.05
+exit 75`);
+    const result = run({ PROCTOR_REMOTE_BATCHES: "2" });
+    expect(result.status).not.toBe(0);
+    expect(sent().length).toBeLessThanOrEqual(2);
+    expect(result.stderr).not.toContain("so it runs here");
+  });
+
+  test("a free worker takes the remaining shards while another is busy, and later failures count", () => {
+    writeFileSync(path.join(repo, "package.json"), JSON.stringify({ scripts: { test: "bun test" }, proctor: { split: { test: { shard: "sh part.sh {shard}" } } } }));
+    writeFileSync(path.join(repo, "part.sh"), `
+case "$1" in
+  1/4) for i in $(seq 1 100); do [ -f fourth ] && break; sleep 0.02; done; [ -f fourth ] || exit 3 ;;
+  4/4) touch fourth; [ -n "$BREAK" ] && exit 2 ;;
+esac
+echo "part $1: running 2/8 test files"`);
+    const env = { PROCTOR_REMOTE_BATCHES: "2" };
+    expect(run(env).status).toBe(0);
+    expect(sent()).toEqual(["1/4", "2/4", "3/4", "4/4"]);
+    expect(logged().split).toMatchObject({ hosts: 2, tests: 8 });
+    expect(run({ ...env, BREAK: "later" }).status).toBe(2);
+  });
+
+  test("rejects duplicate shard numbers even if the file totals add up", () => {
+    writeFileSync(path.join(repo, "part.sh"), 'echo "unit shard 1/2: running 2/4 test files"');
+    writeFileSync(path.join(repo, "package.json"), JSON.stringify({ scripts: { test: "bun test" }, proctor: { split: { test: { shard: "sh part.sh {shard}" } } } }));
+    expect(run().status).toBe(1);
+  });
 
   test("sends each host a shard and passes when all files ran", () => {
     const passed = run();
@@ -275,6 +364,7 @@ describe("a split bun test script", () => {
     expect(passed.stderr).toContain("no host takes 2/2");
     expect(passed.stderr).toContain("3 test files on 2 hosts");
     expect(passed.status).toBe(0);
+    expect(logged().split.shards[1]).toMatchObject({ local: true, remoteExit: 75, attemptId: expect.any(String) });
   });
 
   test("never passes on a shard that says nothing of its files", () => {

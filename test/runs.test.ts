@@ -12,6 +12,7 @@ import {
   admissionLaneOf,
   armOf,
   commandFor,
+  commandTimes,
   formatDemand,
   gitPlace,
   goThreadsFor,
@@ -26,7 +27,6 @@ import {
   shortTimedTest,
   slotPolicyForLane,
   timedTestHistory,
-  typicalMsOf,
 } from "../src/runs.ts";
 
 const cli = path.join(import.meta.dir, "..", "src", "proctor.js");
@@ -134,9 +134,9 @@ test("a repo's declared lane and a slow run history override a fast script name"
   expect(laneOf(invocationOf(["bun", "run", "check"]), { PROCTOR_LANE: "fast" }, { lanes: { check: "heavy" } })).toBe("fast");
 });
 
-test("typicalMsOf takes the middle of a command's recent real runs in one repo", () => {
+test("commandTimes takes the middle of a command's recent real runs in one repo", () => {
   const log = path.join(home, "runs.jsonl");
-  const row = (repo: string, cmd: string, ms: number, cas = "miss") => JSON.stringify({ repo, cmd, ms, cas });
+  const row = (repo: string, cmd: string, ms: number, cas = "miss") => JSON.stringify({ repo, cmd, ms, cas, exit: 0 });
   writeFileSync(
     log,
     [
@@ -153,22 +153,65 @@ test("typicalMsOf takes the middle of a command's recent real runs in one repo",
       row("peg", "bun run check", 700_000),
     ].join("\n") + "\n",
   );
-  expect(typicalMsOf(log, { repo: "peg", cmd: "bun run check" })).toBe(600_000);
-  expect(typicalMsOf(log, { repo: "other", cmd: "bun run check" })).toBeUndefined();
-  expect(typicalMsOf(path.join(home, "missing.jsonl"), { repo: "peg", cmd: "bun run check" })).toBeUndefined();
+  expect(commandTimes(log, { repo: "peg", cmd: "bun run check" }).local).toBe(600_000);
+  expect(commandTimes(log, { repo: "other", cmd: "bun run check" }).local).toBeUndefined();
+  expect(commandTimes(path.join(home, "missing.jsonl"), { repo: "peg", cmd: "bun run check" }).local).toBeUndefined();
 });
 
 test("a replayed pass doesn't cost the index the other commands' durations", () => {
   const log = path.join(home, "runs.jsonl");
   const index = path.join(home, "cmd-medians.json");
   writeFileSync(log, "");
-  for (const ms of [4_000, 5_000, 6_000]) recordCmdDuration(log, { repo: "peg", cmd: "bun run lint", ms });
+  for (const ms of [4_000, 5_000, 6_000]) recordCmdDuration(log, { repo: "peg", cmd: "bun run lint", ms, exit: 0 });
   // A hit is logged after the last recorded duration, so the log is newer than the index.
   writeFileSync(log, `${JSON.stringify({ repo: "peg", cmd: "bun run lint", ms: 0, cas: "hit" })}\n`);
   utimesSync(index, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
 
-  expect(typicalMsOf(log, { repo: "peg", cmd: "bun run check" })).toBeUndefined();
-  expect(typicalMsOf(log, { repo: "peg", cmd: "bun run lint" })).toBe(5_000);
+  expect(commandTimes(log, { repo: "peg", cmd: "bun run check" }).local).toBeUndefined();
+  expect(commandTimes(log, { repo: "peg", cmd: "bun run lint" }).local).toBe(5_000);
+});
+
+test("local and remote estimates stay separate by workspace package in the index and log tail", () => {
+  const log = path.join(home, "runs.jsonl");
+  const job = { repo: "shop", cmd: "bun test", dir: "api" };
+  const sample = { ...job, worktree: "/one", cwd: "/one/api", exit: 0, cas: "bypass", ms: 420 };
+  const remote = { ...sample, remote: "full", prepareMs: 200, ms: 5000 };
+  const noise = [
+    { ...sample, cwd: "/one/web", ms: 60000 }, { ...sample, cas: "partial", ms: 1 },
+    { ...sample, exit: undefined, ms: 2 }, { ...sample, casVerify: "mismatch", ms: 12 }, { ...sample, tier: "gate" as const, ms: 62000 },
+    { ...sample, exit: 1, ms: 3 }, { ...remote, remote: "hybrid", ms: 20 },
+    { ...remote, exit: 75, fallback: "local", ms: 20 }, { ...remote, split: {}, ms: 20 },
+    { ...remote, cas: "hit", ms: 1 }, { ...remote, cas: "joined", ms: 4 },
+  ];
+  const rows = Array.from({ length: 3 }, () => [sample, remote, ...noise]).flat();
+  writeFileSync(log, rows.map((row) => JSON.stringify(row)).join("\n"));
+  // A pre-upgrade index mixes sites and packages.
+  writeFileSync(path.join(home, "cmd-medians.json"), JSON.stringify({ ["shop\0bun test"]: [1, 2, 3] }));
+  const check = () => {
+    expect(commandTimes(log, job).local).toBe(420);
+    expect(commandTimes(log, { ...job, tier: "gate" }).local).toBe(62000);
+    expect(commandTimes(log, job, true).remote).toBe(5200);
+    expect(commandTimes(log, { ...job, dir: "web" }).local).toBe(60000);
+    expect(commandTimes(log, { ...job, dir: "" }).local).toBeUndefined();
+  };
+  check();
+  writeFileSync(log, "");
+  writeFileSync(path.join(home, "cmd-medians.json"), "{}");
+  for (const row of rows) recordCmdDuration(log, row);
+  check();
+});
+
+test("overflow finds a sparse package behind unrelated failures and warms both site medians", () => {
+  const log = path.join(home, "runs.jsonl");
+  const cmd = { repo: "school", cmd: "bun test", dir: "packages/domain" };
+  const local = { ...cmd, worktree: "/one", cwd: "/one/packages/domain", ms: 207, exit: 0 };
+  const rows = [local, { ...local, remote: "queued", prepareMs: 100, ms: 9320 }];
+  const noise = JSON.stringify({ cwd: "/", cmd: "bun run check", exit: 1, padding: "x".repeat(960) }) + "\n";
+  writeFileSync(log, rows.map((r) => JSON.stringify(r) + "\n").join("").repeat(3) + noise.repeat(4800));
+  expect(commandTimes(log, cmd).local).toBeUndefined();
+  expect(commandTimes(log, cmd, true)).toEqual({ local: 207, remote: 9420 });
+  writeFileSync(log, "");
+  expect(commandTimes(log, cmd, true)).toEqual({ local: 207, remote: 9420 });
 });
 
 test("a heavy command that has been short waits in the fast lane, except a browser or diff-scoped run", () => {
@@ -191,14 +234,14 @@ test("only the report destination varies in a timed Bun test's history", () => {
   }
   const log = path.join(home, "runs.jsonl");
   writeFileSync(log, "");
-  const record = (ms: number) => recordCmdDuration(log, { repo, cmd: "same report", ms }, { key: key!, light: true });
+  const record = (ms: number) => recordCmdDuration(log, { repo, cmd: "same report", ms, exit: 0 }, { key: key!, light: true });
   record(500);
   record(600);
   expect(shortTimedTest(log, repo, key!)).toBe(false);
   record(15_000);
   expect(shortTimedTest(log, repo, key!)).toBe(true);
   expect(shortTimedTest(log, "other", key!)).toBe(false);
-  expect(typicalMsOf(log, { repo, cmd: "same report" })).toBe(600);
+  expect(commandTimes(log, { repo, cmd: "same report" }).local).toBe(600);
   record(15_001);
   expect(shortTimedTest(log, repo, key!)).toBe(false);
 });
@@ -215,7 +258,7 @@ test("backfill needs a light history and an automatic fast pool", () => {
   expect(changed).not.toContain("many-workers");
   const log = path.join(home, "runs.jsonl");
   writeFileSync(log, "");
-  const run = { repo, cmd: "timed", ms: 650 };
+  const run = { repo, cmd: "timed", ms: 650, exit: 0 };
   for (let i = 0; i < 3; i++) recordCmdDuration(log, run, { key, light: true });
   expect(shortTimedTest(log, repo, key)).toBe(true);
   recordCmdDuration(log, run, { key, light: false });
@@ -386,7 +429,7 @@ test.skipIf(process.platform !== "darwin")("a changing list of small files borro
 
 test("a short heavy command runs while a long one holds the only heavy slot", async () => {
   writeFileSync(path.join(repo, "package.json"), JSON.stringify({ scripts: { "test:unit": "echo tested" } }));
-  const row = JSON.stringify({ repo: path.basename(repo), cmd: "bun run test:unit", ms: 900, cas: "miss" });
+  const row = JSON.stringify({ repo: path.basename(repo), cmd: "bun run test:unit", ms: 900, cas: "miss", exit: 0 });
   writeFileSync(path.join(home, "runs.jsonl"), `${row}\n${row}\n${row}\n`);
   const env = {
     ...process.env, PROCTOR_HOME: home, PROCTOR_SWEEP: "off", PROCTOR_CAS: "off", PROCTOR_REMOTE: "",
@@ -415,7 +458,7 @@ test("proctor run sends a check with minutes of history to the heavy lane", () =
   const wt = path.join(repo, "wt");
   writeFileSync(path.join(wt, "package.json"), JSON.stringify({ scripts: { check: "echo checked" } }));
   const repoName = path.basename(repo);
-  const rows = [1, 2, 3].map(() => JSON.stringify({ repo: repoName, cmd: "bun run check", ms: 300_000, cas: "miss" }));
+  const rows = [1, 2, 3].map(() => JSON.stringify({ repo: repoName, cmd: "bun run check", ms: 300_000, cas: "miss", exit: 0 }));
   writeFileSync(path.join(home, "runs.jsonl"), `${rows.join("\n")}\n`);
   const env = { ...process.env, PROCTOR_HOME: home, PROCTOR_SWEEP: "off", PROCTOR_CAS: "off" };
   const res = spawnSync("node", [cli, "run", "--", "bun", "run", "check"], { cwd: wt, encoding: "utf8", env });

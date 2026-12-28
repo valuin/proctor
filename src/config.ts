@@ -120,6 +120,8 @@ const Env = v.object({
 
   // The remote lane, and the remote-git program it usually runs.
   PROCTOR_REMOTE: v.optional(v.string()),
+  /** Use timing history for ordinary overflow, observe decisions only, or keep sending all overflow. */
+  PROCTOR_ROUTING: v.optional(v.picklist(["on", "shadow", "off"]), "on"),
   /** Narrows the remote lane to these repositories; unset, every repository can use it. */
   PROCTOR_REMOTE_REPOS: v.optional(CommaList),
   PROCTOR_REMOTE_FORCE: v.optional(Switch, "off"),
@@ -128,6 +130,8 @@ const Env = v.object({
   PROCTOR_REMOTE_HYBRID: v.optional(CommaList),
   /** Hosts a run may be split over when its repo declares how (`proctor.split`); 0 is off. 1 keeps a bun test script whole, not an e2e run. */
   PROCTOR_REMOTE_SPLIT: v.optional(Limit, "0"),
+  /** Pieces per concurrent host. Auto only subdivides repeatedly uneven large jobs. */
+  PROCTOR_REMOTE_BATCHES: v.optional(v.picklist(["auto", "1", "2", "3", "4"]), "auto"),
   PROCTOR_REMOTE_IDLE: v.optional(v.string()),
   PROCTOR_REMOTE_CORES: v.optional(WholeNumber),
   PROCTOR_REMOTE_HOST: v.optional(v.string()),

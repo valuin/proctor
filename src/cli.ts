@@ -6,12 +6,12 @@ import path from "node:path";
 import * as v from "valibot";
 
 import type { ExpandedBunTest, WorkspaceTestTarget } from "./bun-test.ts";
-import { casEligible, casKeyFromSnapshot, clearVerdicts, computeCasKey, tierOf, type VerdictKey, verdictsDir, verdictStats } from "./cas.ts";
+import { casEligible, casKeyFromSnapshot, clearVerdicts, computeCasKey, readVerdict, tierOf, type VerdictKey, verdictsDir, verdictStats } from "./cas.ts";
 import type { CompoundPlan } from "./compound.ts";
 import { plain, readPackage, type SplitScript } from "./command.ts";
 import { type CasMode, configOf, GateTier, Lane, type Role } from "./config.ts";
 import { runtimeVersionOf, worktreeSnapshot } from "./hash.ts";
-import { type Invocation, invocationOf } from "./invocation.ts";
+import { type Invocation, invocationOf, isDiffScoped } from "./invocation.ts";
 import type { Forecast, Tee } from "./job.ts";
 import {
   activeJobs,
@@ -36,10 +36,10 @@ import {
 import { acquire, type Lease, stillHeld, waitForDirChange } from "./lease.js";
 import type { Plan } from "./plan.ts";
 import { backgroundCount, bunParallelFor, pgliteSnapEnabled, sampleMemoryPressure } from "./pressure.ts";
-import type { RemoteReason } from "./remote.ts";
+import type { remoteCooldown, RemoteReason } from "./remote.ts";
 import type { ShardRun } from "./split.ts";
 import type { FileHasher, FileVerdict, JunitFileResult } from "./rts.ts";
-import type { Arm, GitPlace } from "./runs.ts";
+import type { Arm, GitPlace, Routing } from "./runs.ts";
 import {
   admissionLaneOf,
   commandFor,
@@ -58,7 +58,7 @@ import {
   slotCountFor,
   slotPolicyForLane,
   timedTestHistory,
-  typicalMsOf,
+  commandTimes,
 } from "./runs.ts";
 import { countHeldSlots, hasQueuedWaiters } from "./slots.js";
 import { readJson } from "./store.ts";
@@ -70,14 +70,20 @@ type Job = {
   queued: Date; cmd: string; inv: Invocation; cwd: string; place: GitPlace | undefined;
   role: Role; lane: Lane; explicitLane: boolean; tier: GateTier;
   timedKey: ReturnType<typeof timedTestHistory>;
-  remoteCooldown?: true;
+  cooldownScope?: "adapter" | "command";
+  remoteFallback?: true;
+  timings: (overflow?: boolean) => ReturnType<typeof commandTimes>;
+  routing?: Routing;
   casMode: CasMode; casDir: string; eligible: boolean; followUpArgv?: string[];
 };
 type WorktreeJob = Job & { place: GitPlace };
 
-const headOf = (job: Job) => ({
-  ...runHead({ ...job, argv: job.inv.argv }),
-  remoteCooldown: job.remoteCooldown,
+const headOf = (job: Job, argv = job.inv.argv) => ({
+  ...runHead({ ...job, argv }),
+  remoteCooldown: job.cooldownScope ? true : undefined,
+  cooldownScope: job.cooldownScope,
+  remoteFallback: job.remoteFallback,
+  routing: job.routing,
 });
 type Slot = Awaited<ReturnType<typeof enterSlot>>;
 type Before = ReturnType<Slot["before"]>;
@@ -169,6 +175,7 @@ async function run(raw: string[]) {
   }
 
   const cwd = process.cwd();
+  const queued = new Date();
   const place = gitPlace(cwd);
   let inv = invocationOf(opts.argv);
   const cmd = [inv.tool, ...inv.argv.slice(1)].join(" ");
@@ -189,7 +196,7 @@ async function run(raw: string[]) {
         const decision = pwMod.selectE2eSpecs({ changed: pwMod.changedFilesInWorktree(place.worktree), manifest });
         if (decision.kind === "skip") {
           if (!quiet()) process.stderr.write(`[proctor-e2e] skipped (${decision.reason})\n`);
-          appendLog({ ...runHead({ queued: new Date(), cmd, argv: inv.argv, cwd, place, role: roleOf(place), lane: opts.lane ?? "heavy", tier }), cas: "skip", e2eRts: "skip", waitMs: 0, ms: 0, exit: 0, signal: null });
+          appendLog({ ...runHead({ queued, cmd, argv: inv.argv, cwd, place, role: roleOf(place), lane: opts.lane ?? "heavy", tier }), cas: "skip", e2eRts: "skip", waitMs: 0, ms: 0, exit: 0, signal: null });
           process.exit(0);
         }
         if (decision.kind === "subset") {
@@ -215,9 +222,16 @@ async function run(raw: string[]) {
   };
   const { pwMod, expandedPw, followUpArgv, unsplit } = await runPlaywrightPre();
 
-  const explicitLane = Boolean(opts.lane ?? configOf().PROCTOR_LANE);
+  const explicitLane = Boolean(opts.lane ?? configOf().PROCTOR_LANE ?? (inv.script && repoConfig.lanes?.[inv.script.name]));
+  const history = place && { repo: place.repo, dir: path.relative(place.worktree, cwd), cmd, tier };
+  let samples: ReturnType<typeof commandTimes> | undefined;
+  const timings = (overflow = false) => {
+    if (!history) return {};
+    if (!samples || overflow) samples = commandTimes(logFile, history, overflow);
+    return samples;
+  };
   const job: Job = {
-    queued: new Date(),
+    queued,
     cmd,
     inv,
     cwd,
@@ -227,8 +241,9 @@ async function run(raw: string[]) {
       opts.lane ??
       laneOf(inv, process.env, {
         lanes: repoConfig.lanes,
-        typicalMs: place ? () => typicalMsOf(logFile, { repo: place.repo, cmd }) : undefined,
+        typicalMs: () => timings().local,
       }),
+    timings,
     explicitLane,
     timedKey: inv.tool === "time" && place && tier === "inner" && !explicitLane
       ? timedTestHistory(inv.argv, path.relative(place.worktree, cwd), repoConfig.lanes)
@@ -272,14 +287,14 @@ async function run(raw: string[]) {
     process.exit(2);
   }
 
-  if (place?.worktree && (configOf().PROCTOR_REMOTE || opts.remote)) {
+  const { PROCTOR_REMOTE: program, PROCTOR_REMOTE_HOST: host } = configOf();
+  if (place?.worktree && program) {
     const { remoteIsIdle, remoteReasonOf, remoteCooldown } = await import("./remote.ts");
     // Remote lane (remote.ts): a job it picks runs on PROCTOR_REMOTE, before any local warm
     // service, RTS, CAS or slot is taken for it.
-    const { PROCTOR_REMOTE: program, PROCTOR_REMOTE_HOST: host } = configOf();
-    const cooling = program && !opts.remote && remoteCooldown(home, program, host).active();
-    if (cooling) job.remoteCooldown = true;
-    const reason = cooling ? undefined : remoteReasonOf({
+    const cooldown = remoteCooldown(home, program, host, cwd, opts.argv);
+    if (!opts.remote) job.cooldownScope = cooldown.active();
+    const reason = job.cooldownScope ? undefined : remoteReasonOf({
       repo: place.repo,
       lane: job.lane,
       asked: opts.remote,
@@ -293,8 +308,16 @@ async function run(raw: string[]) {
       },
       idle: () => remoteIsIdle(configOf().PROCTOR_REMOTE_IDLE),
     });
-    if (reason) await runOnHosts({ ...job, place }, reason, repoConfig.split, plan);
-    if (reason) await runOnRemote({ ...job, inv: unsplit, place }, reason);
+    if (reason) {
+      await runOnHosts({ ...job, place }, reason, repoConfig.split, plan);
+      if (reason === "full" || reason === "queued") {
+        const prediction = predictOverflow(job);
+        if (prediction && !await expandedRun({ ...job, place })) job.routing = prediction;
+      }
+      if (job.routing?.mode !== "on" || job.routing.pick === "remote") {
+        job.remoteFallback = await runOnRemote({ ...job, inv: unsplit, place }, reason, cooldown);
+      }
+    }
   }
   // An explicit --remote never falls back to running here.
   if (opts.remote) {
@@ -314,35 +337,42 @@ async function run(raw: string[]) {
     process.on("exit", warm.release);
   }
 
-  const wt: WorktreeJob = { ...job, place };
+  const expanded = job.routing ? undefined : await expandedRun({ ...job, place });
+  return expanded ? expanded() : runWhole(job);
+}
+
+/** Only a whole command has one predictable admission. Leave per-file, compound
+ * and workspace selection to their own schedulers, even when an older run went whole. */
+async function expandedRun(wt: WorktreeJob): Promise<(() => Promise<void>) | undefined> {
+  const { inv, cwd } = wt;
   const cfg = configOf();
   if (cfg.PROCTOR_COMPOUND && inv.exe === "bun" && inv.sub === "run" && inv.argv.length === 3) {
     const { expandCompoundCheck } = await import("./compound.ts");
     const compoundPlan = expandCompoundCheck({ inv, cwd });
-    if (compoundPlan) return runCompound(wt, compoundPlan);
+    if (compoundPlan) return () => runCompound(wt, compoundPlan);
   }
-  if (cfg.PROCTOR_RTS && cfg.PROCTOR_CAS !== "off") {
-    if (job.eligible && inv.exe === "bun" && (inv.sub === "test" || inv.script !== undefined)) {
-      const { expandBunTestCommand, expandBunWorkspaceTestCommand } = await import("./bun-test.ts");
-      const expanded = expandBunTestCommand({ inv, cwd });
-      if (expanded) {
-        if ((await runRts(wt, expanded)).outcome !== "no-files") return;
-      } else {
-        const targets = expandBunWorkspaceTestCommand({ inv, cwd });
-        if (targets && (await runWorkspaceRts(wt, targets))) return;
-      }
-    }
-    // Vitest: native `related` selection, a per-worktree module cache and `--maxWorkers`,
-    // with the pass cache and queueing on top.
-    if (inv.launches?.exe === "vitest" || inv.script !== undefined || inv.sub === "test") {
-      const { expandVitestCommand, expandVitestWorkspaceCommand } = await import("./vitest.ts");
-      const expandedVitest = expandVitestCommand({ inv, cwd });
-      if (expandedVitest) return void (await runVitest(wt, expandedVitest));
-      const vitestTargets = expandVitestWorkspaceCommand({ inv, cwd });
-      if (vitestTargets) return runWorkspaceVitest(wt, vitestTargets);
-    }
+  if (!cfg.PROCTOR_RTS || cfg.PROCTOR_CAS === "off") return;
+  // A Bun invocation that discovers no files can still launch Vitest.
+  const vitest = async () => {
+    if (inv.launches?.exe !== "vitest" && !inv.script && inv.sub !== "test") return;
+    const { expandVitestCommand, expandVitestWorkspaceCommand } = await import("./vitest.ts");
+    const expanded = expandVitestCommand({ inv, cwd });
+    if (expanded) return async () => { await runVitest(wt, expanded); };
+    const targets = expandVitestWorkspaceCommand({ inv, cwd });
+    if (targets) return () => runWorkspaceVitest(wt, targets);
+  };
+  if (wt.eligible && inv.exe === "bun" && (inv.sub === "test" || inv.script !== undefined)) {
+    const { expandBunTestCommand, expandBunWorkspaceTestCommand } = await import("./bun-test.ts");
+    const expanded = expandBunTestCommand({ inv, cwd });
+    const targets = !expanded && expandBunWorkspaceTestCommand({ inv, cwd });
+    if (expanded || targets) return async () => {
+      if (expanded && (await runRts(wt, expanded)).outcome !== "no-files") return;
+      if (targets && await runWorkspaceRts(wt, targets)) return;
+      const next = await vitest();
+      return next ? next() : runWhole(wt);
+    };
   }
-  return runWhole(job);
+  return vitest();
 }
 
 /** What proctor prints for why a job left. */
@@ -359,8 +389,8 @@ const WHY_REMOTE: Record<RemoteReason, string> = {
  * Runs the job on PROCTOR_REMOTE and exits, unless proctor sent it there on its own and it
  * never started, in which case it returns so the job runs here.
  */
-async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
-  const [{ NOT_STARTED, remoteArgvOf, remoteRuntime, runRemote, remoteCooldown }, { bunTestOfScript }] = await Promise.all([
+async function runOnRemote(job: WorktreeJob, reason: RemoteReason, cooldown: ReturnType<typeof remoteCooldown>) {
+  const [{ NOT_STARTED, remoteArgvOf, remoteRuntime, runRemote }, { bunTestOfScript }] = await Promise.all([
     import("./remote.ts"),
     import("./bun-test.ts"),
   ]);
@@ -377,6 +407,15 @@ async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
         worktreeSnapshot(place.worktree, process.env, place).catch(() => undefined),
       ])
     : [undefined, undefined];
+  // Reuse the snapshot the remote lookup already paid for. A local verdict is
+  // only a routing hint: runWhole rechecks it and owns sampling and replay.
+  if (job.routing && preSnap && (casMode === "on" || casMode === "force")) {
+    const local = await computeCasKey({ inv: job.inv, cwd: job.cwd, place, tier, snapshot: preSnap });
+    if (local && readVerdict(casDir, local)) {
+      job.routing.pick = "cache";
+      if (job.routing.mode === "on") return;
+    }
+  }
   if (job.eligible && !remote && !quiet()) {
     process.stderr.write(`[proctor-cas] ${path.basename(program)} --runtime gave no answer, so this run is not cached\n`);
   }
@@ -388,7 +427,7 @@ async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
         ? await rekey()
         : undefined;
   const claim = casKey ? await replayOrClaim({ casKey, casMode, casDir }) : undefined;
-  const head = { ...runHead({ ...job, argv }), remote: reason, prepareMs: Math.round(performance.now() - prepare) };
+  const head = { ...headOf(job, argv), remote: reason, prepareMs: Math.round(performance.now() - prepare) };
   if (claim?.replay) exitReplayed({ ...head, cas: claim.replay.joined ? "joined" : "hit", casKey }, claim.replay);
 
   const why = WHY_REMOTE[reason];
@@ -402,7 +441,7 @@ async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
   tee?.attach(child);
   const result = await done;
   // A job proctor sent on its own that never started there runs here after all; --remote does not.
-  if (!result.signal) remoteCooldown(home, program, config.PROCTOR_REMOTE_HOST).record(result.exit);
+  cooldown.record(result);
   const fallBack = result.exit === NOT_STARTED && !result.signal && reason !== "asked";
   const output = tee?.end();
   const cas = fallBack
@@ -431,6 +470,7 @@ async function runOnRemote(job: WorktreeJob, reason: RemoteReason) {
   if (!fallBack) process.exit(exitCodeOf(result.signal ? null : result.exit, result.signal));
   claim?.release();
   process.stderr.write(`[proctor] ${path.basename(program)} could not start it, so it runs here\n`);
+  return true as const;
 }
 
 /** A browser suite sizes itself, so it is told it has a host to itself and how many workers that host takes. */
@@ -443,7 +483,7 @@ const browserJobOnHost = (argv: string[], cores: number | undefined) =>
  * files. Returns when the job has to go whole instead.
  */
 async function runOnHosts(job: WorktreeJob, reason: RemoteReason, scripts: Record<string, SplitScript | undefined> | undefined, plan: Plan | undefined) {
-  const { PROCTOR_REMOTE: program, PROCTOR_REMOTE_SPLIT: hosts, PROCTOR_REMOTE_CORES: cores } = configOf();
+  const { PROCTOR_REMOTE: program, PROCTOR_REMOTE_SPLIT: hosts, PROCTOR_REMOTE_CORES: cores, PROCTOR_REMOTE_BATCHES } = configOf();
   if (!scripts || !program || hosts < 1) return;
   const { runRemote, remoteArgvOf } = await import("./remote.ts");
   const split = await import("./split.ts");
@@ -456,6 +496,9 @@ async function runOnHosts(job: WorktreeJob, reason: RemoteReason, scripts: Recor
     if (hosts > 1 && !quiet()) process.stderr.write(`[proctor] ${inv.script!.name} is not split over ${hosts} hosts: ${why}\n`);
   };
   if (asked.whole) return goWhole(asked.whole);
+  const batches = PROCTOR_REMOTE_BATCHES !== "auto" ? Number(PROCTOR_REMOTE_BATCHES)
+    : plan?.tests || asked.args.length ? 1
+    : split.batchesFor(logFile, place.repo, path.relative(place.worktree, cwd), job.cmd, hosts);
   const inputKey = await gateInputKey(job);
 
   const start = (count: string, on: number) =>
@@ -470,13 +513,13 @@ async function runOnHosts(job: WorktreeJob, reason: RemoteReason, scripts: Recor
     const { stdout, stderr } = output.end();
     return { exit: code ?? 1, output: `${stdout}\n${stderr}` };
   };
-  const finish = ({ exit, ms, shards, output }: { exit: number; ms: number; shards: ShardRun[]; output: string }, tests: number): never => {
+  const finish = ({ exit, ms, shards, output }: { exit: number; ms: number; shards: ShardRun[]; output: string }, tests: number, pieces: number): never => {
     const logPath = exit === 0 ? undefined : saveLog(output);
     appendLog({
       ...headOf(job),
       cas: "bypass",
       remote: reason,
-      split: { tests, hosts: shards.length, shards },
+      split: { tests, hosts: Math.min(hosts, pieces), pieces, shards },
       ...(plan?.tests && { plan: "tests" }),
       ...(inputKey && { inputKey }),
       ...(logPath && { logPath }),
@@ -499,11 +542,12 @@ async function runOnHosts(job: WorktreeJob, reason: RemoteReason, scripts: Recor
     start("its test files", hosts);
     const result = await split.runShards({
       hosts,
+      batches,
       send: (shard) => send(remoteArgvOf({ ...inv, argv: argvOf(shard, sized ? [] : [`--parallel=${cores}`]) })),
       runHere: (shard) => runHere(argvOf(shard)),
     });
     process.stderr.write(`[proctor] ${result.files} test files on ${hosts} hosts in ${Math.round(result.ms / 1000)} s: ${result.problem ?? (result.exit === 0 ? "all passed" : "failed")}\n`);
-    return finish(result, result.files);
+    return finish(result, result.files, hosts * batches);
   }
 
   const tests = plan?.tests ?? split.listTests(cwd, asked.args);
@@ -512,14 +556,17 @@ async function runOnHosts(job: WorktreeJob, reason: RemoteReason, scripts: Recor
   // A test that its result line couldn't be matched to would never count as run.
   const unread = tests.find((test) => !split.testKey(test));
   if (unread) return goWhole(`its planner named a test proctor can't read: ${unread}`);
+  if (new Set(tests.map(split.testKey)).size !== tests.length) return goWhole("some tests have indistinguishable result lines");
   const { together, reports } = asked.config;
-  const packs = split.packTests(tests, split.durationsOf(home, place.repo), { hosts, together });
+  const packs = split.packTests(tests, split.durationsOf(home, place.repo), { hosts: hosts * batches, together });
+  const concurrency = Math.min(hosts, packs.length);
   const argv = [...inv.argv.slice(0, inv.script!.at + 1), ...asked.args, ...(reports ? ["--reporter=list,blob"] : [])];
   const reportEnv = (shard: string) => (reports ? split.reportEnv(reports, shard) : {});
   if (reports) split.clearReports(cwd, reports);
-  start(`${tests.length} tests`, packs.length);
+  start(`${tests.length} tests`, concurrency);
   const result = await split.runSplit({
     packs,
+    hosts,
     home,
     repo: place.repo,
     send: ({ tests: list, name }) => send(split.withTestList(browserJobOnHost(remoteArgvOf({ ...inv, argv }), cores), list, reportEnv(name))),
@@ -528,8 +575,8 @@ async function runOnHosts(job: WorktreeJob, reason: RemoteReason, scripts: Recor
   if (reports && !split.mergeReports(cwd, reports)) process.stderr.write(`[proctor] the hosts' reports could not be joined; the parts are in ${reports}\n`);
   for (const test of result.failed) process.stderr.write(`[proctor] failed: ${test}\n`);
   for (const test of result.missing) process.stderr.write(`[proctor] never reported: ${test}\n`);
-  process.stderr.write(`[proctor] ${tests.length} tests on ${packs.length} ${packs.length === 1 ? "host" : "hosts"} in ${Math.round(result.ms / 1000)} s: ${result.exit === 0 ? "all passed" : `${result.failed.length} failed, ${result.missing.length} without a result`}\n`);
-  return finish(result, tests.length);
+  process.stderr.write(`[proctor] ${tests.length} tests on ${concurrency} ${concurrency === 1 ? "host" : "hosts"} in ${Math.round(result.ms / 1000)} s: ${result.exit === 0 ? "all passed" : `${result.failed.length} failed, ${result.missing.length} without a result`}\n`);
+  return finish(result, tests.length, packs.length);
 }
 
 /**
@@ -590,10 +637,38 @@ function exitReplayed(head: Record<string, unknown>, { waitMs, savedMs }: { wait
   process.exit(0);
 }
 
-function wholeAdmission({ place, explicitLane, lane, inv, cmd, timedKey, cwd, tier, role }: Job): {
+/** No prediction through a queue or past an overdue job. A shrinking cap may
+ * require more than one holder to finish before another job can enter. */
+function expectedWait(lane: Lane) {
+  const policy = slotPolicyForLane(lane);
+  const root = slotsRoot(lane);
+  if (!policy || hasQueuedWaiters(root)) return;
+  const held = countHeldSlots(root);
+  const cap = slotCountNow(policy);
+  if (held < cap) return 0;
+  const jobs = activeJobs().filter((job) => job.lane === lane);
+  if (jobs.length !== held) return;
+  const now = Date.now();
+  const remaining = jobs.map((job) => Date.parse(job.at) + (job.expectedMs ?? 0) - now);
+  if (!remaining.every((ms) => ms > 0)) return;
+  return remaining.sort((a, b) => a - b)[held - cap];
+}
+
+function predictOverflow({ explicitLane, tier, inv, lane, timings }: Job): Job["routing"] {
+  const mode = configOf().PROCTOR_ROUTING;
+  if (mode === "off" || explicitLane || tier !== "inner" || inv.e2e || isDiffScoped(inv)) return;
+  const { local: localMs, remote: remoteMs } = timings(true);
+  if (localMs === undefined || remoteMs === undefined) return;
+  const localLane = admissionLaneOf(inv, lane, () => localMs);
+  const localWaitMs = expectedWait(localLane);
+  const pick = localWaitMs !== undefined && localWaitMs + localMs < remoteMs ? localLane : "remote";
+  return { mode, localMs, remoteMs, localLane, localWaitMs, pick };
+}
+
+function wholeAdmission({ place, explicitLane, lane, inv, timings, timedKey, cwd, tier, role }: Job): {
   lane: Lane; priority: number; backfill?: Forecast; scriptKey?: () => string | undefined;
 } {
-  const requested = place && !explicitLane ? admissionLaneOf(inv, lane, () => typicalMsOf(logFile, { repo: place.repo, cmd })) : lane;
+  const requested = place && !explicitLane ? admissionLaneOf(inv, lane, () => timings().local) : lane;
   const admission = { lane: requested, priority: estimateCommandPriorityMs(inv, requested) };
   if (requested !== "heavy" || explicitLane || tier !== "inner" || inv.e2e) return admission;
   if (place && timedKey) {
@@ -628,7 +703,7 @@ async function runWhole(job: Job) {
   const ceiling = inv.e2e && !inv.argv.includes("--list") ? repoConfigOf(place?.worktree ?? cwd).e2eMaxLoadPerCore : undefined;
   const e2eMaxLoad = ceiling ? Number(process.env.E2E_MAX_LOAD ?? Math.round(availableParallelism() * ceiling)) : undefined;
   const admission = wholeAdmission(job);
-  const slot = await enterSlot({ ...admission, e2e: inv.e2e, e2eMaxLoad, role, tier, cmd: job.cmd });
+  const slot = await enterSlot({ ...admission, expectedMs: configOf().PROCTOR_REMOTE ? job.timings().local : undefined, e2e: inv.e2e, e2eMaxLoad, role, tier, cmd: job.cmd });
   const admittedLane = slot.lane;
   const { pressure, goThreads, goMemLimit } = slot;
   const bunParallel =
@@ -694,6 +769,7 @@ async function runWhole(job: Job) {
     goMemLimit,
     bunParallel,
     slotCount: slot.slotCount,
+    queueMs: slot.waitMs,
     waitMs: slot.started.getTime() - job.queued.getTime(),
     ms,
     exit: code,
@@ -1861,6 +1937,9 @@ function lastFailCmd() {
 const [command, ...rest] = process.argv.slice(2);
 if (command === "run") await run(rest);
 else if (command === "status") await status();
+else if (command === "report" && (rest.includes("--usage") || rest.includes("--json"))) {
+  (await import("./usage.ts")).usageReport(rest, logFile);
+}
 else if (command === "report") report(rest);
 else if (command === "sweep") await sweepCmd(rest);
 else if (command === "cas") casCmd(rest);

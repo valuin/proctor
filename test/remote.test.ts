@@ -169,9 +169,9 @@ describe("proctor run with a remote heavy lane", () => {
     rmSync(repo, { recursive: true, force: true });
   });
 
-  const proctor = (args: string[], env: Record<string, string>) =>
+  const proctor = (args: string[], env: Record<string, string>, cwd = path.join(repo, "sub")) =>
     spawnSync(process.execPath, [cli, "run", ...args], {
-      cwd: path.join(repo, "sub"),
+      cwd,
       encoding: "utf8",
       env: {
         ...process.env,
@@ -273,6 +273,69 @@ describe("proctor run with a remote heavy lane", () => {
     expect(whole.stderr).toContain("heavy lane full: running on fake-remote");
   });
 
+  test("uses a free fast slot only when local history wins, and can observe without switching", () => {
+    const log = path.join(home, "runs.jsonl");
+    const local = { repo: path.basename(repo), worktree: repo, cwd: path.join(repo, "sub"), cmd: "echo here", ms: 400, exit: 0 };
+    const seed = (remoteMs: number) => {
+      const rows = [local, { ...local, remote: "full", ms: remoteMs, prepareMs: 100 }];
+      writeFileSync(log, rows.map((r) => JSON.stringify(r) + "\n").join("").repeat(5));
+      writeFileSync(path.join(home, "cmd-medians.json"), "{}");
+    };
+    holdLease(path.join(home, "lane-slots", "heavy", "slot-0"));
+    const env = { PROCTOR_SLOTS: "1", PROCTOR_FAST_SLOTS: "1" };
+    const args = ["--", "echo", "here"];
+    const last = () => JSON.parse(readFileSync(log, "utf8").trim().split("\n").at(-1)!);
+    seed(5000);
+    expect(proctor(args, { ...env, PROCTOR_ROUTING: "shadow" }).status).toBe(3);
+    expect(last()).toMatchObject({ remote: "full", routing: { mode: "shadow", localMs: 400, remoteMs: 5100, pick: "fast" } });
+    expect(proctor(args, env).stdout.trim()).toBe("here");
+    expect(last()).toMatchObject({ lane: "heavy", admittedLane: "fast", routing: { mode: "on", pick: "fast" } });
+    for (const flags of [["--lane", "heavy"], ["--tier", "gate"], ["--remote"]]) {
+      expect(proctor([...flags, ...args], env).status).toBe(3);
+      expect(last().routing).toBeUndefined();
+    }
+    expect(proctor(args, { ...env, PROCTOR_REMOTE_FORCE: "1" }).status).toBe(3);
+    expect(proctor(args, { ...env, PROCTOR_ROUTING: "off" }).status).toBe(3);
+    seed(30);
+    expect(proctor(args, env).status).toBe(3);
+    expect(last().routing.pick).toBe("remote");
+    seed(5000);
+    holdLease(path.join(home, "lane-slots", "fast", "slot-0"));
+    expect(proctor(args, env).status).toBe(3);
+    expect(last().routing).toMatchObject({ localLane: "fast", pick: "remote" });
+    expect(last().routing.localWaitMs).toBeUndefined();
+    const marker = path.join(home, "active", "holder.json");
+    const holder = { lane: "fast", role: "fg", tier: "inner", arm: "none", cmd: "other", at: new Date().toISOString() };
+    holdLease(marker, { ...holder, expectedMs: 3500 });
+    expect(proctor(args, { ...env, PROCTOR_ROUTING: "shadow" }).status).toBe(3);
+    expect(last().routing.pick).toBe("fast");
+    expect(last().routing.localWaitMs).toBeGreaterThan(0);
+    holdLease(marker, { ...holder, expectedMs: 20_000 });
+    expect(proctor(args, env).status).toBe(3);
+    expect(last().routing.pick).toBe("remote");
+    holdLease(marker, { ...holder, expectedMs: 1, at: new Date(0).toISOString() });
+    expect(proctor(args, env).status).toBe(3);
+    expect(last().routing.localWaitMs).toBeUndefined();
+  });
+
+  test("older whole-command timings cannot bypass a package lane or per-file selection", () => {
+    const cwd = path.join(repo, "sub");
+    const log = path.join(home, "runs.jsonl");
+    const env = { PROCTOR_SLOTS: "1", PROCTOR_FAST_SLOTS: "1" };
+    holdLease(path.join(home, "lane-slots", "heavy", "slot-0"));
+    const rows = ["bun run test", "bun test"].flatMap((cmd) => {
+      const local = { repo: path.basename(repo), worktree: repo, cwd, cmd, ms: 400, exit: 0 };
+      return [local, { ...local, remote: "full", ms: 10000 }];
+    });
+    writeFileSync(log, rows.map((r) => JSON.stringify(r) + "\n").join("").repeat(4));
+    writeFileSync(path.join(cwd, "package.json"), JSON.stringify({ scripts: { test: "bun test" }, proctor: { lanes: { test: "heavy" } } }));
+    expect(proctor(["--", "bun", "run", "test"], env).status).toBe(3);
+    expect(proctor(["--", "bun", "test"], { ...env, PROCTOR_CAS: "on" }).status).toBe(3);
+    for (const row of readFileSync(log, "utf8").trim().split("\n").slice(-2)) {
+      expect(JSON.parse(row).routing).toBeUndefined();
+    }
+  });
+
   test("--remote sends a fast job too, and refuses rather than run here when it can't", () => {
     const sent = proctor(["--remote", "--", "sh", "-c", "echo here"], {});
     expect(sent.status).toBe(3);
@@ -294,6 +357,30 @@ describe("proctor run with a remote heavy lane", () => {
     expect(first.status).toBe(255);
     expect(first.stdout).not.toContain("here");
     expect(run().stdout).toContain("here");
+  });
+
+  test("an unavailable tool backs off only its own command and directory, even with a shared adapter", () => {
+    const adapter = path.join(home, "pool");
+    const report = { stage: "sync", reason: "nobin", connectMs: 1, snapshotMs: 1, startupMs: 3, retries: [], slotWaitMs: 0, worktreeWaitMs: 0 };
+    writeFileSync(adapter, `#!/bin/sh
+mkdir -p "$PROCTOR_REMOTE_CACHE"
+if [ ! -f "${record}" ]; then
+  touch "${record}"
+  echo '${JSON.stringify(report)}' > "$PROCTOR_REMOTE_REPORT"
+  exit 75
+fi
+echo remote
+`, { mode: 0o755 });
+    const env = { PROCTOR_REMOTE: adapter, PROCTOR_REMOTE_FORCE: "1", PROCTOR_REMOTE_REPOS: "" };
+    const args = ["--lane", "heavy", "--", "echo", "local"];
+    expect(proctor(args, env).stdout.trim()).toBe("local");
+    expect(proctor(args, env).stdout.trim()).toBe("local");
+    expect(proctor([...args, "another"], env).stdout.trim()).toBe("remote");
+    expect(proctor(args, env, repo).stdout.trim()).toBe("remote");
+    const other = path.join(home, "other");
+    execFileSync("git", ["init", "-q", other]);
+    expect(proctor(args, env, other).stdout.trim()).toBe("remote");
+    expect(proctor(["--remote", ...args], env).stdout.trim()).toBe("remote");
   });
 
   test("a job the program could not start runs here, unless it was sent with --remote", () => {
@@ -372,7 +459,7 @@ exit $(cat "${exitCode}")
     rmSync(repo, { recursive: true, force: true });
   });
 
-  const proctor = (args: string[]) =>
+  const proctor = (args: string[], env: Record<string, string> = {}) =>
     spawnSync(process.execPath, [cli, "run", ...args], {
       cwd: path.join(repo, "sub"),
       encoding: "utf8",
@@ -386,11 +473,28 @@ exit $(cat "${exitCode}")
         PROCTOR_JOB: "1",
         PROCTOR_REMOTE: program,
         PROCTOR_REMOTE_REPOS: path.basename(repo),
+        ...env,
       },
     });
   const remote = (...extra: string[]) => proctor(["--remote", ...extra, "--", "bun", "test", "a.test.ts"]);
   const callLog = () => readFileSync(calls, "utf8").trim().split("\n");
   const lastRun = () => JSON.parse(readFileSync(path.join(home, "runs.jsonl"), "utf8").trim().split("\n").at(-1) ?? "{}");
+
+  test("an exact local verdict wins over a faster remote timing only for automatic overflow", () => {
+    const args = ["--", "bun", "test"];
+    const env = { PROCTOR_SLOTS: "1", PROCTOR_FAST_SLOTS: "1" };
+    expect(proctor(args, env).status).toBe(0);
+    const local = { ...lastRun(), ms: 400 };
+    const rows = [local, { ...local, remote: "full", ms: 100 }];
+    writeFileSync(path.join(home, "runs.jsonl"), rows.map((r) => JSON.stringify(r) + "\n").join("").repeat(4));
+    holdLease(path.join(home, "lane-slots", "heavy", "slot-0"));
+    expect(proctor(args, env).status).toBe(0);
+    expect(lastRun()).toMatchObject({ routing: { pick: "cache" }, cas: "hit", casKey: local.casKey });
+    expect(lastRun().remote).toBeUndefined();
+    expect(proctor(["--remote", ...args], env).status).toBe(0);
+    expect(lastRun()).toMatchObject({ remote: "asked", cas: "miss" });
+    expect(callLog().filter((line) => line === "run")).toHaveLength(1);
+  });
 
   test("a remote pass replays for the next identical remote run without shipping it", () => {
     const first = remote();
