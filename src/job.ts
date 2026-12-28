@@ -35,7 +35,7 @@ export const quiet = () => configOf().PROCTOR_CAS_QUIET;
 /** What an admitted job's marker lease in `<home>/active` holds, beside its holder. */
 const Admission = v.union([Lane, v.literal("backfill")]);
 type Admission = v.InferOutput<typeof Admission>;
-const ActiveJob = v.object({ role: Role, lane: Admission, tier: GateTier, arm: Arm, cmd: v.string(), at: v.string() });
+const ActiveJob = v.object({ role: Role, lane: Admission, tier: GateTier, arm: Arm, cmd: v.string(), at: v.string(), expectedMs: v.optional(v.number()) });
 type ActiveJob = v.InferOutput<typeof ActiveJob>;
 
 const activeMarkers = () => leaseEntries(activeDir, (name) => name.endsWith(".json"), "snapshot");
@@ -103,6 +103,7 @@ function tryBackfill(heavyCap: number, forecast: Forecast) {
  */
 export async function enterSlot({
   lane,
+  expectedMs,
   priority,
   backfill,
   e2e = false,
@@ -112,6 +113,7 @@ export async function enterSlot({
   cmd,
 }: {
   lane: Lane;
+  expectedMs?: number | undefined;
   priority?: number;
   backfill?: Forecast | undefined;
   e2e?: boolean;
@@ -174,7 +176,7 @@ export async function enterSlot({
   const arm = armOf(started);
   // One marker per admission: a per-file RTS run is admitted once for every batch.
   const marker = path.join(activeDir, `${process.pid}-${++markerSeq}.json`);
-  const marked = acquire(marker, { role, lane: admitted, tier, arm, cmd, at: started.toISOString() } satisfies ActiveJob);
+  const marked = acquire(marker, { role, lane: admitted, tier, arm, cmd, at: started.toISOString(), expectedMs } satisfies ActiveJob);
   const cores = availableParallelism();
   const pressure = sampleMemoryPressure({ home });
   // Parallelism decisions need the counts before launch. For telemetry alone,
@@ -336,7 +338,7 @@ export const exitCodeOf = (code: number | null, signal: NodeJS.Signals | null) =
 
 const build = proctorBuild();
 export function appendLog(line: Record<string, unknown>, timed?: TimedSample) {
-  line = { runId, proctor: build, ...line, attemptId: line.attemptId ?? randomBytes(8).toString("hex") };
+  line = { runId, proctor: build, ...line, attemptId: line.attemptId ?? randomBytes(8).toString("hex"), finishedAt: new Date().toISOString() };
   try {
     mkdirSync(home, { recursive: true });
     appendFileSync(logFile, `${JSON.stringify(line)}\n`);
@@ -345,16 +347,7 @@ export function appendLog(line: Record<string, unknown>, timed?: TimedSample) {
       const { remote, waitMs, ms, exit, signal, fallback } = line;
       appendFileSync(receipt, JSON.stringify({ remote, waitMs, ms, exit, signal, fallback }) + "\n", { mode: 0o600 });
     }
-    if (
-      typeof line.repo === "string" &&
-      typeof line.cmd === "string" &&
-      typeof line.ms === "number" &&
-      line.ms > 0 &&
-      line.cas !== "hit" &&
-      line.cas !== "joined"
-    ) {
-      recordCmdDuration(logFile, { repo: line.repo, cmd: line.cmd, ms: line.ms }, timed);
-    }
+    recordCmdDuration(logFile, line, timed);
   } catch (error) {
     console.error(`proctor: could not write ${logFile}: ${error}`);
   }

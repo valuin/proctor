@@ -8,11 +8,11 @@ import * as v from "valibot";
 
 import { envForKey } from "./cas.ts";
 import { lenient, type PackageJson, readPackage } from "./command.ts";
-import { type Cap, configOf, Lane, Role } from "./config.ts";
+import { type Cap, configOf, GateTier, Lane, Role } from "./config.ts";
 import { findGitDirs } from "./hash.ts";
 import { inFamily, type Invocation, invocationOf, isDiffScoped } from "./invocation.ts";
 import type { PressureTier } from "./pressure.ts";
-import { jsonLines, readJson, writeAtomic } from "./store.ts";
+import { jsonLines, readJson, updateJson } from "./store.ts";
 
 // One CLI invocation may emit a remote attempt followed by its local fallback.
 export const runId = randomBytes(16).toString("hex");
@@ -65,11 +65,20 @@ interface LaneHints {
   typicalMs?: number | (() => number | undefined) | undefined;
 }
 
+export const Routing = v.object({
+  mode: v.picklist(["on", "shadow"]), pick: v.picklist(["heavy", "fast", "cache", "remote"]),
+  localMs: v.number(), remoteMs: v.number(), localLane: Lane, localWaitMs: v.optional(v.number()),
+});
+export type Routing = v.InferOutput<typeof Routing>;
+
 const text = v.optional(v.string());
 const count = v.optional(v.number());
 /** One line of the run log, as its readers use it; other fields pass through. */
 export const RunRow = v.looseObject({
   at: text,
+  finishedAt: text,
+  runId: text,
+  attemptId: text,
   repo: text,
   worktree: text,
   cwd: text,
@@ -78,6 +87,12 @@ export const RunRow = v.looseObject({
   exit: v.optional(v.nullable(v.number())),
   signal: v.optional(v.nullable(v.string())),
   ms: count,
+  waitMs: count,
+  queueMs: count,
+  prepareMs: count,
+  remote: text,
+  routing: lenient(Routing),
+  tier: lenient(GateTier),
   role: lenient(Role),
   lane: lenient(Lane),
   arm: lenient(Arm),
@@ -295,30 +310,53 @@ export function lightTimedRun(file: string, since: number, usage: { avgCores?: n
 
 export type TimedSample = { key: string; light: boolean };
 
-/**
- * Updates the O(1) rolling duration index beside `runs.jsonl` so `typicalMsOf` does not
- * scan 4 MiB of JSONL on every fast-lane run.
- */
-export function recordCmdDuration(logFile: string, { repo, cmd, ms }: { repo: string; cmd: string; ms: number }, timed?: TimedSample): void {
-  const file = mediansFileOf(logFile);
+type Site = "local" | "remote";
+type Command = { repo: string; cmd: string; dir?: string; tier?: GateTier };
+
+// A package path is shared across linked checkouts. The site prefix deliberately
+// misses old entries that blended network/setup time into local admission.
+const durationKey = ({ repo, cmd, dir = "", tier = "inner" }: Command, site: Site) => `${site}\0${repo}\0${dir}\0${tier}\0${cmd}`;
+
+export function durationSample(row: RunRow) {
+  if (!row.repo || !row.cmd || !row.ms || row.ms < 0 || row.signal || row.exit !== 0 || row.casVerify === "mismatch" ||
+      row.cas === "hit" || row.cas === "joined" || row.cas === "partial" || row.cas === "skip" ||
+      row.fallback || row.remoteFallback || row.split || row.remote === "hybrid" || row.rts || row.vitest || row.compound) return;
+  const dir = row.cwd && row.worktree ? path.relative(row.worktree, row.cwd) : "";
+  const key = durationKey({ repo: row.repo, cmd: row.cmd, dir, tier: row.tier }, row.remote ? "remote" : "local");
+  const setup = row.remote ? row.prepareMs ?? 0 : row.queueMs === undefined ? 0 : (row.waitMs ?? 0) - row.queueMs;
+  return { key, ms: row.ms + Math.max(0, setup) };
+}
+
+type Medians = v.InferOutput<typeof CmdMedians>;
+
+// A seed and a simultaneous completion must not overwrite each other's keys.
+function editMedians(file: string, change: (entries: Medians) => void) {
   try {
-    const cur = readJson(file, CmdMedians) ?? {};
-    // Discard the prediction after an expensive run. The exact history
-    // still keeps every duration, including expensive ones.
-    if (timed && !timed.light) delete cur[`${repo}\0${timed.key}`];
-    for (const name of timed?.light ? [cmd, timed.key] : [cmd]) {
-      const key = `${repo}\0${name}`;
-      const list = cur[key] ?? [];
-      list.push(Math.round(ms));
-      if (list.length > MEDIAN_WINDOW) list.splice(0, list.length - MEDIAN_WINDOW);
-      cur[key] = list;
-    }
-    const keys = Object.keys(cur);
-    for (let i = 0; i < keys.length - MAX_MEDIAN_KEYS; i++) delete cur[keys[i]!];
-    writeAtomic(file, JSON.stringify(cur));
+    updateJson(file, CmdMedians, (entries = {}) => {
+      change(entries);
+      const keys = Object.keys(entries);
+      for (let i = 0; i < keys.length - MAX_MEDIAN_KEYS; i++) delete entries[keys[i]!];
+      return entries;
+    });
   } catch {
-    // Best-effort index update.
+    // The rolling index is optional. The run log is authoritative.
   }
+}
+
+export function recordCmdDuration(logFile: string, row: RunRow, timed?: TimedSample): void {
+  const sample = durationSample(row);
+  if (!sample && !timed) return;
+  editMedians(mediansFileOf(logFile), (entries) => {
+    const timedKey = timed && `${row.repo}\0${timed.key}`;
+    // A failed or expensive timed job disqualifies borrowing a slot.
+    if (timedKey && (!sample || !timed.light)) delete entries[timedKey];
+    if (!sample) return;
+    for (const key of timedKey && timed.light ? [sample.key, timedKey] : [sample.key]) {
+      const list = entries[key] ?? [];
+      list.push(Math.round(sample.ms));
+      entries[key] = list.slice(-MEDIAN_WINDOW);
+    }
+  });
 }
 
 /** Borrowing is optional. A cold index or even one long run keeps the heavy lane. */
@@ -328,41 +366,44 @@ export function shortTimedTest(logFile: string, repo: string, key: string): bool
   return Boolean(samples && samples.length >= 3 && samples.every((ms) => ms > 0 && ms <= SHORT_RUN_MS));
 }
 
-/** The middle `ms` of the newest `MEDIAN_WINDOW` runs of `cmd` in `repo` that ran (not replayed), from the run log's tail; undefined under 3 runs. */
-export function typicalMsOf(
-  logFile: string,
-  { repo, cmd }: { repo: string; cmd: string },
-): number | undefined {
-  const mFile = mediansFileOf(logFile);
-  const key = `${repo}\0${cmd}`;
-  const medianOf = (vals: number[]): number | undefined => {
-    if (vals.length < 3) return undefined;
-    const sorted = [...vals].sort((a, b) => a - b);
-    return sorted[Math.floor(sorted.length / 2)];
-  };
-  // Every run that adds a duration is recorded here as it is logged. A replayed pass is logged and adds none, so an
-  // index older than the log is still whole: only a command it holds too few runs of needs the log.
-  const index = existsSync(logFile) ? (readJson(mFile, CmdMedians) ?? {}) : undefined;
-  const known = index && Object.hasOwn(index, key) ? medianOf(index[key]!) : undefined;
-  if (known !== undefined) return known;
-  const ms: number[] = [];
-  // The newest runs count; a replayed or joined pass ran nothing, so it says nothing about cost.
-  for (const row of newestRows(logFile, 4 * 1024 * 1024, (line) => line.includes(cmd))) {
-    if (ms.length >= MEDIAN_WINDOW) break;
-    if (row.repo !== repo || row.cmd !== cmd || row.cas === "hit" || row.cas === "joined") continue;
-    if (typeof row.ms === "number" && row.ms > 0) ms.push(row.ms);
+/** Ordinary classification looks back 4 MiB. Only an overflow decision pays
+ * for deeper history, in one pass for both sites. No history means no switch. */
+export function commandTimes(logFile: string, command: Command, overflow = false): Partial<Record<Site, number>> {
+  if (!existsSync(logFile)) return {};
+  const file = mediansFileOf(logFile);
+  const index = readJson(file, CmdMedians) ?? {};
+  const local = durationKey(command, "local");
+  const remote = durationKey(command, "remote");
+  const pending = new Map<string, number[]>();
+  for (const key of overflow ? [local, remote] : [local]) {
+    if ((index[key]?.length ?? 0) < 3) pending.set(key, []);
   }
-  if (index && ms.length) {
-    try {
-      index[key] = [...ms].reverse();
-      const keys = Object.keys(index);
-      if (keys.length > MAX_MEDIAN_KEYS) delete index[keys[0]!];
-      writeAtomic(mFile, JSON.stringify(index));
-    } catch {
-      // Best-effort seed.
+  if (pending.size) {
+    const needle = JSON.stringify(command.cmd);
+    const repo = JSON.stringify(command.repo);
+    const limit = (overflow ? 48 : 4) << 20;
+    for (const row of newestRows(logFile, limit, (line) => line.includes(repo) && line.includes(needle))) {
+      const sample = durationSample(row);
+      if (!sample) continue;
+      const list = pending.get(sample.key);
+      if (list && list.length < MEDIAN_WINDOW) list.push(sample.ms);
+      if ([...pending.values()].every((v) => v.length === MEDIAN_WINDOW)) break;
+    }
+    if ([...pending.values()].some((v) => v.length)) {
+      editMedians(file, (entries) => {
+        for (const [key, samples] of pending) {
+          if (samples.length > (entries[key]?.length ?? 0)) entries[key] = samples.slice().reverse();
+        }
+      });
     }
   }
-  return medianOf(ms);
+  const median = (key: string) => {
+    const list = pending.get(key) ?? index[key];
+    if (!list || list.length < 3) return;
+    const sorted = [...list].sort((a, b) => a - b);
+    return (sorted[(sorted.length - 1) >> 1]! + sorted[sorted.length >> 1]!) / 2;
+  };
+  return { local: median(local), remote: median(remote) };
 }
 
 /**
@@ -383,28 +424,35 @@ export function lastFailOf(
   return undefined;
 }
 
-/**
- * Run-log rows from newest to oldest, read from the last `tailBytes` of the file.
- * `keep` skips lines before they are parsed.
- */
-function* newestRows(logFile: string, tailBytes: number, keep: (line: string) => boolean): Generator<RunRow> {
-  let text: string;
+/** Read backwards in blocks. Sparse split history can reach further back without
+ * allocating the whole run log or decoding unrelated runs. */
+export function* newestRows(logFile: string, tailBytes: number, keep: (line: string) => boolean): Generator<RunRow> {
   try {
-    const size = statSync(logFile).size;
     const fd = openSync(logFile, "r");
     try {
-      const length = Math.min(size, tailBytes);
-      const buf = Buffer.alloc(length);
-      readSync(fd, buf, 0, length, size - length);
-      text = buf.toString("utf8");
+      let end = fstatSync(fd).size;
+      const start = Math.max(0, end - tailBytes);
+      let carry = Buffer.alloc(0);
+      while (end > start) {
+        const size = Math.min(end - start, 1 << 20);
+        const buf = Buffer.alloc(size);
+        end -= size;
+        if (readSync(fd, buf, 0, size, end) !== size) return;
+        const block = carry.length ? Buffer.concat([buf, carry]) : buf;
+        const cut = end === 0 ? 0 : block.indexOf(10) + 1;
+        if (!cut && end > 0) {
+          carry = block;
+          continue;
+        }
+        carry = block.subarray(0, cut);
+        yield* jsonLines(block.toString("utf8", cut), RunRow, keep).reverse();
+      }
     } finally {
       closeSync(fd);
     }
   } catch {
     return;
   }
-  // The first line of the tail is usually cut, and is skipped with any other torn line.
-  yield* jsonLines(text, RunRow, keep).reverse();
 }
 
 /**

@@ -120,6 +120,8 @@ const Env = v.object({
 
   // The remote lane, and the remote-git program it usually runs.
   PROCTOR_REMOTE: v.optional(v.string()),
+  /** Use timing history for ordinary overflow, observe decisions only, or keep sending all overflow. */
+  PROCTOR_ROUTING: v.optional(v.picklist(["on", "shadow", "off"]), "on"),
   /** Narrows the remote lane to these repositories; unset, every repository can use it. */
   PROCTOR_REMOTE_REPOS: v.optional(CommaList),
   PROCTOR_REMOTE_FORCE: v.optional(Switch, "off"),
