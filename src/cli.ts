@@ -1937,6 +1937,9 @@ function lastFailCmd() {
 const [command, ...rest] = process.argv.slice(2);
 if (command === "run") await run(rest);
 else if (command === "status") await status();
+else if (command === "report" && (rest.includes("--usage") || rest.includes("--json"))) {
+  (await import("./usage.ts")).usageReport(rest, logFile);
+}
 else if (command === "report") report(rest);
 else if (command === "sweep") await sweepCmd(rest);
 else if (command === "cas") casCmd(rest);
