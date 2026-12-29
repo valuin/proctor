@@ -6,7 +6,7 @@
 //   - Non-postgres images
 //   - Persistent/shared or app dev databases (e.g. `myapp-api-postgres-1`,
 //     `*shared*`, `*pgroll*`, or containers labeled `proctor.keep=true`)
-//   - Containers with active SQL queries in `pg_stat_activity`
+//   - Containers with a client connected, or that can't be asked
 //
 // Node + Bun compatible; Node runs this file through type stripping.
 import { execFileSync, spawn } from "node:child_process";
@@ -31,6 +31,8 @@ interface SweepResult {
   candidates: DockerContainer[];
   reaped: DockerContainer[];
   skippedActive: DockerContainer[];
+  /** Not removed, because the check for connected clients failed. */
+  skippedUnknown: DockerContainer[];
   errors: { id: string; name: string; error: string }[];
 }
 
@@ -75,25 +77,20 @@ export function isOrphanTestPostgres(
   return ageMin >= maxAgeMin;
 }
 
-function hasActivePgConnections(id: string): boolean {
+/** Whether a client is connected to the container's Postgres; "unknown" when it can't be asked. */
+function activityOf(id: string): "active" | "idle" | "unknown" {
+  // Any connection counts, not just a running query: a test suite is often between two queries.
+  const sql = "SELECT count(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND backend_type = 'client backend';";
+  // The image creates POSTGRES_USER instead of `postgres` when it is set.
+  const ask = 'exec psql -U "${POSTGRES_USER:-postgres}" -d postgres -tAc "$1"';
   try {
-    const out = execFileSync(
-      "docker",
-      [
-        "exec",
-        id,
-        "psql",
-        "-U",
-        "postgres",
-        "-tAc",
-        "SELECT count(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND state = 'active';",
-      ],
-      { encoding: "utf8", timeout: 2_000, stdio: ["ignore", "pipe", "ignore"] },
-    ).trim();
-    return Number(out) > 0;
+    const out = execFileSync("docker", ["exec", id, "sh", "-c", ask, "sh", sql], {
+      encoding: "utf8", timeout: 2_000, stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (!/^\d+$/.test(out)) return "unknown";
+    return Number(out) > 0 ? "active" : "idle";
   } catch {
-    // If psql isn't available or user differs, treat as unknown/idle only if old enough.
-    return false;
+    return "unknown";
   }
 }
 
@@ -131,13 +128,15 @@ export function sweepOrphanPostgres({
   const candidates: DockerContainer[] = [];
   const reaped: DockerContainer[] = [];
   const skippedActive: DockerContainer[] = [];
+  const skippedUnknown: DockerContainer[] = [];
   const errors: SweepResult["errors"] = [];
 
   for (const c of list) {
     if (!isOrphanTestPostgres(c, { maxAgeMin, nowMs })) continue;
     candidates.push(c);
-    if (!containers && hasActivePgConnections(c.id)) {
-      skippedActive.push(c);
+    const activity = containers ? "idle" : activityOf(c.id);
+    if (activity !== "idle") {
+      (activity === "active" ? skippedActive : skippedUnknown).push(c);
       continue;
     }
     if (dryRun) continue;
@@ -153,7 +152,7 @@ export function sweepOrphanPostgres({
     }
   }
 
-  return { scanned: list.length, candidates, reaped, skippedActive, errors };
+  return { scanned: list.length, candidates, reaped, skippedActive, skippedUnknown, errors };
 }
 
 export function maybeAutoSweep(home: string, cliPath: string): void {

@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
+import { configOf } from "../src/config.ts";
 import { isOrphanTestPostgres, parseDockerTimestamp, sweepOrphanPostgres } from "../src/sweeper.ts";
 
 const NOW = Date.parse("2026-11-29T17:30:00+07:00");
@@ -104,4 +109,44 @@ test("sweepOrphanPostgres supports dry-run and invokes removeFn only for candida
   });
   expect(live.reaped.map((c) => c.id)).toEqual(["old1"]);
   expect(removed).toEqual(["old1"]);
+});
+
+test("proctor sweep removes only the containers that say no client is connected", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "proctor-sweep-"));
+  const removed = path.join(dir, "removed");
+  // Stands in for docker: `exec` runs the check here, against a psql that knows one role per container.
+  writeFileSync(path.join(dir, "docker"), `#!/bin/sh
+case "$1" in
+  ps) for name in idle busy other-user-busy other-user-idle down; do printf '%s\\tpostgres:17\\tapp-%s-test\\t2026-01-01 00:00:00 +0000 UTC\\t\\n' $name $name; done ;;
+  exec)
+    CONTAINER=$2; export CONTAINER
+    case "$2" in other-user-*) POSTGRES_USER=app; export POSTGRES_USER ;; esac
+    shift 2; exec "$@" ;;
+  rm) echo "$3" >> "${removed}" ;;
+esac
+`, { mode: 0o755 });
+  writeFileSync(path.join(dir, "psql"), `#!/bin/sh
+[ "$CONTAINER" = down ] && exit 2
+[ "$2" = "\${POSTGRES_USER:-postgres}" ] || { echo "role \\"$2\\" does not exist" >&2; exit 2; }
+# Clients are connected to a busy one, but none runs a query right now.
+case "$CONTAINER $6" in *busy*"state = 'active'"*) echo 0 ;; *busy*) echo 3 ;; *) echo 0 ;; esac
+`, { mode: 0o755 });
+  const sweep = (...args: string[]) =>
+    spawnSync("node", [path.join(import.meta.dir, "..", "src", "proctor.js"), "sweep", ...args], {
+      encoding: "utf8",
+      env: { ...process.env, PROCTOR_HOME: dir, PATH: `${dir}:${process.env.PATH}` },
+    }).stdout;
+  try {
+    const dry = sweep("--dry-run");
+    expect(dry.match(/would-reap\] \S+/g)).toEqual(["would-reap] app-idle-test", "would-reap] app-other-user-idle-test"]);
+    const out = sweep();
+    expect(out).toContain("2 reaped, 2 skipped (active), 1 skipped (could not check)");
+    expect(readFileSync(removed, "utf8")).toBe("idle\nother-user-idle\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a proctor that a test starts never sweeps this machine's containers", () => {
+  expect(configOf().PROCTOR_SWEEP).toBe(false);
 });

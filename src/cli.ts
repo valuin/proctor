@@ -1849,9 +1849,10 @@ async function sweepCmd(argv: string[]) {
   const flagMin = ageIdx >= 0 ? Number(argv[ageIdx + 1]) : Number.NaN;
   const res = sweepOrphanPostgres({ dryRun, maxAgeMin: Number.isFinite(flagMin) ? flagMin : configOf().PROCTOR_SWEEP_MAX_AGE_MIN });
   if (quietFlag) return;
-  console.log(`Scanned ${res.scanned} running containers: ${res.candidates.length} orphan test Postgres candidates, ${dryRun ? "0 reaped (dry-run)" : `${res.reaped.length} reaped`}, ${res.skippedActive.length} skipped (active).`);
+  console.log(`Scanned ${res.scanned} running containers: ${res.candidates.length} orphan test Postgres candidates, ${dryRun ? "0 reaped (dry-run)" : `${res.reaped.length} reaped`}, ${res.skippedActive.length} skipped (active), ${res.skippedUnknown.length} skipped (could not check).`);
   for (const c of res.candidates) {
-    const tag = dryRun ? "would-reap" : res.reaped.some((r) => r.id === c.id) ? "reaped" : "skipped";
+    const skipped = res.skippedActive.includes(c) || res.skippedUnknown.includes(c);
+    const tag = skipped ? "skipped" : dryRun ? "would-reap" : res.reaped.includes(c) ? "reaped" : "failed";
     console.log(`  - [${tag}] ${c.name} (${c.image}, created ${c.createdAt})`);
   }
   for (const e of res.errors) console.error(`  ! error removing ${e.name}: ${e.error}`);
