@@ -363,6 +363,19 @@ if (traceDir && worktreeEnv) {
   };
   Bun.spawn = untraced(origBunSpawn, "Bun.spawn") as typeof Bun.spawn;
   Bun.spawnSync = untraced(Bun.spawnSync, "Bun.spawnSync") as typeof Bun.spawnSync;
+  // `$.Shell` is read-only, so a stand-in that forwards to `$` replaces it. `$.cwd("x")` and the like return `this`, the stand-in.
+  const OrigShell = Bun.$.Shell;
+  const untracedShell = (shell: typeof Bun.$): typeof Bun.$ =>
+    new Proxy(Object.setPrototypeOf(() => {}, OrigShell.prototype) as typeof Bun.$, {
+      apply(_target, _self, args) {
+        markUntraceable("subprocess:Bun.$");
+        return Reflect.apply(shell as unknown as Function, undefined, args);
+      },
+      get: (_target, prop) => (prop === "Shell" ? UntracedShell : Reflect.get(shell, prop)),
+      set: (_target, prop, value) => Reflect.set(shell, prop, value),
+    });
+  const UntracedShell = new Proxy(OrigShell, { construct: (target, args) => untracedShell(Reflect.construct(target, args)) });
+  Bun.$ = untracedShell(Bun.$);
   const globPatterns = new WeakMap<object, string>();
   const OrigGlob = Bun.Glob;
   Bun.Glob = new Proxy(OrigGlob, {

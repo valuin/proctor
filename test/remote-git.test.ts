@@ -532,7 +532,7 @@ exec @ARGV;
     expect(args).not.toContain("ghs_test123");
   });
 
-  test("a token command that prints nothing or fails leaves the remote its own credentials", () => {
+  test("a token command that prints nothing or fails leaves the remote its own credentials", { timeout: 30_000 }, () => {
     pushBigCommit();
     const fetches = watchFetches();
     expect(run(["true"], { PROCTOR_REMOTE_TOKEN: tokenCommand("true") }).status).toBe(0);

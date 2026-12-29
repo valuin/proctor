@@ -1600,7 +1600,6 @@ async function runVitest(
       req: {
         mode: selection.mode === "related" ? "related" : expanded.positionals.length > 0 ? "files" : "full",
         changedFiles: selection.changedFiles?.map((rel) => path.join(worktree, rel)),
-        dirtyFiles: Object.keys(selection.snapshot.dirtyFiles).map((rel) => path.join(worktree, rel)),
         files: expanded.positionals.length > 0 ? expanded.positionals : undefined,
         passWithNoTests: expanded.passThroughFlags.includes("--passWithNoTests") || selection.mode === "related",
       },

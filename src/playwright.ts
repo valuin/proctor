@@ -19,7 +19,7 @@ import * as v from "valibot";
 
 import { forwardedAfter, globToRegExp, plain, readPackage, tokenizeSimpleCommand, toPosix, workspacePackages } from "./command.ts";
 import { configOf } from "./config.ts";
-import { LOCKFILES, porcelainEntries, SKIP_DIRS } from "./hash.ts";
+import { LOCKFILES, porcelainEntries } from "./hash.ts";
 import { spawnJob } from "./job.ts";
 import { type RemoteResult, NOT_STARTED, remoteArgvOf, runRemote } from "./remote.ts";
 import { type Invocation, invocationOf, toolName } from "./invocation.ts";
@@ -166,8 +166,7 @@ function parsePlaywrightArgs({ cwd, args }: { cwd: string; args: string[] }): Ex
 /** Discovers Playwright spec files under `dir` (looking in `e2e/`, `tests/`, or `playwright/`). */
 export function discoverPlaywrightSpecs(cwd: string): string[] {
   const found: string[] = [];
-  const walk = (dir: string, depth: number) => {
-    if (depth > 4) return;
+  const walk = (dir: string) => {
     let entries: import("node:fs").Dirent[];
     try {
       entries = readdirSync(dir, { withFileTypes: true });
@@ -176,7 +175,7 @@ export function discoverPlaywrightSpecs(cwd: string): string[] {
     }
     for (const entry of entries) {
       if (entry.isDirectory()) {
-        if (!SKIP_DIRS.has(entry.name)) walk(path.join(dir, entry.name), depth + 1);
+        if (entry.name !== "node_modules" && !entry.name.startsWith(".")) walk(path.join(dir, entry.name));
       } else if (entry.isFile()) {
         const rel = toPosix(path.relative(cwd, path.join(dir, entry.name)));
         if (SPEC_FILE_RE.test(rel)) found.push(rel);
@@ -185,7 +184,7 @@ export function discoverPlaywrightSpecs(cwd: string): string[] {
   };
   for (const candidate of ["e2e", "tests", "playwright"]) {
     const sub = path.join(cwd, candidate);
-    if (existsSync(sub)) walk(sub, 0);
+    if (existsSync(sub)) walk(sub);
   }
   return found.sort();
 }

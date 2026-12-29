@@ -96,8 +96,11 @@ const Env = v.object({
   PROCTOR_FAIL_FAST: v.optional(Switch, "on"),
   /** Hash purely-imported TS modules by transpiled JS so type/comment/format edits hit early cutoff. */
   PROCTOR_SEMANTIC_RTS: v.optional(Switch, "on"),
-  /** Auto-shard a single slow bun test file (>= ms) across parallel workers on inner-loop runs; 0/off disables. */
-  PROCTOR_SHARD_MIN_MS: v.optional(Limit, "10000"),
+  /**
+   * Split one slow bun test file (>= ms) across parallel workers on inner-loop runs. Off by default: each worker
+   * skips the other tests, so a test that relies on an earlier one in its file can fail or pass wrongly.
+   */
+  PROCTOR_SHARD_MIN_MS: v.optional(Limit, "0"),
   /** Keep a warm persistent `createVitest` daemon per worktree/package for inner-loop Vitest runs. */
   PROCTOR_VITEST_DAEMON: v.optional(Switch, "on"),
   /** Decompose pure read-only `&&` check scripts to run independent steps in parallel with per-step CAS. */

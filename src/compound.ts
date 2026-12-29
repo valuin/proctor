@@ -5,7 +5,7 @@ import { availableParallelism } from "node:os";
 import path from "node:path";
 
 import { casKeyFromSnapshot, MAX_VERDICT_STREAM_BYTES, readVerdict, type VerdictKey, type WorktreeSnap, writeVerdict } from "./cas.ts";
-import { readPackage, tokenizeSimpleCommand, splitEnvWords } from "./command.ts";
+import { hasHooks, readPackage, tokenizeSimpleCommand, splitEnvWords } from "./command.ts";
 import type { CasMode, GateTier } from "./config.ts";
 import { runtimeVersionOf, worktreeSnapshot } from "./hash.ts";
 import { inFamily, type Invocation, invocationOf, isLauncher, isPackageManager, plainScript } from "./invocation.ts";
@@ -69,11 +69,19 @@ export function isPureReadOnlyCheck({ argv, launches }: Invocation): boolean {
   return (bin === "ast-grep" || bin === "sg") && args[0] === "scan";
 }
 
+/** Words the shell acts on itself. As a program of its own, `cd` would change nothing and `export` wouldn't start. */
+const SHELL_WORDS = new Set([
+  "cd", "pushd", "popd", "export", "unset", "source", ".", "eval", "exec", "set", "shopt", "exit", "return", "trap", "umask", "ulimit",
+  "alias", "unalias", "read", "command", "builtin", "local", "declare", "typeset", "readonly", "wait", "shift", ":", "!", "{", "[[",
+  "if", "for", "while", "until", "case", "function",
+]);
+
+/** One step's words, or undefined when only a shell can run it. */
 function parseStepTokens(raw: string): { env: Record<string, string>; argv: string[] } | undefined {
   const tokens = tokenizeSimpleCommand(raw);
   if (!tokens?.length) return undefined;
   const { env, argv } = splitEnvWords(tokens);
-  return argv.length > 0 ? { env, argv } : undefined;
+  return argv[0] !== undefined && !SHELL_WORDS.has(argv[0]) ? { env, argv } : undefined;
 }
 
 /** Expands a `bun run <check|lint|typecheck|format>` `&&` chain into parallel pure stages and sequential barriers. */
@@ -85,7 +93,7 @@ export function expandCompoundCheck({ inv, cwd }: { inv: Invocation; cwd: string
   if (!pkg?.scripts || typeof pkg.scripts[scriptName] !== "string" || !splitAndChain(pkg.scripts[scriptName])) return undefined;
 
   const flatten = (name: string, inheritedEnv: Record<string, string>, seen: Set<string>): CompoundStep[] | undefined => {
-    if (seen.size > 4 || pkg.scripts?.[`pre${name}`] !== undefined || pkg.scripts?.[`post${name}`] !== undefined) return undefined;
+    if (seen.size > 4 || hasHooks(pkg, name)) return undefined;
     const body = pkg.scripts?.[name];
     if (typeof body !== "string") return undefined;
     const segments = splitAndChain(body);

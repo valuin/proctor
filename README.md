@@ -236,6 +236,8 @@ jq -c --arg id 'RUN_ID' 'select(.runId == $id) |
 #### Per-file test cache
 
 - Plain `bun test` and `bun run test*` scripts that call `bun test` directly cache each test file's pass against the files it read.
+- A saved pass also depends on `package.json`, `bunfig.toml`, `tsconfig.json` and every `.env*` file, both at the root and in the folder the tests run from, and on files named by `--env-file` or `--tsconfig-override`. A test that runs another program (`Bun.spawn`, `Bun.$`, `child_process`) is keyed on the whole tree.
+- By default the tests in one file run together, in order. If no test relies on an earlier one in its file, set `PROCTOR_SHARD_MIN_MS=10000` to split a file that takes 10 s or more across free cores.
 - If a repo's test script wraps `bun test` (to start a test database, say), declare the wrapper in `package.json`:
 
   ```json
