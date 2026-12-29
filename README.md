@@ -214,7 +214,7 @@ jq -c --arg id 'RUN_ID' 'select(.runId == $id) |
 
 #### Test Postgres sweeper
 
-- `proctor sweep [--dry-run] [--max-age <minutes>]` removes idle `postgres:*` containers whose names match test, review, PR, `t3-*-db-*`, `bench-*`, `proctor-*` or `ephemeral-*` patterns (`_` works like `-` after those three), that are older than 120 min by default, and that have 0 active queries in `pg_stat_activity`.
+- `proctor sweep [--dry-run] [--max-age <minutes>]` removes idle `postgres:*` containers whose names match test, review, PR, `t3-*-db-*`, `bench-*`, `proctor-*` or `ephemeral-*` patterns (`_` works like `-` after those three), that are older than 120 min by default, and that have no client connected. A container it can't ask is left alone.
 - It skips app databases, shared or PgRoll daemons, and containers labeled `proctor.keep=true`.
 - It also runs in the background at most once every 30 min during heavy runs. Turn that off with `PROCTOR_SWEEP=off`.
 

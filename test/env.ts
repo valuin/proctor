@@ -4,4 +4,6 @@ const KEEP = new Set(["PROCTOR_HOME", "PROCTOR_TRACE_DIR", "PROCTOR_WORKTREE", "
 for (const name of Object.keys(process.env)) {
   if (name.startsWith("PROCTOR_") && !KEEP.has(name)) delete process.env[name];
 }
+// A test that starts proctor must not sweep this machine's real containers.
+process.env.PROCTOR_SWEEP = "off";
 export {};
