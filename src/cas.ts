@@ -131,7 +131,7 @@ export function casKeyFromSnapshot({
   const worktree = realpathSync(place.worktree);
   const relCwd = path.relative(worktree, realpathSync(cwd)).split(path.sep).join("/") || ".";
   const h = createHash("sha256");
-  h.update(`proctor-cas:v4\nrepo:${place.repo}\ncwd:${relCwd}\ntier:${tier}\nruntime:${runtime}\n`);
+  h.update(`proctor-cas:v5\nrepo:${place.repo}\ncwd:${relCwd}\ntier:${tier}\nruntime:${runtime}\n`);
   h.update(`cmd:${JSON.stringify(normalizeCommandForKey(inv))}\ntree:${snapshot.treeHash}\nhead:${snapshot.head}\nignored:${snapshot.ignoredHash}\n`);
   h.update(`env:${createHash("sha256").update(envForKey(env)).digest("hex")}\n`);
   if (isDiffScoped(inv)) h.update(`against:${comparedCommits(inv, worktree)}\n`);

@@ -16,11 +16,6 @@ const execFileAsync = promisify(execFile);
 export const LOCKFILES = ["bun.lock", "bun.lockb", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"] as const;
 const IGNORED_NOISE = /(^|\/)(\.DS_Store|\.eslintcache|[^/]*\.tsbuildinfo|[^/]*\.log|[^/]*\.sw[po])$/;
 const CACHE_DIRS = new Set(["coverage", "_", "tmp", "playwright-report", "test-results"]);
-export const SKIP_DIRS = new Set([
-  ".git", "node_modules", "dist", "build", "coverage", "out", ".output", ".next",
-  ".nuxt", ".svelte-kit", ".turbo", ".cache", ".tanstack", ".vite", ".afk", ".vercel",
-  "test-results", "playwright-report",
-]);
 
 export async function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv, input?: string): Promise<string> {
   const run = execFileAsync("git", args, { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 10_000, ...(env && { env }) });

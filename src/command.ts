@@ -57,6 +57,9 @@ export type PackageJson = v.InferOutput<typeof PackageJson>;
 /** The `package.json` in `dir`, or undefined when it is missing or not a package file. */
 export const readPackage = (dir: string): PackageJson | undefined => readJson(path.join(dir, "package.json"), PackageJson);
 
+/** Whether the package manager runs a `pre<name>` or `post<name>` script around `name`. */
+export const hasHooks = (pkg: PackageJson, name: string) => pkg.scripts?.[`pre${name}`] !== undefined || pkg.scripts?.[`post${name}`] !== undefined;
+
 const isTestScript = (name: string) => inFamily(name, "test");
 
 /** The arguments given after a script name, with one leading `--` dropped. */
@@ -110,13 +113,16 @@ export function splitEnvWords(tokens: string[]): { env: Record<string, string>; 
   return { env, argv: tokens.slice(idx) };
 }
 
-/** A test script of the package in `dir`: its leading `NAME=value` words and the command after them. */
+/**
+ * A test script of the package in `dir`: its leading `NAME=value` words and the command after them.
+ * Undefined when it has a pre or post hook, which only the package manager runs.
+ */
 export function testScriptOf(dir: string, name: string): { pkg: PackageJson; env: Record<string, string>; inv: Invocation } | undefined {
   if (!isTestScript(name)) return undefined;
   const pkg = readPackage(dir);
   const script = pkg?.scripts?.[name];
   const tokens = typeof script === "string" ? tokenizeSimpleCommand(script) : undefined;
-  if (!pkg || !tokens) return undefined;
+  if (!pkg || !tokens || hasHooks(pkg, name)) return undefined;
   const { env, argv } = splitEnvWords(tokens);
   return { pkg, env, inv: invocationOf(argv) };
 }

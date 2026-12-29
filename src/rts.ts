@@ -8,8 +8,8 @@ import * as v from "valibot";
 import type { TestRunner } from "./bun-test.ts";
 import { computeCasKey, envForKey, VerdictKey, verdictKeyOf } from "./cas.ts";
 import type { GateTier } from "./config.ts";
-import { collectStaticNamedExports, decomposeExportHashes } from "./export-hash.ts";
-import { isTsModule, LOCKFILES, runtimeVersionOf, StatCache } from "./hash.ts";
+import { collectStaticNamedExports, decomposeExportHashes, isExternalImport } from "./export-hash.ts";
+import { isTsModule, LOCKFILES, runtimeVersionOf, sha256File, StatCache } from "./hash.ts";
 import type { Invocation } from "./invocation.ts";
 import type { GitPlace } from "./runs.ts";
 import { readJson, updateJson, writeAtomic } from "./store.ts";
@@ -54,6 +54,7 @@ export class FileHasher {
   fileMtimes = new Map<string, number | null>();
   dirHashes = new Map<string, string | null>();
   private textCache = new Map<string, string | undefined>();
+  private externalCache = new Map<string, boolean>();
   private exportMapCache = new Map<string, Map<string, string> | null>();
   private statCache: StatCache;
 
@@ -72,6 +73,13 @@ export class FileHasher {
     }
     this.textCache.set(rel, txt);
     return txt;
+  }
+
+  isExternal(importerDir: string, spec: string): boolean {
+    const key = `${importerDir}\0${spec}`;
+    let external = this.externalCache.get(key);
+    if (external === undefined) this.externalCache.set(key, (external = isExternalImport(this.worktree, importerDir, spec)));
+    return external;
   }
 
   hashExportSubset(rel: string, usedExports: string[]): string | null {
@@ -152,16 +160,24 @@ const statStamp = (full: string): string => {
   try { const st = statSync(full); return `${st.size}:${st.mtimeMs}`; } catch { return "-"; }
 };
 
-function configAndDepsFingerprint(worktree: string, hasher: FileHasher): string {
+/** The `.env` files in a folder. Bun reads them itself, so no trace names them, and which ones depends on NODE_ENV. */
+function envFilesIn(dir: string): string[] {
+  try { return readdirSync(dir).filter((name) => /^\.env(?:\.|$)/.test(name)); } catch { return []; }
+}
+
+function configAndDepsFingerprint(worktree: string, relCwd: string, hasher: FileHasher): string {
   const parts: string[] = [];
   let hasLockfile = false;
   for (const rel of LOCKFILES) {
     const h = hasher.hashFile(rel);
     if (h) { parts.push(`lock:${rel}:${h}`); hasLockfile = true; }
   }
-  for (const rel of ["package.json", "bunfig.toml", "tsconfig.json", ".env", ".env.test", ".env.local"]) {
-    const h = hasher.hashFile(rel);
-    if (h) parts.push(`cfg:${rel}:${h}`);
+  for (const dir of new Set([".", relCwd])) {
+    for (const name of ["package.json", "bunfig.toml", "tsconfig.json", ...envFilesIn(path.join(worktree, dir))]) {
+      const rel = path.posix.join(dir, name);
+      const h = hasher.hashFile(rel);
+      if (h) parts.push(`cfg:${rel}:${h}`);
+    }
   }
   const nmMarkers = [".bun", ".modules.yaml", ".package-lock.json"];
   parts.push(
@@ -214,10 +230,15 @@ export async function computeBaseContextHash({
   const realCwd = realpathSync(cwd);
   const relCwd = path.relative(realWorktree, realCwd).split(path.sep).join("/") || ".";
   const runtime = await runtimeVersionOf(bunBin, { env });
-  const cfgHash = configAndDepsFingerprint(realWorktree, hasher);
+  const cfgHash = configAndDepsFingerprint(realWorktree, relCwd, hasher);
   const h = createHash("sha256");
-  h.update(`proctor-rts-ctx:v1\nruntime:${runtime}\ncwd:${relCwd}\nflags:${JSON.stringify(keyFlags)}\ncfg:${cfgHash}\n`);
+  h.update(`proctor-rts-ctx:v2\nruntime:${runtime}\ncwd:${relCwd}\nflags:${JSON.stringify(keyFlags)}\ncfg:${cfgHash}\n`);
   h.update(`env:${createHash("sha256").update(envForKey(env)).digest("hex")}\n`);
+  // Bun reads the files these flags name itself, so no trace has them.
+  for (const flag of keyFlags) {
+    const named = flag.match(/^--(?:env-file|tsconfig-override)=(.+)$/)?.[1];
+    for (const file of named?.split(",") ?? []) h.update(`flagfile:${file}:${sha256File(path.resolve(realCwd, file)) ?? "-"}\n`);
+  }
   if (runner) h.update(`runner:${runnerFingerprint(runner, realWorktree, realCwd, hasher)}\n`);
   return h.digest("hex");
 }
@@ -230,7 +251,7 @@ export function computeTraceVerdictKey({ baseContextHash, trace, hasher, semanti
   h.update(`proctor-rts-verdict:v1\nctx:${baseContextHash}\nfile:${trace.file}\n`);
   const fsSet = semantic && trace.fsFiles ? new Set(trace.fsFiles) : undefined;
   const usedExports = fsSet
-    ? collectStaticNamedExports(trace.file, trace.files, fsSet, (r) => hasher.readText(r))
+    ? collectStaticNamedExports(trace.file, trace.files, fsSet, (r) => hasher.readText(r), (dir, spec) => hasher.isExternal(dir, spec))
     : undefined;
   for (const rel of trace.files) {
     const syms = usedExports?.get(rel);

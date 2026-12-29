@@ -5,7 +5,6 @@ import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 
 import { forwardedAfter, globToRegExp, type PackageJson, testScriptOf, tokenizeSimpleCommand, toPosix, workspaceScriptOf } from "./command.ts";
-import { SKIP_DIRS } from "./hash.ts";
 import { type Invocation, invocationOf, plainScript } from "./invocation.ts";
 
 /** A repo script that wraps `bun test`, declared in package.json `proctor.testRunner`. */
@@ -59,7 +58,6 @@ export function bunTestOfScript(inv: Invocation, cwd: string): Invocation {
   const name = inv.exe === "bun" ? plainScript(inv) : undefined;
   const script = name === undefined ? undefined : testScriptOf(cwd, name);
   if (!script || Object.keys(script.env).length > 0 || testRunnerOf(script.pkg, script.inv.argv)) return inv;
-  if (script.pkg.scripts?.[`pre${name}`] !== undefined || script.pkg.scripts?.[`post${name}`] !== undefined) return inv;
   if (script.inv.exe !== "bun" || script.inv.sub !== "test") return inv;
   return invocationOf([inv.argv[0] ?? "bun", "test", ...script.inv.argv.slice(2), ...forwardedAfter(inv.argv, 3)]);
 }
@@ -236,7 +234,8 @@ function walkTests(dir: string, root: string, ignoreRes: RegExp[], out: string[]
   for (const entry of entries) {
     const name = entry.name;
     if (entry.isDirectory()) {
-      if (SKIP_DIRS.has(name) || name.startsWith(".")) continue;
+      // Only what bun test itself skips: `src/build` or `out` can hold tests.
+      if (name === "node_modules" || name.startsWith(".")) continue;
       const full = path.join(dir, name);
       const rel = toPosix(path.relative(root, full));
       if (ignoreRes.some((re) => re.test(rel) || re.test(`${rel}/`))) continue;

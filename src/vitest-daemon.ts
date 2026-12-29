@@ -3,7 +3,7 @@
 // inner-loop `vitest run` / `vitest related` calls, auto-exiting on idle or config change.
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -27,7 +27,6 @@ type VitestDaemonRequest = {
   configHash: string;
   mode: "full" | "related" | "files";
   changedFiles?: string[];
-  dirtyFiles?: string[];
   files?: string[];
   passWithNoTests?: boolean;
 };
@@ -42,6 +41,7 @@ type VitestInstance = {
   watcher?: { unregisterWatcher?: () => void };
   standalone?: () => Promise<void>;
   init?: () => Promise<void>;
+  projects: Array<{ vite: { environments: Record<string, { moduleGraph: { fileToModulesMap: Map<string, unknown> } }> } }>;
   invalidateFile: (filepath: string) => void;
   clearSpecificationsCache?: () => void;
   globTestSpecifications: (filters?: string[]) => Promise<unknown[]>;
@@ -308,6 +308,24 @@ export async function runVitestDaemonServer(argv: string[]): Promise<void> {
   process.on("SIGTERM", () => { void cleanupAndExit(); });
   process.on("SIGINT", () => { void cleanupAndExit(); });
 
+  // Vitest keeps each file as it was when a run loaded it, and nothing watches the disk. Git can't say which of
+  // those files are out of date: a branch switch changes them and leaves the tree clean. So compare the files.
+  const loaded = new Map<string, string>();
+  const cachedFiles = () => new Set(vitest.projects.flatMap((p) => Object.values(p.vite.environments).flatMap((e) => [...e.moduleGraph.fileToModulesMap.keys()])));
+  const statOf = (file: string) => statSync(file, { throwIfNoEntry: false });
+  const stampOf = (st: ReturnType<typeof statOf>) => (st ? `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}` : "absent");
+  const dropChanged = () => {
+    for (const file of cachedFiles()) if (loaded.get(file) !== stampOf(statOf(file))) vitest.invalidateFile(file);
+  };
+  const noteLoaded = (startedMs: number) => {
+    loaded.clear();
+    for (const file of cachedFiles()) {
+      const st = statOf(file);
+      // One written during the run may have been loaded before the write, so the next run loads it again.
+      if (!st || st.ctimeMs < startedMs - 20) loaded.set(file, stampOf(st));
+    }
+  };
+
   let queue: Promise<void> = Promise.resolve();
   const origOutWrite = process.stdout.write.bind(process.stdout);
   const origErrWrite = process.stderr.write.bind(process.stderr);
@@ -329,9 +347,11 @@ export async function runVitestDaemonServer(argv: string[]): Promise<void> {
       return true;
     };
 
-    const toInvalidate = new Set<string>([...(req.dirtyFiles ?? []), ...(req.changedFiles ?? [])]);
-    for (const f of toInvalidate) {
-      try { vitest.invalidateFile(f); } catch { /* ignore */ }
+    const startedMs = Date.now();
+    try {
+      dropChanged();
+    } catch {
+      return { type: "fallback" };
     }
 
     process.stdout.write = captureOut as typeof process.stdout.write;
@@ -357,6 +377,7 @@ export async function runVitestDaemonServer(argv: string[]): Promise<void> {
       }
 
       const res = await vitest.runTestSpecifications(specs, true);
+      noteLoaded(startedMs);
       const passed = res.testModules.every((m) => m.ok()) && !(res.unhandledErrors && res.unhandledErrors.length > 0);
       return {
         type: "done",

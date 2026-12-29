@@ -5,12 +5,14 @@
 // hash only the module's import header plus the transitive internal dependency closure of the
 // referenced exports. Any non-pure statement or dynamic import falls back to whole-file hashing.
 import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { builtinModules } from "node:module";
 import path from "node:path";
 
 import { isTsModule, stripComments, stripToCanonicalJs } from "./hash.ts";
 
 const CODE_FILE_RE = /\.(?:[cm]?[jt]sx?)$/i;
-const RESOLVE_EXTS = ["", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", "/index.ts", "/index.tsx", "/index.js"];
+const RESOLVE_EXTS = ["", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", "/index.ts", "/index.tsx", "/index.mts", "/index.cts", "/index.js", "/index.jsx", "/index.mjs", "/index.cjs"];
 
 function resolveRelativeTarget(importerRel: string, spec: string, traceSet: Set<string>): string | undefined {
   if (!spec.startsWith(".")) return undefined;
@@ -30,16 +32,37 @@ function resolveRelativeTarget(importerRel: string, spec: string, traceSet: Set<
   return undefined;
 }
 
+const BUILTINS = new Set(["bun", ...builtinModules]);
+
+/**
+ * Whether `spec`, imported by a file in `importerDir`, is a built-in or an installed package from outside the
+ * worktree's own source. A path alias, `#import` or workspace package is not: it can name any file in the trace.
+ */
+export function isExternalImport(worktree: string, importerDir: string, spec: string): boolean {
+  if (/^(?:node|bun):/.test(spec) || BUILTINS.has(spec)) return true;
+  const name = spec.match(/^(?:@[^/]+\/)?[^/@#~][^/]*/)?.[0];
+  if (!name) return false;
+  for (let dir = path.join(worktree, importerDir); ; dir = path.dirname(dir)) {
+    try {
+      // A workspace package is a link from node_modules to its source folder.
+      return realpathSync(path.join(dir, "node_modules", name)).split(path.sep).includes("node_modules");
+    } catch { /* not installed here; look further up */ }
+    if (dir === worktree || dir === path.dirname(dir)) return false;
+  }
+}
+
 /**
  * Scans all files in `traceFiles` to find which targets are imported strictly via static named
  * imports. Returns a map `targetRel -> sorted usedExportNames[]` ONLY for targets where every
  * importer uses static named imports and no dynamic `import()` / `require()` exists in the trace.
+ * The map is empty when any import can't be tied to a file, since that importer may use any export of any target.
  */
 export function collectStaticNamedExports(
   traceFile: string,
   traceFiles: string[],
   fsSet: Set<string>,
   readSource: (rel: string) => string | undefined,
+  isExternal: (importerDir: string, spec: string) => boolean,
 ): Map<string, string[]> {
   const traceSet = new Set(traceFiles);
   const used = new Map<string, Set<string>>();
@@ -51,6 +74,8 @@ export function collectStaticNamedExports(
     if (!s) { s = new Set(); used.set(target, s); }
     for (const n of names) s.add(n);
   };
+
+  const isAlias = (rel: string, spec: string) => !spec.startsWith(".") && !isExternal(path.posix.dirname(rel), spec);
 
   for (const rel of traceFiles) {
     if (!CODE_FILE_RE.test(rel)) continue;
@@ -67,9 +92,13 @@ export function collectStaticNamedExports(
       const kind = m[1]!;
       const clause = m[2]!.trim();
       const spec = m[3]!;
-      const target = resolveRelativeTarget(rel, spec, traceSet);
-      if (!target) continue;
       if (clause.startsWith("type ")) continue; // Type-only import/export has no runtime dependency.
+      const target = resolveRelativeTarget(rel, spec, traceSet);
+      if (!target) {
+        // A relative import outside the trace was never loaded: Bun drops an import used only as a type.
+        if (isAlias(rel, spec)) return new Map();
+        continue;
+      }
       // Only pure `{ a, b as c }` named clause is narrowable; default, `* as`, or mixed clauses taint.
       if (/^\{[\s\S]*\}$/.test(clause)) {
         const inner = clause.slice(1, -1);
@@ -97,6 +126,7 @@ export function collectStaticNamedExports(
     while ((m = sideRe.exec(cleaned)) !== null) {
       const target = resolveRelativeTarget(rel, m[1]!, traceSet);
       if (target) tainted.add(target);
+      else if (isAlias(rel, m[1]!)) return new Map();
     }
   }
 

@@ -143,6 +143,7 @@ export async function createVitest(_mode, opts) {
   const root = opts.root;
   return {
     config: {},
+    projects: [],
     watcher: { unregisterWatcher() {} },
     async standalone() {},
     invalidateFile() {},

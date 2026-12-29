@@ -5,7 +5,7 @@
 //
 // Node + Bun compatible; Node runs this file through type stripping.
 import { createHash } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 
 import * as v from "valibot";
@@ -357,7 +357,7 @@ async function computeConfigHash({
   workspaceCtx?: VitestWorkspaceContext;
 }): Promise<string> {
   const h = createHash("sha256");
-  h.update("proctor-vitest-cfg:v1\n");
+  h.update("proctor-vitest-cfg:v2\n");
   h.update(`ver:${vitestVersion}\n`);
   h.update(`runtime:${runtime}\n`);
   h.update(`env:${createHash("sha256").update(envForKey(env)).digest("hex")}\n`);
@@ -378,40 +378,88 @@ async function computeConfigHash({
   return h.digest("hex");
 }
 
+const ROOT_TSCONFIG_RE = /^tsconfig[^/]*\.json$/;
+
 /**
- * Returns the POSIX relative directories (from `worktree`) of all transitive
- * `workspace:*` dependencies declared by the package at `cwd`.
+ * The folders and single files (POSIX, from `worktree`) that tests in the package at `cwd` can load, `cwd` first:
+ * the workspace packages it depends on and what its files name by path (`import "../../lib/index"`), directly or not.
+ * Undefined when they can't be told from the rest of the worktree.
  */
-function resolveWorkspaceDepDirs(worktree: string, cwd: string, workspaceCtx?: VitestWorkspaceContext): string[] {
-  const allPkgs = workspaceCtx ? workspaceCtx.getAllPackages() : workspacePackages(worktree);
-  if (allPkgs.length === 0) return [];
-  const byName = new Map(allPkgs.map((p) => [p.name, p]));
-  const realCwd = realpathSync(cwd);
-  const startPkg = allPkgs.find((p) => p.absDir === realCwd);
-  if (!startPkg) return [];
+async function vitestScopeDirs(worktree: string, cwd: string, workspaceCtx?: VitestWorkspaceContext): Promise<string[] | undefined> {
+  if (cwd === worktree) return ["."];
+  if (!readPackage(cwd)) return undefined;
+  const packages = workspaceCtx?.getAllPackages() ?? workspacePackages(worktree);
+  const byName = new Map(packages.map((p) => [p.name, p.absDir]));
+  // What an import really reaches: npm, pnpm and Bun all link a workspace package into node_modules.
+  const installedAt = (from: string, name: string): string | undefined => {
+    for (let dir = from; ; dir = path.dirname(dir)) {
+      const link = path.join(dir, "node_modules", name);
+      if (existsSync(link)) return realpathSync(link);
+      if (dir === worktree) return undefined;
+    }
+  };
+  const within = (dir: string, target: string) => target === dir || target.startsWith(`${dir}${path.sep}`);
 
-  const visited: Set<string> = new Set([startPkg.name]);
-  const queue: string[] = [startPkg.absDir];
-  const depDirs: string[] = [];
-
-  while (queue.length > 0) {
-    const dir = queue.shift();
-    if (!dir) break;
-    const pkg = readPackage(dir);
-    if (!pkg) continue;
-    const deps = { ...pkg.dependencies, ...pkg.devDependencies, ...pkg.peerDependencies, ...pkg.optionalDependencies };
-    for (const [depName, spec] of Object.entries(deps)) {
-      if (typeof spec !== "string" || !spec.startsWith("workspace:")) continue;
-      if (visited.has(depName)) continue;
-      visited.add(depName);
-      const target = byName.get(depName);
-      if (target) {
-        depDirs.push(target.relDir);
-        queue.push(target.absDir);
+  const scope: string[] = [];
+  let added = [cwd];
+  while (added.length) {
+    scope.push(...added);
+    const reached: string[] = [];
+    for (const dir of added) {
+      const pkg = existsSync(path.join(dir, "package.json")) ? readPackage(dir) : undefined;
+      const deps = { ...pkg?.dependencies, ...pkg?.devDependencies, ...pkg?.peerDependencies, ...pkg?.optionalDependencies };
+      for (const [name, spec] of Object.entries(deps)) {
+        const target = installedAt(dir, name) ?? byName.get(name);
+        if (target) reached.push(target);
+        else if (typeof spec === "string" && /^(?:workspace|file|link|portal):/.test(spec)) return undefined;
       }
     }
+    const named = await outsidePathsIn(worktree, added.map((dir) => toPosix(path.relative(worktree, dir))));
+    if (!named) return undefined;
+    for (const target of named) reached.push(packages.find((p) => within(p.absDir, target))?.absDir ?? target);
+
+    added = [];
+    for (const target of reached) {
+      if (!within(worktree, target) || target.split(path.sep).includes("node_modules")) continue;
+      if ([...scope, ...added].some((dir) => within(dir, target))) continue;
+      if (within(target, cwd)) return undefined; // A folder that holds this package holds its siblings too.
+      added.push(target);
+    }
   }
-  return depDirs;
+  return scope.map((dir) => toPosix(path.relative(worktree, dir)));
+}
+
+/**
+ * The folders and files that `../` paths quoted in the files of `dirs` lead to, less the root configs every key hashes.
+ * Undefined when git can't tell.
+ */
+async function outsidePathsIn(worktree: string, dirs: string[]): Promise<Set<string> | undefined> {
+  let out: string;
+  try {
+    out = await git(worktree, ["grep", "--untracked", "-IozE", "[\"'`](\\.\\./)+[^\"'`[:space:]]*[\"'`]", "--", ...dirs]);
+  } catch (error) {
+    // git grep exits with 1 when nothing matches.
+    return (error as { code?: unknown }).code === 1 ? new Set() : undefined;
+  }
+  const found = new Set<string>();
+  const seen = new Set<string>();
+  for (const [, file = "", quoted = ""] of out.matchAll(/([^\0\n]+)\0([^\0\n]+)/g)) {
+    // What comes before a glob, a template value or a query (`icon.svg?raw`).
+    const named = quoted.slice(1, -1);
+    const fixed = /^[^*?{[$]*/.exec(named)![0];
+    const rel = path.posix.join(path.posix.dirname(file), fixed === named || named[fixed.length] === "?" ? fixed : fixed.slice(0, fixed.lastIndexOf("/") + 1));
+    if (seen.has(rel)) continue;
+    seen.add(rel);
+    if (ROOT_TSCONFIG_RE.test(rel) || ROOT_TSCONFIG_RE.test(`${rel}.json`) || VITEST_CONFIG_FILES.some((name) => name === rel || name.replace(/\.[cm]?[jt]s$/, "") === rel)) continue;
+    const target = path.join(worktree, rel);
+    const st = existsSync(target) ? statSync(target) : undefined;
+    const parent = path.dirname(target);
+    // Code can load its neighbours, so its folder counts; other files count alone.
+    if (st && (st.isDirectory() || !CODE_EXT_RE.test(target))) found.add(target.replace(/\/$/, ""));
+    // An import may leave the extension out. A path that leads nowhere can't be read.
+    else if (st || (existsSync(parent) && statSync(parent).isDirectory() && readdirSync(parent).some((name) => name.startsWith(`${path.basename(target)}.`)))) found.add(parent);
+  }
+  return found;
 }
 
 export async function computeVitestPackageKey({
@@ -441,8 +489,10 @@ export async function computeVitestPackageKey({
   const gitState = workspaceCtx ? await workspaceCtx.getGitState() : await snapshotGitState(realWorktree);
   if (!gitState) return undefined;
 
-  const depDirs = resolveWorkspaceDepDirs(realWorktree, realCwd, workspaceCtx);
-  const scopeDirs = [relCwd, ...depDirs].sort();
+  // The narrow key is only right when it covers everything the package can import.
+  const scopeDirs = (await vitestScopeDirs(realWorktree, realCwd, workspaceCtx))?.sort();
+  if (!scopeDirs) return undefined;
+  const inScope = (rel: string) => scopeDirs.some((d) => rel === d || rel.startsWith(`${d}/`));
 
   let stageOut;
   try {
@@ -452,7 +502,7 @@ export async function computeVitestPackageKey({
   }
 
   const h = createHash("sha256");
-  h.update("proctor-vitest-pkg:v1\n");
+  h.update("proctor-vitest-pkg:v2\n");
   h.update(`repo:${repo ?? ""}\n`);
   h.update(`cwd:${relCwd}\n`);
   h.update(`ver:${vitestVersion}\n`);
@@ -462,7 +512,8 @@ export async function computeVitestPackageKey({
   h.update(`env:${createHash("sha256").update(envForKey(env)).digest("hex")}\n`);
 
   // Root config & lockfiles affect every workspace package.
-  for (const name of [...VITEST_CONFIG_FILES, ".env", ".env.test"]) {
+  const rootTsconfigs = readdirSync(realWorktree).filter((name) => ROOT_TSCONFIG_RE.test(name) && name !== "tsconfig.json").sort();
+  for (const name of [...VITEST_CONFIG_FILES, ...rootTsconfigs, ".env", ".env.test"]) {
     const hash = sha256File(path.join(realWorktree, name));
     if (hash) h.update(`root:${name}:${hash}\n`);
   }
@@ -471,7 +522,6 @@ export async function computeVitestPackageKey({
   h.update(`stage:${createHash("sha256").update(stageOut).digest("hex")}\n`);
 
   // Dirty / untracked / deleted overrides inside scopeDirs.
-  const inScope = (rel: string) => scopeDirs.some((d) => rel === d || rel.startsWith(`${d}/`));
   const scopedDirty = Object.keys(gitState.dirtyFiles).filter(inScope).sort();
   for (const rel of scopedDirty) {
     h.update(`dirty:${rel}:${gitState.dirtyFiles[rel]}\n`);
@@ -592,7 +642,8 @@ export async function computeVitestSelection({
     const before = prev.dirtyFiles[rel];
     const after = snapshot.dirtyFiles[rel];
     if (before === after) continue;
-    if (after === "DELETED") {
+    // A file git never tracked leaves no entry when it goes, so look on disk too.
+    if (after === "DELETED" || (after === undefined && !existsSync(path.join(realWorktree, rel)))) {
       return { mode: "full", reason: "file-deleted", statePath, snapshot };
     }
     changed.add(rel);
@@ -603,7 +654,8 @@ export async function computeVitestSelection({
   }
 
   const pkgPrefix = relCwd === "." ? "" : `${relCwd}/`;
-  const workspaceDepDirs = resolveWorkspaceDepDirs(realWorktree, realCwd, workspaceCtx);
+  const workspaceDepDirs = (await vitestScopeDirs(realWorktree, realCwd, workspaceCtx))?.slice(1);
+  if (!workspaceDepDirs) return { mode: "full", reason: "workspace-deps-unknown", statePath, headStatePath, snapshot };
 
   for (const rel of changed) {
     if (CONFIG_FILE_RE.test(rel)) {
