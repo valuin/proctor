@@ -219,3 +219,26 @@ test("the shim routes exactly what the rule table says, for every tool and scrip
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("a job gets the .env files Bun picks for it, not the ones proctor's own start would load", () => {
+  writeFileSync(path.join(project, ".env.local"), "DB=dev\nONLY_LOCAL=1\n");
+  writeFileSync(path.join(project, ".env.development"), "ONLY_DEV=1\n");
+  writeFileSync(path.join(project, ".env.test"), "DB=test\n");
+  const preloads = path.join(home, "preloads");
+  writeFileSync(path.join(project, "bunfig.toml"), 'preload = ["./preload.ts"]\n');
+  writeFileSync(path.join(project, "preload.ts"), `require("node:fs").appendFileSync(${JSON.stringify(preloads)}, "x");\n`);
+  writeFileSync(
+    path.join(project, "env.test.ts"),
+    'import { test } from "bun:test";\ntest("env", () => console.log("seen", process.env.DB, process.env.ONLY_LOCAL, process.env.ONLY_DEV));\n',
+  );
+  // Bun picks its .env files by NODE_ENV, which `bun test` set for this process.
+  const { NODE_ENV: _, ...env } = process.env;
+  const result = spawnSync(path.join(shims, "bun"), ["test"], {
+    cwd: project,
+    encoding: "utf8",
+    env: { ...env, PROCTOR_JOB: "", PROCTOR_SWEEP: "off", PROCTOR_HOME: home, PATH: `${shims}:${process.env.PATH}` },
+  });
+  expect(result.stdout).toContain("seen test undefined undefined");
+  expect(existsSync(preloads)).toBe(false);
+  expect(logged()).toHaveLength(1);
+});
