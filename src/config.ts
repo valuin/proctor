@@ -127,6 +127,8 @@ const Env = v.object({
   PROCTOR_ROUTING: v.optional(v.picklist(["on", "shadow", "off"]), "on"),
   /** Narrows the remote lane to these repositories; unset, every repository can use it. */
   PROCTOR_REMOTE_REPOS: v.optional(CommaList),
+  /** Executables that need the local platform, even during automatic overflow. */
+  PROCTOR_REMOTE_LOCAL: v.optional(CommaList),
   PROCTOR_REMOTE_FORCE: v.optional(Switch, "off"),
   PROCTOR_REMOTE_E2E: v.optional(CommaList),
   /** Split Playwright e2e shards across local + PROCTOR_REMOTE concurrently for these repos (or `all`). */

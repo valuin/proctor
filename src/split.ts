@@ -91,16 +91,26 @@ export function packTests(tests: string[], durations: Map<string, number>, { hos
 export function resultsOf(output: string) {
   const text = plain(output);
   const results = new Map<string, { ok: boolean; ms: number }>();
-  for (const [, mark = "", rest = "", amount = "", unit = ""] of text.matchAll(/^\s+([✓✘-])\s+\d+ (\[.+?)(?: \(([\d.]+)(ms|s|m)\))?$/gm)) {
-    const key = testKey(rest.replace(/ \(retry #\d+\)$/, ""));
-    if (key) results.set(key, { ok: mark !== "✘", ms: Number(amount || 0) * ({ ms: 1, s: 1000, m: 60_000 }[unit] ?? 0) });
+  let recovered = 0;
+  for (const [, mark, line = ""] of text.matchAll(/^[ \t]+([✓✘-])[ \t]+\d+ (\[.+)$/gm)) {
+    // Server output can start before the reporter writes its newline. Only
+    // separate a complete JSON object immediately after a duration.
+    let end = / \((\d+(?:\.\d+)?)(ms|s|m)\)(\{.*\})?$/.exec(line);
+    if (end?.[3]) {
+      try { JSON.parse(end[3]); } catch { end = null; }
+    }
+    const title = end ? line.slice(0, end.index) : line;
+    const key = testKey(title.replace(/ \(retry #\d+\)$/, ""));
+    if (!key) continue;
+    if (end?.[3]) recovered++;
+    const ms = end ? Number(end[1]) * (end[2] === "m" ? 60_000 : end[2] === "s" ? 1000 : 1) : 0;
+    results.set(key, { ok: mark !== "✘", ms });
   }
-  // The server's log can land inside a result line; the closing count can't lose one. Only the
-  // first closing count is the run's: the job may run some tests again after it.
+  // A closing count is diagnostic only. It cannot identify a missing test.
   const closing = new Map<string, number>();
   for (const [, n, how = ""] of text.matchAll(/^ {2}(\d+) (passed|failed|flaky|skipped)\b/gm)) if (!closing.has(how)) closing.set(how, Number(n));
   const counted = [...closing.values()].reduce((sum, n) => sum + n, 0);
-  return { results, counted };
+  return { results, counted, recovered };
 }
 
 /** Wraps a job so that the host writes `tests` to a file and the job gets it as its `--test-list`. */
@@ -113,6 +123,7 @@ export function withTestList(argv: string[], tests: string[], env: Record<string
 type Shard = { tests: string[]; name: string };
 const ShardRun = v.object({
   shard: v.string(), tests: v.number(), exit: v.number(), ms: v.number(),
+  counted: v.optional(v.number()), recovered: v.optional(v.number()), unreported: v.optional(v.number()),
   again: v.optional(v.literal(true)), local: v.optional(v.literal(true)),
   attemptId: v.optional(v.string()), remoteReport: v.optional(RemoteReport),
   remoteExit: v.optional(v.number()), remoteMs: v.optional(v.number()),
@@ -207,19 +218,17 @@ export async function runSplit({
   /** Notes what a shard's output settles; returns the tests it leaves open. */
   const settle = (shard: Shard, output: string, code: number, extra: Partial<ShardRun>, ms: number): string[] => {
     outputs.push(output);
-    const { results, counted } = resultsOf(output);
+    const { results, counted, recovered } = resultsOf(output);
     for (const [key, { ok, ms: took }] of results) {
       if (ok && took > 0) durations.set(key, Math.round(durations.has(key) ? (durations.get(key)! + took) / 2 : took));
       if (!ok) failed.push(key);
     }
-    shards.push({ shard: shard.name, tests: shard.tests.length, exit: code, ms, ...extra });
-    // A closing count can rescue an interleaved line, but never an observed
-    // mismatch. Extra batches must prove their own list by identity.
-    const expected = new Set(shard.tests.map(testKey));
-    const complete = packs.length <= hosts && counted === shard.tests.length && [...results.keys()].every((key) => expected.has(key));
-    const open = complete ? [] : shard.tests.filter((test) => !results.has(testKey(test) ?? ""));
-    // With every test reported, the job's own exit stands. Otherwise the tests left open decide.
-    if (open.length === 0) exit ||= code;
+    const open = shard.tests.filter((test) => !results.has(testKey(test) ?? ""));
+    shards.push({ shard: shard.name, tests: shard.tests.length, exit: code, ms, ...extra,
+      counted, recovered, unreported: open.length });
+    // A retry can recover a failed start or a lost host. It cannot erase a
+    // suite failure, even if the suite stopped before reporting every test.
+    if (!open.length || (code !== NOT_STARTED && code !== 255)) exit ||= code;
     return open;
   };
 

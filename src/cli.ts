@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { availableParallelism, loadavg, tmpdir } from "node:os";
 import path from "node:path";
 
@@ -36,7 +36,7 @@ import {
 import { acquire, type Lease, stillHeld, waitForDirChange } from "./lease.js";
 import type { Plan } from "./plan.ts";
 import { backgroundCount, bunParallelFor, pgliteSnapEnabled, sampleMemoryPressure } from "./pressure.ts";
-import type { remoteCooldown, RemoteReason } from "./remote.ts";
+import type { CooldownScope, remoteCooldown, RemoteReason } from "./remote.ts";
 import type { ShardRun } from "./split.ts";
 import type { FileHasher, FileVerdict, JunitFileResult } from "./rts.ts";
 import type { Arm, GitPlace, Routing } from "./runs.ts";
@@ -70,7 +70,8 @@ type Job = {
   queued: Date; cmd: string; inv: Invocation; cwd: string; place: GitPlace | undefined;
   role: Role; lane: Lane; explicitLane: boolean; tier: GateTier;
   timedKey: ReturnType<typeof timedTestHistory>;
-  cooldownScope?: "adapter" | "command";
+  cooldownScope?: CooldownScope;
+  localOnly?: true;
   remoteFallback?: true;
   timings: (overflow?: boolean) => ReturnType<typeof commandTimes>;
   routing?: Routing;
@@ -81,6 +82,7 @@ type WorktreeJob = Job & { place: GitPlace };
 const headOf = (job: Job, argv = job.inv.argv) => ({
   ...runHead({ ...job, argv }),
   remoteCooldown: job.cooldownScope ? true : undefined,
+  localOnly: job.localOnly,
   cooldownScope: job.cooldownScope,
   remoteFallback: job.remoteFallback,
   routing: job.routing,
@@ -267,9 +269,15 @@ async function run(raw: string[]) {
     }
   }
 
+  const { PROCTOR_REMOTE: program, PROCTOR_REMOTE_HOST: host, PROCTOR_REMOTE_LOCAL } = configOf();
+  if (place && program && PROCTOR_REMOTE_LOCAL && !opts.remote && !opts.hybrid) {
+    const { localOnly } = await import("./remote.ts");
+    if (localOnly(inv, PROCTOR_REMOTE_LOCAL)) job.localOnly = true;
+  }
   if (
     place?.worktree &&
     !opts.remote &&
+    !job.localOnly &&
     pwMod &&
     expandedPw &&
     !expandedPw.hasShard &&
@@ -287,8 +295,7 @@ async function run(raw: string[]) {
     process.exit(2);
   }
 
-  const { PROCTOR_REMOTE: program, PROCTOR_REMOTE_HOST: host } = configOf();
-  if (place?.worktree && program) {
+  if (place?.worktree && program && !job.localOnly) {
     const { remoteIsIdle, remoteReasonOf, remoteCooldown } = await import("./remote.ts");
     // Remote lane (remote.ts): a job it picks runs on PROCTOR_REMOTE, before any local warm
     // service, RTS, CAS or slot is taken for it.
@@ -503,8 +510,8 @@ async function runOnHosts(job: WorktreeJob, reason: RemoteReason, scripts: Recor
 
   const start = (count: string, on: number) =>
     process.stderr.write(`[proctor] ${WHY_REMOTE[reason]}: ${count} on ${on} ${on === 1 ? "host" : "hosts"} through ${path.basename(program)}\n`);
-  const send = (argv: string[]) =>
-    runRemote({ program, worktree: place.worktree, cwd, argv, cacheDir: path.join(home, "remote"), piped: true });
+  const send = (argv: string[], testCount?: number) =>
+    runRemote({ program, worktree: place.worktree, cwd, argv, testCount, cacheDir: path.join(home, "remote"), piped: true });
   const runHere = async (argv: string[]) => {
     const slot = await enterSlot({ lane: job.lane, priority: estimateCommandPriorityMs(inv, job.lane), e2e: inv.e2e, role: job.role, tier: job.tier, cmd: job.cmd });
     const output = startTee({ capture: true });
@@ -569,7 +576,7 @@ async function runOnHosts(job: WorktreeJob, reason: RemoteReason, scripts: Recor
     hosts,
     home,
     repo: place.repo,
-    send: ({ tests: list, name }) => send(split.withTestList(browserJobOnHost(remoteArgvOf({ ...inv, argv }), cores), list, reportEnv(name))),
+    send: ({ tests: list, name }) => send(split.withTestList(browserJobOnHost(remoteArgvOf({ ...inv, argv }), cores), list, reportEnv(name)), list.length),
     runHere: ({ tests: list, name }) => runHere(split.withTestList(argv, list, reportEnv(name))),
   });
   if (reports && !split.mergeReports(cwd, reports)) process.stderr.write(`[proctor] the hosts' reports could not be joined; the parts are in ${reports}\n`);
@@ -637,8 +644,8 @@ function exitReplayed(head: Record<string, unknown>, { waitMs, savedMs }: { wait
   process.exit(0);
 }
 
-/** No prediction through a queue or past an overdue job. A shrinking cap may
- * require more than one holder to finish before another job can enter. */
+/** Without a queue, only enough known releases to fit the current cap are
+ * needed. Unknown and overdue holders never count as a release. */
 function expectedWait(lane: Lane) {
   const policy = slotPolicyForLane(lane);
   const root = slotsRoot(lane);
@@ -649,8 +656,7 @@ function expectedWait(lane: Lane) {
   const jobs = activeJobs().filter((job) => job.lane === lane);
   if (jobs.length !== held) return;
   const now = Date.now();
-  const remaining = jobs.map((job) => Date.parse(job.at) + (job.expectedMs ?? 0) - now);
-  if (!remaining.every((ms) => ms > 0)) return;
+  const remaining = jobs.map((job) => Date.parse(job.at) + (job.expectedMs ?? 0) - now).filter((ms) => ms > 0);
   return remaining.sort((a, b) => a - b)[held - cap];
 }
 
@@ -658,9 +664,15 @@ function predictOverflow({ explicitLane, tier, inv, lane, timings }: Job): Job["
   const mode = configOf().PROCTOR_ROUTING;
   if (mode === "off" || explicitLane || tier !== "inner" || inv.e2e || isDiffScoped(inv)) return;
   const { local: localMs, remote: remoteMs } = timings(true);
-  if (localMs === undefined || remoteMs === undefined) return;
+  if (localMs === undefined) return;
   const localLane = admissionLaneOf(inv, lane, () => localMs);
   const localWaitMs = expectedWait(localLane);
+  // A proven short job can already run here. Don't pay for a remote start
+  // just to learn a missing median, or manufacture a duration for the report.
+  if (remoteMs === undefined) {
+    if (localLane !== "fast" || localWaitMs !== 0) return;
+    return { mode, localMs, localLane, localWaitMs, pick: "fast" };
+  }
   const pick = localWaitMs !== undefined && localWaitMs + localMs < remoteMs ? localLane : "remote";
   return { mode, localMs, remoteMs, localLane, localWaitMs, pick };
 }
@@ -671,11 +683,19 @@ function wholeAdmission({ place, explicitLane, lane, inv, timings, timedKey, cwd
   const requested = place && !explicitLane ? admissionLaneOf(inv, lane, () => timings().local) : lane;
   const admission = { lane: requested, priority: estimateCommandPriorityMs(inv, requested) };
   if (requested !== "heavy" || explicitLane || tier !== "inner" || inv.e2e) return admission;
+  // With per-file selection off, a direct test file would otherwise wait
+  // behind a whole suite. Keep filters, option values and known slow runs out.
+  if (place && inv.exe === "bun" && namesFewTestFiles(inv) && timings().local === undefined) {
+    try {
+      const files = inv.argv.slice(2);
+      if (files.every((f) => !f.startsWith("-") && statSync(path.resolve(cwd, f)).isFile())) return { ...admission, lane: "fast" };
+    } catch { /* A missing or inaccessible file might be a filter for a larger suite. */ }
+  }
   if (place && timedKey) {
     return { ...admission, backfill: () => shortTimedTest(logFile, place.repo, timedKey()) ? "timed" : undefined };
   }
   const formatter = inv.argv[0] === "bunx" && inv.argv[1] === "oxfmt";
-  const scriptKey = !place && role === "fg" ? scriptHistory(inv.argv, cwd) : undefined;
+  const scriptKey = role === "fg" ? scriptHistory(inv.argv, cwd) : undefined;
   if (!formatter && !scriptKey) return admission;
   const config = configOf();
   if (!config.PROCTOR_BACKFILL || (config.PROCTOR_HEAVY_SLOTS ?? config.PROCTOR_SLOTS) !== "auto" ||

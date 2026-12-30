@@ -421,15 +421,17 @@ export function hybridEnabled({
 }
 
 /** Streams a child's stdout/stderr prefixed with `[label] ` so interleaved shards stay readable; `keep` gets each line without it. */
-export function prefixStream(stream: NodeJS.ReadableStream | null, target: NodeJS.WriteStream, label: string, keep?: (line: string) => void) {
+export function prefixStream(stream: NodeJS.ReadableStream | null, target: NodeJS.WritableStream, label: string, keep?: (line: string) => void) {
   if (!stream) return;
   let buf = "";
   const print = (line: string) => {
     target.write(`[${label}] ${line}\n`);
     keep?.(line);
   };
-  stream.on("data", (chunk: Buffer) => {
-    buf += chunk.toString("utf8");
+  // A pipe can split a UTF-8 checkmark, separator or title between chunks.
+  stream.setEncoding("utf8");
+  stream.on("data", (chunk: string) => {
+    buf += chunk;
     const lines = buf.split("\n");
     buf = lines.pop() ?? "";
     lines.forEach(print);

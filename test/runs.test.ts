@@ -388,7 +388,7 @@ test.skipIf(process.platform !== "darwin")("backfill leaves the full fast pool a
   }
 }, 15_000);
 
-test.skipIf(process.platform !== "darwin")("a changing list of small files borrows once without a free heavy slot", async () => {
+test.skipIf(process.platform !== "darwin")("small format jobs and measured foreground scripts in Git can borrow a slot", async () => {
   const machine = path.join(home, "machine.mjs");
   writeFileSync(machine, `
     import os from "node:os";
@@ -422,6 +422,17 @@ test.skipIf(process.platform !== "darwin")("a changing list of small files borro
       expect(logged().at(-1)).toMatchObject({ lane: "heavy", admittedLane: "backfill", exit: 0, slotCount: 1 });
       expect(existsSync(path.join(home, "lane-slots/fast/backfill"))).toBe(false);
     }
+    // Two measured runs can qualify a foreground script in a checkout
+    // before it has the three observations required for a fast-lane median.
+    writeFileSync(path.join(repo, "tiny.mjs"), 'console.log("tiny")');
+    const argv = ["node", "tiny.mjs"];
+    const key = scriptHistory(argv, realpathSync(repo), env)!()!;
+    const sample = { at: new Date().toISOString(), scriptKey: key, exit: 0, ms: 520, avgCores: 0.25, peakRssMb: 120 };
+    writeFileSync(path.join(home, "runs.jsonl"), (JSON.stringify(sample) + "\n").repeat(2));
+    const out = spawnSync("node", ["--import", machine, cli, "run", "--no-cas", "--", ...argv],
+      { env, cwd: repo, timeout: 4000, encoding: "utf8" });
+    expect(out.stdout.trim()).toBe("tiny");
+    expect(logged().at(-1)).toMatchObject({ admittedLane: "backfill", scriptKey: key, slotCount: 1, exit: 0 });
   } finally {
     for (const release of releases) release();
   }
@@ -447,6 +458,24 @@ test("a short heavy command runs while a long one holds the only heavy slot", as
     blocker.kill();
   }
 }, 45_000);
+
+test("whole Bun tests with one direct file can start fast, except for gates, pins and known slow tests", () => {
+  const name = "one.test.ts";
+  writeFileSync(path.join(repo, name), 'import { test } from "bun:test"; test("runs", () => {});');
+  const env = { ...process.env, PROCTOR_HOME: home, PROCTOR_CAS: "off", PROCTOR_SWEEP: "off", PROCTOR_SLOTS: "1" };
+  const check = (flags: string[], ...args: string[]) => {
+    const child = spawnSync("node", [cli, "run", ...flags, "--", "bun", "test", ...args, name], { cwd: repo, env, encoding: "utf8" });
+    expect(child.status).toBe(0);
+    return logged().at(-1).admittedLane;
+  };
+  expect(check([])).toBe("fast");
+  expect(check(["--tier", "gate"])).toBeUndefined();
+  expect(check(["--lane", "heavy"])).toBeUndefined();
+  expect(check([], "--bail")).toBeUndefined();
+  const row = { repo: path.basename(repo), cmd: "bun test " + name, ms: 60_000, exit: 0 };
+  writeFileSync(path.join(home, "runs.jsonl"), (JSON.stringify(row) + "\n").repeat(5));
+  expect(check([])).toBeUndefined();
+});
 
 test("repoConfigOf reads the package.json proctor field", () => {
   writeFileSync(path.join(repo, "package.json"), JSON.stringify({ proctor: { lanes: { check: "heavy" } } }));

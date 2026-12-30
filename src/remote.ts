@@ -27,6 +27,7 @@ const ms = v.pipe(v.number(), v.integer(), v.minValue(0));
 export const RemoteReport = v.object({
   stage: v.picklist(["connect", "snapshot", "sync", "install", "slot", "worktree", "execution"]),
   reason: v.optional(v.picklist(["unreachable", "resync", "nofetch", "nobin", "lost", "slow", "silent", "install", "setup"])),
+  missingExecutable: v.optional(v.literal(true)),
   connectMs: ms,
   snapshotMs: ms,
   startupMs: ms,
@@ -35,6 +36,7 @@ export const RemoteReport = v.object({
   slotWaitMs: ms,
   worktreeWaitMs: ms,
   adapterDigest: v.optional(v.pipe(v.string(), v.regex(/^[a-f0-9]{64}$/))),
+  osboxIdleMs: v.optional(v.pipe(ms, v.minValue(30_000), v.maxValue(86_400_000))),
   mode: v.optional(v.picklist(["pack", "loose", "none"])),
 });
 export type RemoteReport = v.InferOutput<typeof RemoteReport>;
@@ -46,7 +48,10 @@ export type RemoteResult = {
   remoteReport?: RemoteReport;
 };
 
-// A missing binary in one package says nothing about another package or command.
+export type CooldownScope = "adapter" | "command" | "executable";
+
+// Only a confirmed missing direct executable applies to other argument lists.
+// A wrapper can change the program (or PATH) on every invocation.
 // Unknown startup failures and transport loss still back off the shared adapter.
 export function remoteCooldown(home: string, program: string, host: string | undefined, cwd: string, argv: string[]) {
   const file = (...scope: unknown[]) => {
@@ -55,11 +60,16 @@ export function remoteCooldown(home: string, program: string, host: string | und
   };
   const active = (path: string) => (readJson(path, v.number()) ?? 0) > Date.now();
   return {
-    active: (): "adapter" | "command" | undefined => active(file()) ? "adapter" : active(file(cwd, argv)) ? "command" : undefined,
+    active: (): CooldownScope | undefined => {
+      if (active(file())) return "adapter";
+      if (active(file(cwd, argv))) return "command";
+      if (active(file(cwd, "executable", argv[0]))) return "executable";
+    },
     record: ({ exit, signal, remoteReport }: RemoteResult) => {
       if (signal || (exit !== NOT_STARTED && exit !== 255)) return;
       const missing = exit === NOT_STARTED && remoteReport?.reason === "nobin";
-      writeAtomic(missing ? file(cwd, argv) : file(), String(Date.now() + 60_000));
+      const target = !missing ? file() : remoteReport.missingExecutable ? file(cwd, "executable", argv[0]) : file(cwd, argv);
+      writeAtomic(target, String(Date.now() + 60_000));
     },
   };
 }
@@ -146,6 +156,25 @@ export function remoteArgvOf({ argv, exe }: Invocation): string[] {
   return path.win32.isAbsolute(argv[0] ?? "") ? [exe, ...argv.slice(1)] : argv;
 }
 
+/** Match the executable as sent, never words inside a shell script or the
+ * basename of a repository-relative path. Only unwrap unambiguous env forms. */
+export function localOnly(inv: Invocation, names: string[]): boolean {
+  const argv = remoteArgvOf(inv);
+  let i = 0;
+  if (argv[0] === "env" && !names.includes("env")) {
+    i++;
+    while (argv[i]?.startsWith("-")) {
+      const flag = argv[i++];
+      if (flag === "--") break;
+      if (flag === "-u" || flag === "--unset") i++;
+      else if (flag !== "-i" && flag !== "--ignore-environment") return false;
+    }
+    while (/^[A-Za-z_]\w*=/.test(argv[i] ?? "")) i++;
+  }
+  const bin = argv[i];
+  return Boolean(bin && names.includes(path.isAbsolute(bin) ? path.basename(bin) : bin));
+}
+
 /**
  * Runs `<program> --runtime <worktree> -- <bin>` and returns the first line it prints, which names
  * the remote machine and `bin`'s version there. Undefined when the program fails or prints nothing.
@@ -178,6 +207,7 @@ export function runRemote({
   cwd,
   argv,
   cacheDir,
+  testCount,
   piped = false,
 }: {
   program: string;
@@ -185,6 +215,8 @@ export function runRemote({
   cwd: string;
   argv: string[];
   cacheDir: string;
+  /** Size of this Playwright test list, including a smaller retry list. */
+  testCount?: number;
   piped?: boolean;
 }): {
   child: ChildProcess;
@@ -197,6 +229,7 @@ export function runRemote({
     stdio: piped ? ["inherit", "pipe", "pipe"] : "inherit",
     env: {
       ...process.env, PROCTOR_REMOTE_CWD: path.relative(worktree, cwd), PROCTOR_REMOTE_CACHE: cacheDir,
+      PROCTOR_REMOTE_TEST_COUNT: testCount?.toString(),
       TRACEPARENT: `00-${runId}-${attemptId}-01`, PROCTOR_REMOTE_REPORT: report,
     },
   });

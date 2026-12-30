@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { invocationOf } from "../src/invocation.ts";
-import { remoteArgvOf, remoteIsIdle, remoteReasonOf } from "../src/remote.ts";
+import { localOnly, remoteArgvOf, remoteIsIdle, remoteReasonOf } from "../src/remote.ts";
 
 const cli = path.join(import.meta.dir, "..", "src", "proctor.js");
 
@@ -24,6 +24,20 @@ const holdLease = (file: string, data: Record<string, unknown> = {}) => {
   mkdirSync(file, { recursive: true });
   writeFileSync(path.join(file, "test"), JSON.stringify({ ...data, pid: process.pid, start: 0, nonce: "test" }));
 };
+
+test("local-only tools match the remote executable, never a shell fragment or a project's own copy", () => {
+  const stays = (...argv: string[]) => localOnly(invocationOf(argv), ["zsh", "time", "swift", "vp"]);
+  expect(stays("/bin/zsh", "-c", "true")).toBe(true);
+  expect(stays("/usr/bin/time", "-l", "bun", "test")).toBe(true);
+  expect(stays("env", "COLOR=1", "swift", "test")).toBe(true);
+  expect(stays("/usr/bin/env", "-u", "CI", "--", "vp", "test")).toBe(true);
+  expect(stays("sh", "-c", "zsh")).toBe(false);
+  expect(stays("env", "TOOL=zsh", "bun", "test")).toBe(false);
+  expect(stays("env", "-S", "zsh -c true")).toBe(false);
+  expect(stays("node_modules/.bin/vp", "check")).toBe(false);
+  expect(stays("bunx", "vp")).toBe(false);
+  expect(stays("timebox")).toBe(false);
+});
 
 describe("remoteReasonOf", () => {
   const heavyRoot = () => path.join(home, "lane-slots", "heavy");
@@ -318,6 +332,56 @@ describe("proctor run with a remote heavy lane", () => {
     expect(last().routing.localWaitMs).toBeUndefined();
   });
 
+  test("short local history can use an idle fast slot while the remote median is still unknown", () => {
+    const log = path.join(home, "runs.jsonl");
+    const local = { repo: path.basename(repo), worktree: repo, cwd: path.join(repo, "sub"), cmd: "echo here", ms: 400, exit: 0 };
+    writeFileSync(log, (JSON.stringify(local) + "\n").repeat(3));
+    holdLease(path.join(home, "lane-slots", "heavy", "slot-0"));
+    const env = { PROCTOR_SLOTS: "1", PROCTOR_FAST_SLOTS: "1" };
+    const args = ["--", "echo", "here"];
+    const last = () => JSON.parse(readFileSync(log, "utf8").trim().split("\n").at(-1)!);
+    expect(proctor(args, { ...env, PROCTOR_ROUTING: "shadow" }).status).toBe(3);
+    expect(last()).toMatchObject({ remote: "full", routing: { mode: "shadow", pick: "fast", localWaitMs: 0 } });
+    expect(last().routing.remoteMs).toBeUndefined();
+    expect(proctor(args, env).stdout.trim()).toBe("here");
+    expect(last()).toMatchObject({ admittedLane: "fast", routing: { pick: "fast", localMs: 400 } });
+    expect(proctor(args, { ...env, PROCTOR_ROUTING: "off" }).status).toBe(3);
+    expect(proctor(["--tier", "gate", ...args], env).status).toBe(3);
+    expect(proctor(["--lane", "heavy", ...args], env).status).toBe(3);
+    holdLease(path.join(home, "lane-slots", "fast", "slot-0"));
+    expect(proctor(args, env).status).toBe(3);
+    expect(last().routing).toBeUndefined();
+  });
+
+  test("a configured local executable skips even a forced adapter and runtime probe, except on explicit request", () => {
+    const args = ["--", "/bin/echo", "here"];
+    const env = { PROCTOR_REMOTE_LOCAL: "other, echo", PROCTOR_REMOTE_FORCE: "1" };
+    expect(proctor(args, env).stdout.trim()).toBe("here");
+    expect(existsSync(record)).toBe(false);
+    const row = JSON.parse(readFileSync(path.join(home, "runs.jsonl"), "utf8").trim());
+    expect(row).toMatchObject({ localOnly: true, exit: 0 });
+    expect(proctor(["--remote", ...args], env).status).toBe(3);
+    expect(existsSync(record)).toBe(true);
+  });
+
+  test("a known release still predicts a vacancy beside a holder with no estimate", () => {
+    const log = path.join(home, "runs.jsonl");
+    const local = { repo: path.basename(repo), worktree: repo, cwd: path.join(repo, "sub"), cmd: "echo here", ms: 400, exit: 0 };
+    writeFileSync(log, [local, { ...local, remote: "full", ms: 10_000 }].map((r) => JSON.stringify(r) + "\n").join("").repeat(3));
+    holdLease(path.join(home, "lane-slots", "heavy", "slot-0"));
+    const holder = { lane: "fast", role: "fg", tier: "inner", arm: "none", cmd: "other", at: new Date().toISOString() };
+    for (const n of [0, 1]) {
+      holdLease(path.join(home, "lane-slots", "fast", "slot-" + n));
+      holdLease(path.join(home, "active", n + ".json"), n ? { ...holder, expectedMs: 5000 } : holder);
+    }
+    const predict = (slots: string) => {
+      proctor(["--", "echo", "here"], { PROCTOR_SLOTS: "1", PROCTOR_FAST_SLOTS: slots, PROCTOR_ROUTING: "shadow" });
+      return JSON.parse(readFileSync(log, "utf8").trim().split("\n").at(-1)!).routing;
+    };
+    expect(predict("2").pick).toBe("fast");
+    expect(predict("1").localWaitMs).toBeUndefined();
+  });
+
   test("older whole-command timings cannot bypass a package lane or per-file selection", () => {
     const cwd = path.join(repo, "sub");
     const log = path.join(home, "runs.jsonl");
@@ -381,6 +445,28 @@ echo remote
     execFileSync("git", ["init", "-q", other]);
     expect(proctor(args, env, other).stdout.trim()).toBe("remote");
     expect(proctor(["--remote", ...args], env).stdout.trim()).toBe("remote");
+  });
+
+  test("a proven missing executable also suppresses new arguments in that directory only", () => {
+    const report = { stage: "sync", reason: "nobin", missingExecutable: true, connectMs: 0, snapshotMs: 1, startupMs: 2, retries: [], slotWaitMs: 0, worktreeWaitMs: 0 };
+    writeFileSync(program, `#!/bin/sh
+mkdir -p "$PROCTOR_REMOTE_CACHE"
+if [ ! -f "${record}" ]; then
+  touch "${record}"
+  echo '${JSON.stringify(report)}' > "$PROCTOR_REMOTE_REPORT"
+  exit 75
+fi
+echo remote
+`);
+    const env = { PROCTOR_REMOTE_FORCE: "1" };
+    expect(proctor(["--", "echo", "one"], env).stdout.trim()).toBe("one");
+    expect(proctor(["--", "echo", "two"], env).stdout.trim()).toBe("two");
+    const last = JSON.parse(readFileSync(path.join(home, "runs.jsonl"), "utf8").trim().split("\n").at(-1)!);
+    expect(last).toMatchObject({ remoteCooldown: true, cooldownScope: "executable" });
+    expect(proctor(["--", "printf", "two"], env).stdout.trim()).toBe("remote");
+    expect(proctor(["--", "echo", "two"], env, repo).stdout.trim()).toBe("remote");
+    expect(proctor(["--", "echo", "two"], { ...env, PROCTOR_REMOTE_HOST: "other" }).stdout.trim()).toBe("remote");
+    expect(proctor(["--remote", "--", "echo", "two"], env).stdout.trim()).toBe("remote");
   });
 
   test("a job the program could not start runs here, unless it was sent with --remote", () => {
