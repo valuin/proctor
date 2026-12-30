@@ -3,9 +3,11 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 
 import { invocationOf } from "../src/invocation.ts";
 import { acquire } from "../src/lease.js";
+import { prefixStream } from "../src/playwright.ts";
 import { batchesFor, packTests, resultsOf, splitArgs, testKey } from "../src/split.ts";
 
 const cli = path.join(import.meta.dir, "..", "src", "proctor.js");
@@ -38,6 +40,34 @@ test("results come from the list reporter's lines, through colours, retries and 
 
 test("tests a job runs again after its closing count don't add to it", () => {
   expect(resultsOf("  1 failed\n  3 did not run\n  5 passed (1.0m)\n  1 passed (4.6s)\n").counted).toBe(6);
+});
+
+test("a server's JSON after the duration is not part of a Playwright title", () => {
+  const request = '{"method":"GET","path":"/api/shell","ms":31}';
+  const { results, recovered } = resultsOf([
+    `  ✓  1 [api] › a.ts:1:2 › saves (v2) @smoke (1.3s)${request}`,
+    `  ✘  2 [api] › a.ts:3:4 › rejects (retry #1) (750ms)${request}`,
+    '  ✓  3 [api] › a.ts:5:6 › literal {"key":"value"} (12ms)',
+    '  ✓  4 [api] › a.ts:7:8 › different (1s){broken}',
+  ].join("\n"));
+  expect(results.get("[api] a.ts:1:2 saves (v2)")).toEqual({ ok: true, ms: 1300 });
+  expect(results.get("[api] a.ts:3:4 rejects")).toEqual({ ok: false, ms: 750 });
+  expect(results.has('[api] a.ts:5:6 literal {"key":"value"}')).toBe(true);
+  expect(results.has("[api] a.ts:7:8 different")).toBe(false);
+  expect(recovered).toBe(2);
+});
+
+test("UTF-8 reporter marks and names survive arbitrary pipe boundaries, including the last line", async () => {
+  const stream = new PassThrough();
+  const lines: string[] = [];
+  const output = new PassThrough();
+  prefixStream(stream, output, "part", (line) => lines.push(line));
+  const text = "  ✓  1 [api] › a.ts:1:2 › café (23ms)\n  ✘  2 [api] › b.ts:1:2 › 🚫 (72ms)";
+  const ended = new Promise<void>((resolve) => stream.once("end", resolve));
+  for (const byte of Buffer.from(text)) stream.write(Buffer.from([byte]));
+  stream.end();
+  await ended;
+  expect(lines).toEqual(text.split("\n"));
 });
 
 describe("packTests", () => {
@@ -114,15 +144,16 @@ echo "$PLAYWRIGHT_BLOB_OUTPUT_NAME $PROCTOR_REMOTE_JOB: $(tr '\\n' ' ' <"$2")" >
 code=0
 while IFS= read -r line || [ -n "$line" ]; do
   case $line in
-    *two*) if [ -f "${home}/lose-two" ]; then mv "${home}/lose-two" "${home}/lost"; exit 255; fi ;;
+    *two*) if [ -f "${home}/lose-two" ]; then mv "${home}/lose-two" "${home}/lost"; exit "\${PARTIAL_EXIT:-255}"; fi ;;
     *three*) if [ -f "${home}/fail-three" ]; then echo "  ✘  1 $line (9ms)"; code=1; continue; fi ;;
   esac
-  [ -f "${home}/mute" ] || echo "  ✓  1 $line (2.0m)"
+  [ -f "${home}/mute" ] || printf '  ✓  1 %s (2.0m)%s\\n' "$line" "$NOISE"
 done <"$2"
+[ -f "${home}/count-only" ] && echo '  4 passed (1.5s)'
 [ -f "${home}/bad-end" ] && exit 3
 exit $code
 `);
-    script(path.join(bin, "remote"), `[ -f "${home}/down" ] && exit 75\nshift 2\nexec "$@"\n`);
+    script(path.join(bin, "remote"), `[ -f "${home}/down" ] && exit 75\necho "$PROCTOR_REMOTE_TEST_COUNT" >>"${home}/sizes"\nshift 2\nexec "$@"\n`);
   });
   afterEach(() => rmSync(home, { recursive: true, force: true }));
 
@@ -208,6 +239,15 @@ exit $code
     expect(ran()).toHaveLength(2);
     expect(ran()[1]).not.toContain("one.e2e.ts");
     expect(ran()[1]).toContain("two.e2e.ts");
+    expect(readFileSync(file("sizes"), "utf8")).toBe("4\n3\n");
+  });
+
+  test("a successful retry does not erase a suite failure before all results arrived", () => {
+    writeFileSync(file("lose-two"), "");
+    expect(run("e2e:isolated", { PARTIAL_EXIT: "3" }).status).toBe(3);
+    expect(logged().split.shards).toMatchObject([
+      { exit: 3, tests: 4, unreported: 3 }, { exit: 0, again: true, tests: 3, unreported: 0 },
+    ]);
   });
 
   test("a run that never reports its tests doesn't pass, though it exits 0", () => {
@@ -215,6 +255,21 @@ exit $code
     const muted = run();
     expect(muted.status).toBe(1);
     expect(muted.stderr).toContain("never reported: [desktop] › one.e2e.ts:1:1 › one");
+  });
+
+  test("mixed JSON and named results complete once, even across multiple batches", () => {
+    expect(run().status).toBe(0);
+    const noisy = run("e2e:isolated", { PROCTOR_REMOTE_SPLIT: "2", PROCTOR_REMOTE_BATCHES: "2", NOISE: '{"method":"GET","path":"/api"}' });
+    expect(noisy.status).toBe(0);
+    expect(ran().slice(1)).toHaveLength(4);
+    expect(logged().split.shards.every((s: { recovered: number }) => s.recovered === 1)).toBe(true);
+  });
+
+  test("a summary without named tests cannot prove a list, even on a single host", () => {
+    writeFileSync(file("mute"), "");
+    writeFileSync(file("count-only"), "");
+    expect(run().status).toBe(1);
+    expect(ran()).toHaveLength(2);
   });
 
   test("a matching total from a different test list cannot pass a second wave", () => {

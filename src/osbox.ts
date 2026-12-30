@@ -12,6 +12,7 @@ const Event = v.object({
   at: v.string(), kind: v.picklist(["lease", "release", "pause", "down", "gone", "up"]),
   runId: text, attemptId: text, slot: v.number(), cachedSandboxId: text, id: text, replaced: text,
   ms: v.optional(v.number()), steal: v.optional(v.number()), dedicated: v.optional(v.boolean()),
+  how: v.optional(v.picklist(["warm", "resumed", "created"])),
   osbox: v.optional(v.object({ digest: text, revision: text })), templateVersion: text,
 });
 type Event = v.InferOutput<typeof Event>;
@@ -19,8 +20,11 @@ type Event = v.InferOutput<typeof Event>;
 export type Lease = {
   start: number; end: number; box: string; attemptId: string; build: string; template: string;
   steal?: number; dedicated?: boolean;
+  idleMs: number;
+  up?: { how: NonNullable<Event["how"]>; ms: number };
 };
-type Window = { since: number; until: number; idleMs: number };
+export const DEFAULT_IDLE_MS = 1_800_000;
+type Window = { since: number; until: number; idleMs?: number };
 type Interval = { start: number; end: number };
 
 /** Union of time on one physical billing unit, clipped to the reporting window. */
@@ -58,11 +62,14 @@ function eventsIn(dir: string, window: Window) {
   return { events: events.sort((a, b) => a.at.localeCompare(b.at)), files, unreadable };
 }
 
-/** An undefined set means a legacy split logged only the parent run ID.
- * A normal job always has to match both IDs. */
-export function matchLeases(dir: string | undefined, traces: Map<string, Set<string> | undefined>, window: Window) {
+/** Run ID to attempt IDs and their observed timeouts. Legacy splits only
+ * recorded a parent run ID, so have no attempt map. */
+export type Traces = Map<string, Map<string, number | undefined> | undefined>;
+
+export function matchLeases(dir: string | undefined, traces: Traces, window: Window) {
   const { events, files, unreadable } = dir && traces.size ? eventsIn(dir, window) : { events: [], files: 0, unreadable: 0 };
   const starts = new Map<string, Event>();
+  const ready = new Map<string, Event>();
   const matched = new Map<string, Lease[]>();
   const stops = new Map<string, number[]>();
   const occupied = new Map<string, Interval[]>();
@@ -72,7 +79,9 @@ export function matchLeases(dir: string | undefined, traces: Map<string, Set<str
     const { kind, runId, attemptId, slot, ms } = event;
     const end = Date.parse(event.at);
     if (!Number.isFinite(end)) continue;
+    const key = `${runId}/${attemptId}/${slot}`;
     if (kind !== "lease" && kind !== "release") {
+      if (kind === "up" && runId && attemptId && traces.has(runId)) ready.set(key, event);
       const id = kind === "up" ? event.replaced : event.id;
       if (id) {
         const times = stops.get(id) ?? [];
@@ -81,7 +90,6 @@ export function matchLeases(dir: string | undefined, traces: Map<string, Set<str
       }
       continue;
     }
-    const key = `${runId}/${attemptId}/${slot}`;
     if (kind === "lease") {
       if (runId && attemptId && traces.has(runId)) starts.set(key, event);
       continue;
@@ -101,10 +109,14 @@ export function matchLeases(dir: string | undefined, traces: Map<string, Set<str
     if (!traces.has(runId) || (ids && !ids.has(attemptId))) continue;
     const lease = starts.get(key);
     starts.delete(key);
+    const up = ready.get(key);
+    ready.delete(key);
     const rows = matched.get(runId) ?? [];
     if (!box) missingBox++;
     rows.push({
       start, end, attemptId, box: box ?? "", steal: lease?.steal, dedicated: event.dedicated,
+      idleMs: window.idleMs ?? ids?.get(attemptId) ?? DEFAULT_IDLE_MS,
+      up: box && up?.id === box && up.how && up.ms !== undefined && up.ms >= 0 ? { how: up.how, ms: up.ms } : undefined,
       build: event.osbox?.digest ?? event.osbox?.revision ?? "unknown",
       template: event.templateVersion ?? "unknown",
     });
@@ -125,8 +137,9 @@ export function matchLeases(dir: string | undefined, traces: Map<string, Set<str
   for (const [box, leases] of boxes) {
     const busy = occupied.get(box)!;
     activeMs += covered(leases, window);
-    const tails = leases.map(({ end }) => ({
-      start: end, end: Math.min(end + window.idleMs, stops.get(box)?.find((at) => at >= end) ?? Infinity),
+    // A later lease can shorten a previous timeout on this same box.
+    const tails = leases.sort((a, b) => a.end - b.end).map(({ end, idleMs }, i) => ({
+      start: end, end: Math.min(end + idleMs, leases[i + 1]?.end ?? Infinity, stops.get(box)?.find((at) => at >= end) ?? Infinity),
     }));
     estimatedIdleMs += covered([...busy, ...tails], window) - covered(busy, window);
   }

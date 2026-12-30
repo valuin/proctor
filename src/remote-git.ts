@@ -512,6 +512,7 @@ function runOnce({
   host,
   worktree,
   command,
+  executable,
   plan,
   token,
   limitMs,
@@ -525,6 +526,7 @@ function runOnce({
   host: string;
   worktree: string;
   command: string;
+  executable: string;
   plan: { mode: string; revs: string; fetch: string };
   token: string;
   limitMs: number;
@@ -640,7 +642,9 @@ function runOnce({
       else if (line === `${HEADER}nofetch`) again = "nofetch";
       else if (line.startsWith(`${HEADER}nobin `)) {
         again = "nobin";
-        process.stderr.write(`proctor remote: ${line.slice(`${HEADER}nobin `.length)} is not on ${host}, so the job did not start there\n`);
+        const missing = line.slice(`${HEADER}nobin `.length);
+        if (missing === executable) report.missingExecutable = true;
+        process.stderr.write(`proctor remote: ${missing} is not on ${host}, so the job did not start there\n`);
       }
       else if (line === `${HEADER}ok`) {
         started = Date.now();
@@ -754,6 +758,8 @@ async function main(raw: string[], env: NodeJS.ProcessEnv): Promise<number> {
   const report: RemoteReport = {
     stage: "connect", connectMs: 0, snapshotMs: 0, startupMs: 0, retries: [], slotWaitMs: 0, worktreeWaitMs: 0,
     adapterDigest: !probe && config.PROCTOR_REMOTE_REPORT ? proctorBuild()?.digest : undefined,
+    // A lease wrapper can set a timeout the calling CLI never saw.
+    osboxIdleMs: env.OSBOX_SLOT && env.OSBOX_IDLE_MS ? Number(env.OSBOX_IDLE_MS) : undefined,
   };
   const start = performance.now();
   try {
@@ -887,6 +893,7 @@ async function execute(worktreeArg: string, argv: string[], config: Config, host
       host,
       worktree,
       command,
+      executable: argv[0]!,
       plan,
       token,
       limitMs: limit * 1000,

@@ -57,6 +57,18 @@ test("one result across two attempts, with replays, roots and torn lines exclude
   expect(usageOf([failed, { ...local, runId: "r", waitMs: 82_000 }], opts).localWait.n).toBe(0);
 });
 
+test("a missing remote prediction is never reported as zero cost or time saved", () => {
+  const routing = { mode: "on", pick: "fast", localLane: "fast", localMs: 300, localWaitMs: 0 } as const;
+  const data = usageOf([
+    { ...local, routing }, { ...remote, routing: { ...routing, mode: "shadow" } },
+    { ...local, localOnly: true }, { ...local, remoteCooldown: true, cooldownScope: "executable", admittedLane: "backfill" },
+  ], opts);
+  expect(data).toMatchObject({
+    localOnly: 1, backfills: 1, cooldowns: { executable: 1 },
+    routing: { decisions: 2, localHistoryOnly: 2, comparableResults: 0, estimatedNetMs: null, absoluteError: { n: 1, p50Ms: 100 } },
+  });
+});
+
 test("overflow fits one continuous heavy wait with a full second to spare and a known finish", () => {
   const wait = { ...local, waitMs: 7_000, queueMs: 7_000 };
   const pass = { ...remote, finishedAt: at(4_000) };
@@ -75,6 +87,23 @@ test("overflow fits one continuous heavy wait with a full second to spare and a 
   expect(usageOf([remote, old], { ...opts, events }).overflow.whileWaiting).toBe(1);
   log({ ...lease, at: at(6500) });
   expect(usageOf([remote, old], { ...opts, events }).overflow.whileWaiting).toBe(0);
+});
+
+test("idle trials use each lease's receipt and match observed wake times to the same attempt, slot and box", () => {
+  const release = { kind: "release", runId: "r", attemptId: "a", slot: 1, cachedSandboxId: "one", ms: 2000, at: at(5000) };
+  const up = { kind: "up", runId: "s", attemptId: "b", slot: 1, how: "resumed", ms: 680, id: "one", at: at(7900) };
+  log(release, up, { ...up, slot: 2, ms: 950 }, { ...up, attemptId: "other", ms: 800 },
+    { ...release, runId: "s", attemptId: "b", at: at(9000) });
+  const rows = [remote, { ...remote, runId: "s", attemptId: "b", remoteReport: { ...receipt, reason: undefined, osboxIdleMs: 900_000 } }];
+  const trial = usageOf(rows, { ...opts, events, idleMs: undefined }).osbox;
+  expect(trial).toMatchObject({
+    activeMs: 4000, estimatedIdleMs: 902_000, idleTimeoutMs: null,
+    starts: [{ how: "resumed", time: { n: 1, p50Ms: 680 } }],
+  });
+  expect(trial.policies.map((p) => p.idleMs).sort((a, b) => a - b)).toEqual([900_000, 1_800_000]);
+  expect(usageOf(rows, { ...opts, events }).osbox).toMatchObject({ estimatedIdleMs: 62_000, idleTimeoutMs: 60_000 });
+  log({ ...up, id: "different" }, { ...release, runId: "s", attemptId: "b", at: at(9000) });
+  expect(usageOf(rows, { ...opts, events }).osbox.starts).toEqual([]);
 });
 
 test("cost counts shared time once, clips idle at pause, skips other users' time and distinguishes supplied bills", () => {

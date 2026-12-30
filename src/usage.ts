@@ -7,7 +7,7 @@ import { parseArgs } from "node:util";
 
 import * as v from "valibot";
 
-import { matchLeases, type Lease } from "./osbox.ts";
+import { DEFAULT_IDLE_MS, matchLeases, type Lease, type Traces } from "./osbox.ts";
 import { RemoteReport } from "./remote.ts";
 import { durationSample, runRows, type RunRow } from "./runs.ts";
 import { SplitRecord } from "./split.ts";
@@ -18,7 +18,7 @@ const Build = v.object({ version: v.optional(v.string()), digest: v.optional(v.s
 const Hybrid = v.object({ attempts: v.array(v.object({ attemptId: v.string(), exit: v.number(), remoteReport: v.optional(RemoteReport) })) });
 
 type Options = {
-  since: number; until: number; events?: string; idleMs: number; hourlyUsd?: number; billedUsd?: number; exclude: string[];
+  since: number; until: number; events?: string; idleMs?: number; hourlyUsd?: number; billedUsd?: number; exclude: string[];
 };
 
 function options(args: string[]) {
@@ -39,8 +39,8 @@ function options(args: string[]) {
     return Number(raw);
   };
   const idleMinutes = number("idle-minutes");
-  const idleMs = idleMinutes === undefined ? Number(process.env.OSBOX_IDLE_MS || 1_800_000) : idleMinutes * 60_000;
-  if (!numeric(idleMs) || idleMs > 24 * HOUR) throw new Error("expected an idle timeout of 0 to 1440 minutes");
+  const idleMs = idleMinutes !== undefined ? idleMinutes * 60_000 : process.env.OSBOX_IDLE_MS ? Number(process.env.OSBOX_IDLE_MS) : undefined;
+  if (idleMs !== undefined && (!numeric(idleMs) || idleMs > 24 * HOUR)) throw new Error("expected an idle timeout of 0 to 1440 minutes");
   const cache = process.env.OSBOX_CACHE_DIR || (!process.env.PROCTOR_HOME && path.join(process.env.XDG_CACHE_HOME || path.join(homedir(), ".cache"), "osbox"));
   const events = values["osbox-events"] ?? (cache ? path.join(cache, "events") : undefined);
   return {
@@ -156,13 +156,15 @@ function scope(jobs: Job[]) {
   const short = timedLocal.filter((j) => numeric(j.row.ms) && j.row.ms < 15_000 && (j.row.queueMs ?? j.row.waitMs ?? 0) > 60_000);
   return {
     local: activity(local), remote: activity(remote),
+    localOnly: local.filter((j) => j.row.localOnly).length,
+    backfills: local.filter((j) => j.row.admittedLane === "backfill").length,
     localWait: stats(timedLocal.map((j) => j.row.queueMs ?? j.row.waitMs).filter(numeric)),
     shortLongWait: stats(short.map((j) => j.row.queueMs ?? j.row.waitMs!)),
     attempts: attempts.length, fallbacks: remote.filter((j) => j.row.fallback).length,
     localShards: remote.filter((j) => j.localPart).length,
     issues: Object.fromEntries(group(issues, (reason) => reason).map(([key, list]) => [key, list.length])),
-    cooldowns: Object.fromEntries(group(jobs.filter((j) => j.row.remoteCooldown),
-      (j) => j.row.cooldownScope === "command" ? "command" : j.row.cooldownScope === "adapter" ? "adapter" : "legacy")
+    cooldowns: Object.fromEntries(group(jobs.filter((j) => j.row.remoteCooldown), ({ row: { cooldownScope } }) =>
+      cooldownScope === "executable" || cooldownScope === "command" || cooldownScope === "adapter" ? cooldownScope : "legacy")
       .map(([name, list]) => [name, list.length])),
     overflow: {
       passed: overflow.length, confirmedEnds: overflow.filter((j) => j.exact || j.allReleased).length, whileWaiting: waiting.length,
@@ -199,19 +201,20 @@ function comparisons(jobs: Job[]) {
 function routing(decisions: Job[]) {
   const usable = decisions.filter((j) => j.passed && numeric(j.wallMs) && j.row.cas !== "hit" && j.row.cas !== "joined");
   const estimates = usable.flatMap(({ row, routing, wallMs }) => {
-    if (!routing || (row.remote && !numeric(routing.localWaitMs))) return [];
+    if (!routing || !numeric(routing.remoteMs) || (row.remote && !numeric(routing.localWaitMs))) return [];
     const alternative = row.remote ? routing.localWaitMs! + routing.localMs : routing.remoteMs;
     return [alternative - wallMs!];
   });
   return {
     decisions: decisions.length, shadow: decisions.filter((j) => j.routing?.mode === "shadow").length,
+    localHistoryOnly: decisions.filter((j) => j.routing?.remoteMs === undefined).length,
     choices: Object.fromEntries(group(decisions, (j) => j.routing!.pick).map(([key, list]) => [key, list.length])),
     comparableResults: estimates.length,
     estimatedNetMs: estimates.length ? estimates.reduce((a, b) => a + b, 0) : null,
     absoluteError: stats(usable.flatMap(({ row, routing, wallMs }) => {
       if (!routing || (!row.remote && !numeric(routing.localWaitMs))) return [];
       const predicted = row.remote ? routing.remoteMs : routing.localMs + routing.localWaitMs!;
-      return [Math.abs(predicted - wallMs!)];
+      return numeric(predicted) ? [Math.abs(predicted - wallMs!)] : [];
     })),
   };
 }
@@ -229,6 +232,7 @@ function distribution(jobs: Job[]) {
   const leases = clean.flatMap((j) => j.leases).filter((l) => numeric(l.steal));
   return {
     runs: split.length, additionalBatches: split.filter((j) => (j.split!.pieces ?? 0) > j.split!.hosts).length,
+    recovered: split.reduce((n, j) => n + j.split!.shards.reduce((sum, s) => sum + (s.recovered ?? 0), 0), 0),
     retries: split.reduce((sum, j) => sum + j.split!.shards.filter((s) => s.again).length, 0),
     slowestMinusMiddle: stats(tails),
     byCpuSteal: group(leases, (l) => l.steal! <= 25 ? "0-25%" : l.steal! <= 50 ? "26-50%" : "over 50%")
@@ -239,7 +243,7 @@ function distribution(jobs: Job[]) {
 export function usageOf(rows: RunRow[], opts: Options) {
   const jobs: Job[] = [];
   const decisions: Job[] = [];
-  const traces = new Map<string, Set<string> | undefined>();
+  const traces: Traces = new Map();
   const fallback = new Set<string>();
   const excluded = { rootFailures: 0, repos: 0, cacheHits: 0, joined: 0, skipped: 0 };
   const seen = new Set<string>();
@@ -264,7 +268,8 @@ export function usageOf(rows: RunRow[], opts: Options) {
     if (row.cas === "skip") { excluded.skipped++; continue; }
     jobs.push(job);
     if (!row.remote || !row.runId) continue;
-    const ids = new Set(job.attempts.flatMap((a) => a.attemptId ? [a.attemptId] : []));
+    const ids = new Map<string, number | undefined>();
+    for (const a of job.attempts) if (a.attemptId) ids.set(a.attemptId, a.remoteReport?.osboxIdleMs);
     traces.set(id, job.split && !ids.size ? undefined : ids);
   }
   const { matched, ...coverage } = matchLeases(opts.events, traces, opts);
@@ -284,6 +289,8 @@ export function usageOf(rows: RunRow[], opts: Options) {
   overlap(jobs);
   const remote = jobs.filter((j) => j.row.remote);
   const leases = [...matched.values()].flat();
+  const policies = group(leases, (l) => String(l.idleMs)).map(([ms, list]) => ({ idleMs: Number(ms), leases: list.length }));
+  const starts = leases.flatMap((l) => l.up ? [l.up] : []);
   const useful = remote.filter((j) => j.passed && !j.localPart);
   const covered = useful.filter((j) => j.allReleased && j.leases.every((l) => l.box));
   const estimatedUsd = opts.hourlyUsd !== undefined && coverage.boxes
@@ -305,7 +312,9 @@ export function usageOf(rows: RunRow[], opts: Options) {
       byBuild: group(leases, (l) => l.build + " " + l.template).map(([, list]) => ({
         build: list[0]!.build, template: list[0]!.template, leaseTime: stats(list.map((l) => l.end - l.start)),
       })),
-      idleTimeoutMs: opts.idleMs, hourlyUsd: opts.hourlyUsd ?? null, estimatedUsd, matchedPasses: covered.length,
+      idleTimeoutMs: policies.length > 1 ? null : policies[0]?.idleMs ?? opts.idleMs ?? DEFAULT_IDLE_MS,
+      policies, starts: group(starts, (s) => s.how).map(([how, list]) => ({ how, time: stats(list.map((s) => s.ms)) })),
+      hourlyUsd: opts.hourlyUsd ?? null, estimatedUsd, matchedPasses: covered.length,
       estimatedUsdPerPass: estimatedUsd !== null && covered.length ? estimatedUsd / covered.length : null,
       billedUsd: opts.billedUsd ?? null,
       billedUsdPerPass: opts.billedUsd !== undefined && useful.length ? opts.billedUsd / useful.length : null,
@@ -333,8 +342,9 @@ function printUsage(data: ReturnType<typeof usageOf>) {
     `Overflow · ${overflow.whileWaiting}/${overflow.passed} passes fit inside another local wait (${hours(overflow.concurrentMs)} overlap, ${overflow.confirmedEnds} confirmed finishes)`,
     `Setup longer than execution · ${overflow.setupExceedsWork} overflow passes, ${overflow.setupExceedsWorkWhileWaiting} inside a local wait`,
     `Remote · ${data.attempts} attempts, ${data.fallbacks} fallbacks, ${data.localShards} mixed runs · setup p50 / p95 ${pair(data.startup)}`,
-    `Cooldowns · ${data.cooldowns.command ?? 0} command, ${data.cooldowns.adapter ?? 0} adapter, ${data.cooldowns.legacy ?? 0} unscoped`,
-    `Split · ${splits.runs} runs, ${splits.additionalBatches} with extra batches, ${splits.retries} retries · slowest minus middle ${pair(splits.slowestMinusMiddle)}`,
+    `Local · ${data.localOnly} local-only commands, ${data.backfills} backfills, ${routing.localHistoryOnly} predictions with local history only`,
+    `Cooldowns · ${data.cooldowns.command ?? 0} command, ${data.cooldowns.executable ?? 0} executable, ${data.cooldowns.adapter ?? 0} adapter, ${data.cooldowns.legacy ?? 0} unscoped`,
+    `Split · ${splits.runs} runs, ${splits.additionalBatches} with extra batches, ${splits.retries} retries, ${splits.recovered} result lines recovered · slowest minus middle ${pair(splits.slowestMinusMiddle)}`,
     `Routing · ${routing.decisions} predictions (${routing.shadow} shadow) · ${routing.comparableResults ? "estimated net time gained " + sec(routing.estimatedNetMs) + " over " + routing.comparableResults + " passes" : "no comparable predictions yet"}`,
     "",
     "Project | local | remote | overflow passes inside a wait | adapter issues",
@@ -349,7 +359,8 @@ function printUsage(data: ReturnType<typeof usageOf>) {
     "", `OSBox · ${osbox.matchedRuns}/${data.remote.runs} runs matched, ${osbox.releases} leases (${osbox.shared} shared)`,
     ...osbox.byBuild.slice(0, 5).map((b) => `${b.build.slice(0, 12)} · template ${b.template.slice(0, 12)} · ${b.leaseTime.n} leases`));
   if (osbox.boxes) lines.push(
-    `Matched boxes · ${hours(osbox.activeMs)} leased + ${hours(osbox.estimatedIdleMs)} modeled idle (${osbox.idleTimeoutMs / 60_000}m timeout)`,
+    ...osbox.starts.map((s) => `OSBox up · ${s.time.n} ${s.how}, p50 / p95 ${pair(s.time)}`),
+    `Matched boxes · ${hours(osbox.activeMs)} leased + ${hours(osbox.estimatedIdleMs)} modeled idle (${osbox.policies.map((p) => p.leases + " at " + p.idleMs / 60_000 + "m").join(", ")})`,
     osbox.estimatedUsd === null ? "Use --hourly-usd to estimate spend." :
       `Estimated ${cost(osbox.estimatedUsd)} · ${cost(osbox.estimatedUsdPerPass)} per matched remote pass (${osbox.matchedPasses} passes)`);
   else lines.push("No matched sandbox time. Supply --osbox-events <directory> to join lease records.");

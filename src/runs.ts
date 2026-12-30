@@ -67,7 +67,7 @@ interface LaneHints {
 
 export const Routing = v.object({
   mode: v.picklist(["on", "shadow"]), pick: v.picklist(["heavy", "fast", "cache", "remote"]),
-  localMs: v.number(), remoteMs: v.number(), localLane: Lane, localWaitMs: v.optional(v.number()),
+  localMs: v.number(), remoteMs: v.optional(v.number()), localLane: Lane, localWaitMs: v.optional(v.number()),
 });
 export type Routing = v.InferOutput<typeof Routing>;
 
@@ -242,8 +242,8 @@ export function formatDemand(argv: string[], cwd: string): Demand | undefined {
   if (bytes <= 256 * 1024) return { cores: Math.max(2, argv.length - 3), rssMb: 256 };
 }
 
-/** Outside Git there is no repository duration index. Match only direct
- * scripts and invalidate the sample when the script, arguments or env change. */
+/** Match only direct scripts and invalidate the sample when the script,
+ * arguments, working directory or environment change. */
 export function scriptHistory(argv: string[], cwd: string, env: NodeJS.ProcessEnv = process.env) {
   const [runner, file] = argv;
   if (!file || file.startsWith("-") || /e2e|playwright/i.test(file)) return;
